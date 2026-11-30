@@ -88,6 +88,9 @@ object RpcOfflineRisk {
         if (!isOfflineRisk(code, message)) {
             return false
         }
+        // [LOCAL FEATURE] 风控命中时自动屏蔽触发的配置小项（由来源字符串归因）。
+        runCatching { RiskItemSuspender.onRiskDetected(source, code, message) }
+            .onFailure { Log.printStackTrace(TAG, "自动屏蔽风控项失败", it) }
         if (!ApplicationHookConstants.isOffline()) {
             val detail = buildDetail(source, code, message)
             // 风控/验证(含滑块)命中时显式落错误日志，保留触发响应的原始线索，

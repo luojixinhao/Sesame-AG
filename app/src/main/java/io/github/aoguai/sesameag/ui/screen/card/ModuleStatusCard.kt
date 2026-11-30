@@ -101,7 +101,11 @@ fun ModuleStatusCard(
                     color = if (blocking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 )
             }
-            Text("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodyMedium)
+            // [LOCAL FEATURE] 版本展示追加构建时间标记，便于区分同版本的不同打包。
+            Text(
+                "版本 ${BuildConfig.VERSION_NAME.removeSuffix("-debug")} (${BuildConfig.VERSION_CODE},${BuildConfig.BUILD_TAG})",
+                style = MaterialTheme.typography.bodyMedium,
+            )
             when (status) {
                 is MainViewModel.ModuleStatus.Activated -> {
                     Text("${status.frameworkName} ${status.frameworkVersion} · API ${status.apiVersion}", style = MaterialTheme.typography.bodySmall)

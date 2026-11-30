@@ -1325,6 +1325,11 @@ class ApplicationHook {
                 record(TAG, "Sesame-AG 开始初始化...")
 
                 Config.load(userId)
+                // [LOCAL FEATURE] 风控自动屏蔽：重载时先恢复到期的小项开关，并输出当前屏蔽清单。
+                runCatching {
+                    io.github.aoguai.sesameag.util.RiskItemSuspender.restoreExpiredIfNeeded()
+                    io.github.aoguai.sesameag.util.RiskItemSuspender.refreshSuspendedItemsField(log = true)
+                }.onFailure { Log.printStackTrace(TAG, "恢复/查询风控屏蔽项失败", it) }
                 LocaleSettingsApplier.apply(appContext)
                 Logback.reloadFileLogging(enableCaptureAppender = true)
                 val activeUserSnapshot = AccountSessionCoordinator.ensureActiveUserSnapshot(userId, activeClassLoader)

@@ -48,6 +48,45 @@ $env:CI = "true"
 .\gradlew.bat --no-daemon --stacktrace :app:assembleRelease
 ```
 
+### APK 产物命名规范
+
+打包完成后，APK 产物应按以下格式重命名：
+
+```
+Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
+```
+
+- `abi`：`armeabi-v7a`、`arm64-v8a`、`x86`、`x86_64` 或 `universal`
+- `buildType`：`debug` 或 `release`
+- `版本号`：当前 git tag 中的版本码，例如 `4430`
+- `构建时间标记`：构建时的中国时区时间 `lx<yyyyMMddHHmm>`，由 Gradle `buildTag` 属性或构建时当前时间生成，与 APK 内部版本展示使用同一个值
+- `版本名`：当前 git tag 中的版本名，例如 `0.2.8`
+
+示例：`Sesame-AG-arm64-v8a-release-4430(lx202611282254)-0.2.8.apk`
+
+如需固定标记，构建时传入 `-PbuildTag=lx<yyyyMMddHHmm>`；未传入时由构建脚本按当前时间生成。模块首页版本会展示为 `0.2.8 (4430,lx202611282254)`。
+
+---
+
+## 本地功能记录与上游同步
+
+本仓库是 `aoguai.Sesame-AG`（源自 `github.com/Sesame-AG/Sesame-AG`）的本地分支。`origin` 指向上游仓库，同步更新时可能覆盖本地新增功能，因此所有本地新增功能必须同时满足以下要求：
+
+- 代码标记：新增/修改的本地逻辑统一用 `[LOCAL FEATURE]` 注释标记，便于同步时检索。
+- 文档登记：在下表登记功能名称、行为、涉及文件与入口，未登记的功能不视为本仓库的正式功能。
+- 同步检查：从上游合并/拉取更新前后，用 `git grep -n '\[LOCAL FEATURE\]'` 核对下表所有条目，确认代码与文档都仍然存在；发现冲突时优先保留本地功能，再手动对齐上游改动。
+- 提交 PR 或合并上游前，必须确认新功能已登记、旧功能未被覆盖。
+
+| 功能 | 说明 | 主要文件 / 入口 |
+| --- | --- | --- |
+| 风控项自动屏蔽 | 命中风控/验证后自动关闭触发该风控的配置小项（默认 24 小时，可调），强制重载配置后继续运行其余任务，到期恢复原开关。支持来源字符串归因与调用栈兜底归因，覆盖所有配置小项。 | `util/RiskItemSuspender.kt`、`util/RpcOfflineRisk.kt`（`enterOfflineIfNeeded`）、`task/ModelTask.kt`（`check`）、`hook/ApplicationHook.kt`（`initHandler`）、`model/BaseModel.kt`（`riskItemSuspendEnabled`、`riskItemSuspendHours`） |
+| 风控屏蔽项查询 | 命中日志输出配置小项中文名称；设置页“基础 → 当前风控屏蔽项”只读展示当前被屏蔽小项与恢复时间；初始化/到期变更时写日志。 | `util/RiskItemSuspender.kt`（`fieldLabel`、`formatActive`、`refreshSuspendedItemsField`）、`model/BaseModel.kt`（`riskSuspendedItems`） |
+| 只读文本兼容修复 | 设置页 `decodeJsonString` 对普通文本原样展示，JSON 解析失败不再抛异常，避免 `READ_TEXT` 字段导致闪退。 | `ui/screen/AccountSettingsScreen.kt`（`decodeJsonString`） |
+| 构建时间标记 | APK 文件名与模块首页/更多页/诊断日志中的版本统一追加 `lx<yyyyMMddHHmm>`。 | `app/build.gradle.kts`（`buildTag`、`BUILD_TAG`）、`ui/screen/card/ModuleStatusCard.kt`、`ui/screen/content/MoreContent.kt`、`util/ModuleDiagnostics.kt`、`CONTRIBUTING.md`（“APK 产物命名规范”） |
+| APK 产物命名规范 | 按 ABI、构建类型、版本号、构建时间标记与版本名命名打包产物。 | `CONTRIBUTING.md`（“APK 产物命名规范”） |
+
+新增小项若来源字符串无法自动归因，可在 `RiskItemSuspender.explicitTargets` 中补充“来源前缀 → 模块.字段”映射，并在上表对应行同步更新。
+
 ---
 
 ## 🌟 欢迎的贡献类型

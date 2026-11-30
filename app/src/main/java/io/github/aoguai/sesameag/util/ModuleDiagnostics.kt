@@ -64,7 +64,7 @@ object ModuleDiagnostics {
             context.packageManager.getLaunchIntentForPackage(General.PACKAGE_NAME) != null
         }.getOrNull()
         event("environment", reason,
-            "module=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) " +
+            "module=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE},${BuildConfig.BUILD_TAG}) " +
                 "build=${BuildConfig.BUILD_DATE}_${BuildConfig.BUILD_TIME} debug=${BuildConfig.DEBUG} " +
                 "officialSignature=${OfficialBuildVerifier.isOfficiallySigned(context)} installer=$installSource " +
                 "manufacturer=${Build.MANUFACTURER} model=${Build.MODEL} android=${Build.VERSION.RELEASE} " +
