@@ -99,6 +99,7 @@ webui_debug*
 /libxposed/
 
 # Local AI coding assistant state
+/.commandcode/
 /.agents/
 /.claude/
 /.claude-plugin/

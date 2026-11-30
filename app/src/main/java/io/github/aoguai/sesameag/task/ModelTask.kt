@@ -16,6 +16,7 @@ import io.github.aoguai.sesameag.model.ModelGroup
 import io.github.aoguai.sesameag.model.ModelType
 import io.github.aoguai.sesameag.task.antForest.AntForest
 import io.github.aoguai.sesameag.util.Log
+import io.github.aoguai.sesameag.util.RiskItemSuspender
 import io.github.aoguai.sesameag.util.Notify.finishTaskRunning
 import io.github.aoguai.sesameag.util.Notify.sendAlert
 import io.github.aoguai.sesameag.util.Notify.startTaskRunning
@@ -167,6 +168,12 @@ abstract class ModelTask : Model() {
     /** 检查任务是否可以执行  */
     open fun check(): Boolean {
         TaskCommon.update()
+
+        // [LOCAL FEATURE] 风控自动屏蔽：到期恢复原开关，屏蔽期内强制关闭命中的配置小项。
+        runCatching {
+            RiskItemSuspender.restoreExpiredIfNeeded()
+            RiskItemSuspender.enforceForModel(javaClass.simpleName)
+        }.onFailure { Log.printStackTrace("风控项自动屏蔽检查失败", it) }
 
         // 任务级异常暂停：未到期则拦截执行；到期项由 activeTaskPauseMap 惰性清理，通知随之恢复
         val pausedUntil = activeTaskPauseMap()[getName()]

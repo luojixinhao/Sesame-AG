@@ -7,6 +7,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField.MultiplyIntegerModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.SelectAndCountModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.StringModelField
+import io.github.aoguai.sesameag.model.modelFieldExt.TextModelField.ReadOnlyTextModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.TimePointListModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.TimeWindowListModelField
 import io.github.aoguai.sesameag.task.ModelTask
@@ -37,6 +38,9 @@ class BaseModel : Model() {
         modelFields.addField(manualTriggerAutoSchedule) // 手动触发是否自动安排下次执行
         modelFields.addField(checkInterval) // 执行间隔时间
         modelFields.addField(offlineCooldown) // 离线冷却时间
+        modelFields.addField(riskItemSuspendEnabled) // 风控项自动屏蔽
+        modelFields.addField(riskItemSuspendHours) // 风控项屏蔽时长
+        modelFields.addField(riskSuspendedItems) // 当前被屏蔽的风控项
         modelFields.addField(taskExecutionRounds) // 轮数
         modelFields.addField(taskMaxConcurrency) // 任务并发数
         modelFields.addField(taskOrderMode)
@@ -126,6 +130,26 @@ class BaseModel : Model() {
                 24 * 60,
                 60000,
             ).withDesc("用于离线恢复判断的冷却时长；0 跟随执行间隔，至少 3 分钟。到期不自动解除离线，需完成验证或处理异常后返回目标应用。")
+
+        /**
+         * [LOCAL FEATURE] 风控项自动屏蔽总开关。
+         */
+        val riskItemSuspendEnabled: BooleanModelField =
+            BooleanModelField("riskItemSuspendEnabled", "风控项自动屏蔽", true).withDesc(
+                "命中风控/验证时，自动关闭触发该风控的配置小项一段时间，强制重载配置后继续运行其余任务；到期自动恢复原开关。",
+            )
+
+        /** [LOCAL FEATURE] 风控项自动屏蔽时长（小时）。 */
+        val riskItemSuspendHours: MultiplyIntegerModelField =
+            MultiplyIntegerModelField("riskItemSuspendHours", "风控屏蔽时长(小时)", 24, 1, 24 * 30, 3600000).withDesc(
+                "命中风控后自动关闭对应小项的时长，默认 24 小时；到期自动恢复用户原开关。",
+            )
+
+        /** [LOCAL FEATURE] 当前被风控自动屏蔽的配置小项（只读，由 RiskItemSuspender 刷新）。 */
+        val riskSuspendedItems: ReadOnlyTextModelField =
+            ReadOnlyTextModelField("riskSuspendedItems", "当前风控屏蔽项", "无").withDesc(
+                "只读。显示当前因风控/验证被自动屏蔽的配置小项及其恢复时间，恢复后自动变为“无”。",
+            )
 
         /**
          * 任务执行轮数配置

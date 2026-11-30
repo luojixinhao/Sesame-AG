@@ -67,11 +67,20 @@ android {
                     timeZone = TimeZone.getTimeZone("GMT+8")
                 }.format(Date())
 
+        // [LOCAL FEATURE] 版本内显示与 APK 命名共用的构建时间标记：lx<yyyyMMddHHmm>
+        val buildTag =
+            providers.gradleProperty("buildTag").orNull?.trim().takeUnless { it.isNullOrBlank() }
+                ?: "lx" + SimpleDateFormat("yyyyMMddHHmm", Locale.CHINA)
+                    .apply {
+                        timeZone = TimeZone.getTimeZone("GMT+8")
+                    }.format(Date())
+
         versionCode = gitCommitCount
         versionName = appVersionName
 
         buildConfigField("String", "BUILD_DATE", "\"$buildDate\"")
         buildConfigField("String", "BUILD_TIME", "\"$buildTime\"")
+        buildConfigField("String", "BUILD_TAG", "\"$buildTag\"")
         buildConfigField("String", "OFFICIAL_SIGNING_CERT_SHA256", "\"$officialSigningCertSha256\"")
         if (isCIBuild) {
             ndk {

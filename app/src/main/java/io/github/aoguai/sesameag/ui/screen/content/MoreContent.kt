@@ -173,7 +173,8 @@ fun MoreContent(
         }
         item {
             SettingsItem(
-                title = "版本 ${BuildConfig.VERSION_NAME}",
+                // [LOCAL FEATURE] 版本与 APK 命名共用同一构建时间标记。
+                title = "版本 ${BuildConfig.VERSION_NAME.removeSuffix("-debug")} (${BuildConfig.VERSION_CODE},${BuildConfig.BUILD_TAG})",
                 subtitle = "构建 ${BuildConfig.BUILD_DATE} ${BuildConfig.BUILD_TIME}",
                 icon = Icons.Outlined.Info,
             )

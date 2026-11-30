@@ -2077,6 +2077,7 @@ private fun copyText(context: Context, label: String, value: String) {
 }
 
 private fun decodeJsonString(value: String): String {
-    val node = JsonUtil.toNode(value)
+    // [LOCAL FEATURE] 兼容 READ_TEXT 的普通文本：JSON 解析失败时原样展示，避免设置页闪退。
+    val node = runCatching { JsonUtil.toNode(value) }.getOrNull()
     return if (node?.isTextual == true) node.asText() else value
 }
