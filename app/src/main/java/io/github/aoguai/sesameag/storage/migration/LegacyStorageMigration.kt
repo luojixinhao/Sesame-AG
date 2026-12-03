@@ -8,6 +8,7 @@ import io.github.aoguai.sesameag.storage.StoreAccess
 import io.github.aoguai.sesameag.util.CommandUtil
 import kotlinx.coroutines.Dispatchers
 import io.github.aoguai.sesameag.util.SerialTaskQueue
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -24,6 +25,9 @@ object LegacyStorageMigration {
     fun hasCleanup(context: Context) = File(work(context), "cleanup.json").isFile
 
     private fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+
+    /** 迁移只处理当前模块实例所在 Android 用户，分身等其他用户不能误伤主用户的目标应用。 */
+    private fun currentAndroidUser(): Int = android.os.Process.myUid() / 100_000
 
     private class Reader(
         private val service: IMigrationReader? = null,
@@ -58,7 +62,24 @@ object LegacyStorageMigration {
         }
         companion object {
             suspend fun connect(context: Context, shizuku: Boolean): Reader {
-                if (!shizuku) return Reader(startRoot = io.github.aoguai.sesameag.service.patch.SafeRootShell().streamingCommandFactory())
+                // 非主用户（手机分身/多用户）中 Shizuku 用户服务无法跨用户投递 binder，直接使用 Root 通道。
+                val primaryUser = android.os.Process.myUid() / 100_000 == 0
+                if (!shizuku || !primaryUser) return rootReader()
+                return try {
+                    connectShizuku(context)
+                } catch (failure: Exception) {
+                    // 真正的协程取消必须继续上抛，仅对连接失败回退到 Root 通道。
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    android.util.Log.w("StorageMigration", "Shizuku 迁移服务不可用，回退 Root 通道", failure)
+                    rootReader()
+                }
+            }
+
+            private fun rootReader() = Reader(
+                startRoot = io.github.aoguai.sesameag.service.patch.SafeRootShell().streamingCommandFactory()
+            )
+
+            private suspend fun connectShizuku(context: Context): Reader {
                 val result = kotlinx.coroutines.CompletableDeferred<IMigrationReader>()
                 val args = Shizuku.UserServiceArgs(android.content.ComponentName(context, MigrationUserService::class.java))
                     .daemon(false).processNameSuffix("storage_migration")
@@ -75,7 +96,9 @@ object LegacyStorageMigration {
                 try {
                     Shizuku.bindUserService(args, connection)
                     // 迁移只能在 Shizuku 服务连接回调后继续；十秒是连接上限，连接成功即返回。
-                    return Reader(kotlinx.coroutines.withTimeout(10_000L) { result.await() }, connection, args)
+                    val service = kotlinx.coroutines.withTimeoutOrNull(10_000L) { result.await() }
+                        ?: throw IOException("Shizuku 迁移服务连接超时")
+                    return Reader(service, connection, args)
                 } catch (failure: Exception) {
                     runCatching { Shizuku.unbindUserService(args, connection, true) }
                     throw failure
@@ -112,15 +135,32 @@ object LegacyStorageMigration {
     private suspend fun connect(context: Context): Reader {
         val status = CommandUtil.awaitServiceStatus(context) as? CommandUtil.ServiceStatus.Active
             ?: throw IOException("检查旧数据需要已授权的 Root 或 Root 模式 Shizuku")
-        val reader = Reader.connect(context, status.type == "Shizuku")
+        io.github.aoguai.sesameag.util.ModuleDiagnostics.event(
+            "storage_migration", "connect_start",
+            "executor=${status.type} androidUser=${android.os.Process.myUid() / 100_000}",
+        )
+        val reader = try {
+            Reader.connect(context, status.type == "Shizuku")
+        } catch (failure: Exception) {
+            io.github.aoguai.sesameag.util.ModuleDiagnostics.event(
+                "storage_migration", "connect_failed",
+                "error=${failure.javaClass.simpleName}:${failure.message.orEmpty().take(160)}",
+            )
+            throw failure
+        }
         try {
             check(reader.text("/system/bin/id -u").trim() == "0") { "迁移执行器需要 UID 0" }
+            io.github.aoguai.sesameag.util.ModuleDiagnostics.event("storage_migration", "connect_ready", "executor=${status.type}")
             return reader
         } catch (failure: Throwable) { reader.close(); throw failure }
     }
 
     suspend fun inspect(context: Context) = withContext(Dispatchers.IO) {
         operations.submit {
+            io.github.aoguai.sesameag.util.ModuleDiagnostics.event(
+                "storage_migration", "inspect_enter",
+                "ready=${PrivateStorage.isReady} needsInspection=${PrivateStorage.state.value.needsInspection}",
+            )
             if (PrivateStorage.isReady || !PrivateStorage.state.value.needsInspection) return@submit
             PrivateStorage.update(PrivateStorage.State(busy = true, message = "正在检查原有数据"))
             try {
@@ -141,6 +181,10 @@ object LegacyStorageMigration {
                     }
                 }
             } catch (failure: Exception) {
+                io.github.aoguai.sesameag.util.ModuleDiagnostics.event(
+                    "storage_migration", "inspect_failed",
+                    "error=${failure.javaClass.simpleName}:${failure.message.orEmpty().take(160)}",
+                )
                 PrivateStorage.update(PrivateStorage.State(message = failure.message ?: "无法检查原有数据，请授权后重试", needsInspection = true))
             }
         }
@@ -155,7 +199,7 @@ object LegacyStorageMigration {
             val snapshot = StorageBackup.read(context, uri)
             try {
                 connect(context).use { reader ->
-                    reader.text("am force-stop --user 0 ${General.PACKAGE_NAME}")
+                    reader.text("am force-stop --user ${currentAndroidUser()} ${General.PACKAGE_NAME}")
                     val cleanup = copyLegacy(context, reader, null)
                     StoreAccess.atomicWrite(File(work(context), "cleanup.json"), cleanup.toString().byteInputStream())
                     PrivateStorage.update(PrivateStorage.state.value.copy(cleanupPending = true))
@@ -178,7 +222,7 @@ object LegacyStorageMigration {
             val staging = File(work(context), "pending")
             try {
                 connect(context).use { reader ->
-                    reader.text("am force-stop --user 0 ${General.PACKAGE_NAME}")
+                    reader.text("am force-stop --user ${currentAndroidUser()} ${General.PACKAGE_NAME}")
                     check(!PrivateStorage.root.exists()) { "私有目录未完成提交，请保留现场并处理后重试" }
                     check(!staging.exists() || staging.deleteRecursively())
                     check(staging.mkdirs())

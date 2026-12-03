@@ -5,6 +5,7 @@ import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
 import io.github.aoguai.sesameag.task.exchange.ExchangeCost
 import io.github.aoguai.sesameag.task.exchange.ExchangeDisplayMeta
@@ -58,12 +59,24 @@ internal object GoldenBeanTreasureSupport {
     private val invalidCodes = setOf("20020012", "TASK_ID_INVALID", "ILLEGAL_ARGUMENT")
     private val retryableCodes = setOf("3000", "REMOTE_INVOKE_EXCEPTION")
 
-    internal fun parseResponse(response: String): JSONObject? =
-        response.takeIf { it.isNotBlank() }?.let { raw ->
-            runCatching { JSONObject(raw) }
-                .onFailure { Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝响应解析失败 raw=$raw") }
-                .getOrNull()
+    internal fun parseResponse(response: String): JSONObject? {
+        val parsed =
+            response.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { JSONObject(raw) }
+                    .onFailure { Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝响应解析失败 raw=$raw") }
+                    .getOrNull()
+            }
+        if (parsed != null) {
+            // [LOCAL FEATURE] 金豆首页响应携带金豆罐余额，记录供 dashboard 展示。
+            val balance =
+                parsed.optJSONObject("jarInfo")?.optString("jarCount")?.toLongOrNull()
+                    ?: parsed.optJSONObject("data")?.optJSONObject("jarInfo")?.optString("jarCount")?.toLongOrNull()
+            if (balance != null && balance >= 0L) {
+                RuntimeMetrics.updateGoldenBean(balance)
+            }
         }
+        return parsed
+    }
 
     internal fun isSuccess(response: JSONObject): Boolean {
         if (response.optBoolean("success", false)) {

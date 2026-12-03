@@ -756,7 +756,8 @@ class ApplicationHook {
             return removed.size
         }
 
-        private fun shouldCaptureReloadState(reason: String): Boolean = reason == "config_reload" || reason == "broadcast_restart"
+        private fun shouldCaptureReloadState(reason: String): Boolean =
+            reason == "config_reload" || reason == "broadcast_restart" || reason == "risk_offline_reload"
 
         private fun captureReloadResumeDecision(reason: String) {
             val running = mainTask?.isRunning == true
@@ -1783,6 +1784,8 @@ class ApplicationHook {
                 }
                 if (ApplicationResumeCoordinator.isHostAppForeground()) {
                     record(TAG, "目标应用已在前台，等待当前验证完成，跳过重新登录拉起")
+                    // [LOCAL FEATURE] 前台场景不会触发 onResume，这里补一次离线恢复尝试，冷却未到期时自然跳过。
+                    ApplicationResumeCoordinator.tryRecoverOffline("reopen_app_foreground")
                     return@scheduleLongDelay
                 }
                 val ownerUserId = AccountSessionCoordinator.currentUserId() ?: currentUid

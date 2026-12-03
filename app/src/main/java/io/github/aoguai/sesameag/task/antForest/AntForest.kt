@@ -29,6 +29,7 @@ import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleKind
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleRegistry
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleState
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
 import io.github.aoguai.sesameag.hook.HookReadyChecker
 import io.github.aoguai.sesameag.util.GameTask
@@ -1239,6 +1240,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val summary = dynamicJo.optJSONObject("todayEnergySummary") ?: return
             val obtainTotal = summary.optInt("obtainTotal", 0)
             val robbedTotal = summary.optInt("robbedTotal", 0)
+            RuntimeMetrics.updateForest(
+                todayObtained = obtainTotal.toLong(),
+                todayRobbed = robbedTotal.toLong(),
+                currentEnergy = currentEnergy.toLong(),
+            )
 
             val selfName = UserMap.get(uid)?.showName ?: UserMap.getMaskName(uid) ?: uid
             Log.forest("森林能量🌳[$selfName]今日累计获得${obtainTotal}g;今日被收${robbedTotal}g;当前${currentEnergy}g（服务端今日汇总）")

@@ -14,6 +14,9 @@ internal object PersistentLaunchPolicy {
 
     private const val BASE_MODEL_CODE = "BaseModel"
     private const val FIELD_CODE = "allowPersistentForegroundLaunch"
+    private const val ENABLE_FIELD_CODE = "enable"
+    // [LOCAL FEATURE] 开机自动拉起目标应用开关
+    private const val BOOT_LAUNCH_FIELD_CODE = "bootLaunchTargetApp"
     private const val LAUNCH_TARGET_KEY = "launch_target"
 
     data class PreparationResult(
@@ -68,7 +71,27 @@ internal object PersistentLaunchPolicy {
         return readPersistedForegroundLaunchEnabled(safeOwnerUserId) ?: (BaseModel.allowPersistentForegroundLaunch.value != false)
     }
 
-    private fun readPersistedForegroundLaunchEnabled(userId: String?): Boolean? {
+    /**
+     * [LOCAL FEATURE] 设备重启后是否自动拉起目标应用。
+     *
+     * 开机广播运行在模块进程，配置通常尚未加载，因此优先直接读取该账号已落盘的配置；
+     * 默认开启，且要求模块总开关处于启用状态。
+     */
+    fun isBootLaunchEnabled(userId: String?): Boolean {
+        val safeOwnerUserId = userId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (!AccountSlotRegistry.isExecutableUser(safeOwnerUserId)) return false
+        // 开机广播发生在目标进程之外，直接读取该账号已落盘的模块总开关与开机自启开关。
+        val moduleEnabled = readPersistedBooleanField(safeOwnerUserId, ENABLE_FIELD_CODE) == true
+        return moduleEnabled && readPersistedBooleanField(safeOwnerUserId, BOOT_LAUNCH_FIELD_CODE) != false
+    }
+
+    private fun readPersistedForegroundLaunchEnabled(userId: String?): Boolean? =
+        readPersistedBooleanField(userId, FIELD_CODE)
+
+    private fun readPersistedBooleanField(
+        userId: String?,
+        fieldCode: String,
+    ): Boolean? {
         val configFile =
             if (userId.isNullOrBlank()) {
                 Files.getDefaultConfigV2File()
@@ -81,7 +104,7 @@ internal object PersistentLaunchPolicy {
             JSONObject(content)
                 .optJSONObject("modelFieldsMap")
                 ?.optJSONObject(BASE_MODEL_CODE)
-                ?.optJSONObject(FIELD_CODE)
+                ?.optJSONObject(fieldCode)
                 ?.takeIf { it.has("value") }
                 ?.optBoolean("value")
         }.getOrNull()

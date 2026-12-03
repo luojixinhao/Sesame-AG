@@ -77,6 +77,12 @@ object ApplicationHookConstants {
     val offlineEnterCount: AtomicInteger = AtomicInteger(0)
     val offlineExitCount: AtomicInteger = AtomicInteger(0)
 
+    // [LOCAL FEATURE] 离线恢复看门狗：离线冷却到期后自动解除，不再依赖目标应用 onResume。
+    private const val OFFLINE_RECOVERY_WATCHDOG_MS: Long = 30_000L
+
+    @Volatile
+    private var offlineRecoveryJob: Job? = null
+
     @Volatile
     var lastOfflineEnterAtMs: Long = 0L
         private set
@@ -236,6 +242,9 @@ object ApplicationHookConstants {
         )
 
         if (!wasOffline) {
+            if (cooldownMs > 0L) {
+                record(TAG, "离线冷却 ${cooldownMs / 60_000} 分钟后自动重载配置并恢复任务")
+            }
             val runningMainTask = ApplicationHook.mainTask
             if (runningMainTask?.isRunning == true) {
                 record(TAG, "offline entered, stop current mainTask to pause workflow")
@@ -265,6 +274,41 @@ object ApplicationHookConstants {
             if (wasOffline) "offline_refresh" else "offline_enter",
         )
         ModuleStatusReporter.requestUpdate(if (wasOffline) "offline_refresh" else "offline_enter")
+        ensureOfflineRecoveryWatchdog()
+    }
+
+    /**
+     * [LOCAL FEATURE] 离线冷却到期后自动尝试恢复执行。
+     * 目标应用已在前台时不会触发 onResume，原先只能靠杀进程重置离线静态状态；
+     * 这里在冷却到期后主动调用恢复入口，避免任务永久卡死。
+     */
+    private fun ensureOfflineRecoveryWatchdog() {
+        synchronized(this) {
+            if (offlineRecoveryJob?.isActive == true) return
+            offlineRecoveryJob = GlobalThreadPools.execute(
+                Dispatchers.Default + CoroutineName("OfflineRecoveryWatchdog"),
+            ) {
+                while (isOffline()) {
+                    val untilMs = offlineUntilMs
+                    val remainingMs = if (untilMs > 0L) untilMs - nowProvider() else 0L
+                    delay(
+                        if (remainingMs > 0L) {
+                            remainingMs.coerceAtMost(OFFLINE_RECOVERY_WATCHDOG_MS)
+                        } else {
+                            OFFLINE_RECOVERY_WATCHDOG_MS
+                        },
+                    )
+                    if (!isOffline()) break
+                    if (offlineUntilMs > 0L && nowProvider() < offlineUntilMs) continue
+                    record(TAG, "offline watchdog: 冷却到期，重载配置并恢复任务 reason=${offlineReason ?: "null"}")
+                    runCatching {
+                        ApplicationResumeCoordinator.tryRecoverOffline("offline_watchdog", reloadConfig = true)
+                    }
+                    // 恢复入口可能因旧任务未退出而暂不解除离线，只有真正退出离线才结束看门狗。
+                    if (!isOffline()) break
+                }
+            }
+        }
     }
 
     @JvmStatic

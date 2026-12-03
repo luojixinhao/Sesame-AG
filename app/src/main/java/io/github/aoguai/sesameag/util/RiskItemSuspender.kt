@@ -2,8 +2,6 @@ package io.github.aoguai.sesameag.util
 
 import io.github.aoguai.sesameag.data.Config
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
-import io.github.aoguai.sesameag.hook.ApplicationHook
-import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
@@ -21,13 +19,35 @@ object RiskItemSuspender {
     private const val TAG = "风控屏蔽"
     private const val STORE_KEY = "riskItemSuspendRecords"
     private const val DEFAULT_SUSPEND_MS = 24L * 60 * 60 * 1000L
-    private const val RELOAD_DEBOUNCE_MS = 1_000L
     private const val SYNC_INTERVAL_MS = 60_000L
 
     /** 少数命名不一致的来源显式登记，优先级高于自动推断。 */
     private val explicitTargets = listOf(
         "AntMember.goldTicket.consume" to "AntMember|enableGoldTicketConsume",
     ).sortedByDescending { it.first.length }
+
+    /** RPC 方法名/包名片段 → 模型，用于风控归因；命中后优先匹配具体小项。 */
+    private val rpcModelHints = listOf(
+        "sportshealth" to "AntSports",
+        "sportshome" to "AntSports",
+        "antfarm" to "AntFarm",
+        "antforest" to "AntForest",
+        "antorchard" to "AntOrchard",
+        "antocean" to "AntOcean",
+        "antdodo" to "AntDodo",
+        "alipaymember" to "AntMember",
+        "mcaplatformunit" to "GreenFinance",
+        "greenfinance" to "GreenFinance",
+        "antstall" to "AntStall",
+        "mybank" to "MyBankWelfare",
+        "youth" to "YouthPrivilege",
+        "sesamecredit" to "AntSesameCredit",
+        "zhima" to "AntSesameCredit",
+    ).sortedByDescending { it.first.length }
+
+    @Volatile
+    private var lastUnresolvedLogAtMs: Long = 0L
+    private const val UNRESOLVED_LOG_INTERVAL_MS = 60_000L
 
     private data class Record(
         val modelCode: String,
@@ -118,6 +138,33 @@ object RiskItemSuspender {
         }
     }
 
+    /** [LOCAL FEATURE] 当前生效的屏蔽项，供状态导出与 dashboard 使用。 */
+    data class SuspendedItem(
+        val modelCode: String,
+        val fieldCode: String,
+        val label: String,
+        val untilMs: Long,
+        val source: String,
+        val detail: String,
+    )
+
+    fun activeItems(now: Long = System.currentTimeMillis()): List<SuspendedItem> {
+        val source = if (lastSyncAtMs == 0L) loadRecords() else records
+        return source.values
+            .filter { it.untilMs > now }
+            .sortedBy { it.untilMs }
+            .map {
+                SuspendedItem(
+                    modelCode = it.modelCode,
+                    fieldCode = it.fieldCode,
+                    label = fieldLabel(it),
+                    untilMs = it.untilMs,
+                    source = it.source,
+                    detail = it.detail,
+                )
+            }
+    }
+
     /** 把当前屏蔽清单写入只读配置项，供设置页与日志查询。 */
     fun refreshSuspendedItemsField(log: Boolean = false): String {
         val text = formatActive()
@@ -152,20 +199,32 @@ object RiskItemSuspender {
         return best
     }
 
-    /** 来源形如 `AntMember.goldTicket.consumeSubmit`，据此推断命中的配置小项。 */
+    /** 由 RPC 方法名/包名或模块名推断模型；用于把风控锁定到具体模块。 */
+    private fun resolveModel(source: String): String? {
+        val configs = Model.getModelConfigMap()
+        val haystack = normalized(source)
+        rpcModelHints.firstOrNull { haystack.contains(it.first) }?.second
+            ?.takeIf { configs.containsKey(it) }
+            ?.let { return it }
+        configs.values.firstOrNull { config ->
+            val name = config.name.trim()
+            name.isNotEmpty() && (source.contains(name) || name.contains(source))
+        }?.let { return it.code }
+        return null
+    }
+
+    /** 来源形如 `AntMember.goldTicket.consumeSubmit` 或 RPC 方法名，据此推断命中的配置小项。 */
     private fun resolveTarget(source: String): Pair<String, String>? {
         explicitTargets.firstOrNull { source.startsWith(it.first, ignoreCase = true) }
             ?.let { return it.second.split('|').let { parts -> parts[0] to parts[1] } }
 
-        val separator = source.indexOf('.')
-        val modelCode = if (separator > 0) source.substring(0, separator) else source
-        matchFieldByText(modelCode, normalized(source))?.let { return it }
-        if (source != modelCode) {
-            Model.getModelConfigMap().values.firstOrNull { config ->
-                config.name.isNotBlank() && source.contains(config.name)
-            }?.let { config ->
-                matchFieldByText(config.code, normalized(source))?.let { return it }
+        resolveModel(source)?.let { modelCode ->
+            matchFieldByText(modelCode, normalized(source))?.let { return it }
+            Thread.currentThread().stackTrace.forEach { frame ->
+                matchFieldByText(modelCode, normalized(frame.methodName))?.let { return it }
             }
+            // 无法定位具体小项时，回退屏蔽模块总开关，确保下次运行不再触发同一模块的风控。
+            if (findField(modelCode, "enable") != null) return modelCode to "enable"
         }
 
         // 来源只有模块 TAG 时，用调用栈中的方法名定位具体小项，避免误伤整个模块。
@@ -186,13 +245,6 @@ object RiskItemSuspender {
             .onFailure { Log.printStackTrace(TAG, "保存配置失败", it) }
     }
 
-    private fun requestReload() {
-        ApplicationHookConstants.submitEntryDebounced("risk_item_suspend_reload", RELOAD_DEBOUNCE_MS) {
-            val started = ApplicationHook.restartWorkflow("config_reload")
-            Log.record(TAG, "风控屏蔽后请求重载配置: started=$started")
-        }
-    }
-
     /**
      * 风控命中时调用。返回 true 表示本次命中已归因到某个配置小项并执行屏蔽。
      */
@@ -202,7 +254,21 @@ object RiskItemSuspender {
         message: String,
     ): Boolean {
         if (BaseModel.riskItemSuspendEnabled.value != true) return false
-        val (modelCode, fieldCode) = resolveTarget(source) ?: return false
+        // 首次命中前先加载已有记录，避免 saveRecords 只写新记录而覆盖其它屏蔽项。
+        if (lastSyncAtMs == 0L) {
+            records = loadRecords()
+            lastSyncAtMs = System.currentTimeMillis()
+        }
+        val target = resolveTarget(source)
+        if (target == null) {
+            val now = System.currentTimeMillis()
+            if (now - lastUnresolvedLogAtMs >= UNRESOLVED_LOG_INTERVAL_MS) {
+                lastUnresolvedLogAtMs = now
+                Log.record(TAG, "命中风控但未能归因到配置小项，本次不屏蔽 | source=$source code=$code")
+            }
+            return false
+        }
+        val (modelCode, fieldCode) = target
         val field = findField(modelCode, fieldCode) ?: return false
         if (field.value != true) return false
 
@@ -210,8 +276,8 @@ object RiskItemSuspender {
         val key = "$modelCode|$fieldCode"
         if (records[key]?.let { it.untilMs > now } == true) return false
 
-        val durationMs = (BaseModel.riskItemSuspendHours.value?.toLong() ?: DEFAULT_SUSPEND_MS)
-            .takeIf { it > 0L } ?: DEFAULT_SUSPEND_MS
+        val hours = BaseModel.riskItemSuspendHours.value?.toLong()?.takeIf { it > 0L } ?: 24L
+        val durationMs = (hours * 3_600_000L).takeIf { it > 0L } ?: DEFAULT_SUSPEND_MS
         val record = Record(
             modelCode = modelCode,
             fieldCode = fieldCode,
@@ -237,7 +303,7 @@ object RiskItemSuspender {
             )
         }
         refreshSuspendedItemsField()
-        requestReload()
+        // 不在此处重载配置：重载会清除离线状态。统一等待离线冷却到期后由看门狗重载。
         return true
     }
 

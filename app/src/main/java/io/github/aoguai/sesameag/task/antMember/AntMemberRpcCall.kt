@@ -4,6 +4,7 @@ import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.ApplicationHook
 import io.github.aoguai.sesameag.hook.RequestManager
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.util.maps.UserMap
 import io.github.aoguai.sesameag.util.RandomUtil
 import org.json.JSONArray
@@ -197,11 +198,49 @@ object AntMemberRpcCall {
         )
 
     @JvmStatic
-    fun merchantHomePage(): String =
-        RequestManager.requestString(
-            "alipay.mrchservbase.mrchpoint.sqyj.homepage.v5",
-            """[{"context":{"dispenseTaskItemCode":"ZDH_CONTINUE_QY_ZJ","isGuide":"true","miniAppVersion":20260601,"underTakeTrace":"NULL"}}]""",
-        )
+    fun merchantHomePage(): String {
+        val response =
+            RequestManager.requestString(
+                "alipay.mrchservbase.mrchpoint.sqyj.homepage.v5",
+                """[{"context":{"dispenseTaskItemCode":"ZDH_CONTINUE_QY_ZJ","isGuide":"true","miniAppVersion":20260601,"underTakeTrace":"NULL"}}]""",
+            )
+        runCatching {
+            val root = JSONObject(response)
+            val data = root.optJSONObject("data") ?: root
+            RuntimeMetrics.updateMerchantPoint(
+                findLongValue(
+                    data,
+                    listOf("pointBalance", "merchantPoint", "mrchPoint", "creditAmount", "point", "score", "integral"),
+                ),
+            )
+        }
+        return response
+    }
+
+    /** [LOCAL FEATURE] 在响应中按常见字段名查找数值，供商家积分等不稳定字段的兼容读取。 */
+    private fun findLongValue(
+        json: JSONObject?,
+        keys: List<String>,
+        depth: Int = 0,
+    ): Long? {
+        if (json == null || depth > 2) return null
+        for (key in keys) {
+            if (!json.has(key) || json.isNull(key)) continue
+            val number =
+                when (val value = json.opt(key)) {
+                    is Number -> value.toLong()
+                    is String -> value.trim().toLongOrNull()
+                    else -> null
+                }
+            if (number != null && number >= 0L) return number
+        }
+        val iterator = json.keys()
+        while (iterator.hasNext()) {
+            val nested = json.optJSONObject(iterator.next()) ?: continue
+            findLongValue(nested, keys, depth + 1)?.let { return it }
+        }
+        return null
+    }
 
     @JvmStatic
     fun zcjSignInQuery(): String =
@@ -1334,7 +1373,17 @@ object AntMemberRpcCall {
     @JvmStatic
     fun queryMemberInfo(): String {
         val data = """[{"needExpirePoint":true,"needGrade":true,"needPoint":true,"queryScene":"POINT_EXCHANGE_SCENE","source":"POINT_EXCHANGE_SCENE","sourcePassMap":{"innerSource":"","source":"","unid":""}}]"""
-        return RequestManager.requestString("com.alipay.alipaymember.biz.rpc.member.h5.queryMemberInfo", data)
+        val response = RequestManager.requestString("com.alipay.alipaymember.biz.rpc.member.h5.queryMemberInfo", data)
+        runCatching {
+            val balance =
+                when (val value = JSONObject(response).opt("pointBalance")) {
+                    is Number -> value.toLong()
+                    is String -> value.trim().toLongOrNull()
+                    else -> null
+                }
+            RuntimeMetrics.updateMemberPoint(balance)
+        }
+        return response
     }
 
     /**

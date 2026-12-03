@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.hook.keepalive
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.WakeLockManager
@@ -56,30 +57,58 @@ class ScheduleReconcileReceiver : BroadcastReceiver() {
             )
         receiverScope.launch {
             try {
-                // 异步广播恢复工作设超时预算，便于结束广播和释放唤醒锁；成功完成后不等满预算。
-                withTimeout(RECEIVER_TIMEOUT_MS) {
-                    Log.record(TAG, "收到系统恢复广播: $action")
-                    val result =
-                        PersistentScheduleRegistry.reconcile(
-                            ctx,
-                            mode = PersistentReconcileMode.RESCHEDULE_ONLY,
+                try {
+                    // 异步广播恢复工作设超时预算，便于结束广播和释放唤醒锁；成功完成后不等满预算。
+                    withTimeout(RECEIVER_TIMEOUT_MS) {
+                        Log.record(TAG, "收到系统恢复广播: $action")
+                        val result =
+                            PersistentScheduleRegistry.reconcile(
+                                ctx,
+                                mode = PersistentReconcileMode.RESCHEDULE_ONLY,
+                            )
+                        Log.record(
+                            TAG,
+                            "持久调度重排完成 due=${result.dueSchedules.size} rescheduled=${result.rescheduledCount} expired=${result.expiredCount}",
                         )
+                    }
+                } catch (_: TimeoutCancellationException) {
                     Log.record(
                         TAG,
-                        "持久调度重排完成 due=${result.dueSchedules.size} rescheduled=${result.rescheduledCount} expired=${result.expiredCount}",
+                        "持久调度恢复广播处理超时[action=$action pending=${ApplicationHookConstants.pendingTriggerCount()}]",
                     )
+                } catch (t: Throwable) {
+                    Log.printStackTrace(TAG, "系统恢复广播处理失败", t)
                 }
-            } catch (_: TimeoutCancellationException) {
-                Log.record(
-                    TAG,
-                    "持久调度恢复广播处理超时[action=$action pending=${ApplicationHookConstants.pendingTriggerCount()}]",
-                )
-            } catch (t: Throwable) {
-                Log.printStackTrace(TAG, "系统恢复广播处理失败", t)
+                // [LOCAL FEATURE] 重排后按开关直接拉起目标应用，避免重启后一直等到下一个定时点。
+                if (action == Intent.ACTION_BOOT_COMPLETED) {
+                    launchTargetOnBootIfEnabled(ctx)
+                }
             } finally {
                 wakeLock.close()
                 runCatching { pendingResult.finish() }
             }
         }
+    }
+
+    private suspend fun launchTargetOnBootIfEnabled(context: Context) {
+        val userId =
+            runCatching { AccountSessionCoordinator.currentOrPersistedSessionIdentity()?.userId }
+                .getOrNull()
+        if (userId.isNullOrBlank()) {
+            Log.record(TAG, "开机自启跳过：当前无可恢复账号会话")
+            return
+        }
+        val enabled =
+            runCatching { PersistentLaunchPolicy.isBootLaunchEnabled(userId) }
+                .getOrElse {
+                    Log.printStackTrace(TAG, "读取开机自启开关失败", it)
+                    false
+                }
+        if (!enabled) {
+            Log.record(TAG, "开机自启已关闭，跳过拉起目标应用")
+            return
+        }
+        Log.record(TAG, "开机自启：开始拉起目标应用")
+        SystemWakeScheduler.launchTargetOnBoot(context)
     }
 }

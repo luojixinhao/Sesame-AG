@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.task.antOrchard
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.task.common.GameCenterPlayRpcCall
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
@@ -171,6 +172,7 @@ internal class OrchardHomeGameTaskFlowAdapter(private val orchard: AntOrchard) :
             store.remove(durationKey)
         }
         logInfo("农场首页游戏[${item.title}] 获得${award}g肥料")
+        RuntimeMetrics.addFertilizerGained(award.toLong())
         return TaskFlowActionResult.success()
     }
 

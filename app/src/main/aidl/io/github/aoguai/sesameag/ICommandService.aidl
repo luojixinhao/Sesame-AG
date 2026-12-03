@@ -16,6 +16,8 @@ interface ICommandService {
     void registerStoreListener(IStoreListener listener);
     void unregisterStoreListener(IStoreListener listener);
     ParcelFileDescriptor openLogStream(String channel, String processName);
+    String readLogTail(String channel, int maxLines);
+    boolean writeStatusExport(String path, String content);
     void executeCommand(String command, ICallback callback);
     void registerListener(IStatusListener listener);
     void unregisterListener(IStatusListener listener);

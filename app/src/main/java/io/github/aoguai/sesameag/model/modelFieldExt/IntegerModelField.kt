@@ -104,11 +104,12 @@ open class IntegerModelField : ModelField<Int> {
         val multiple: Int
     ) : IntegerModelField(code, name, value * multiple, minLimit, maxLimit) {
 
-        private fun clampExpandedValue(rawValue: Int): Int {
+        private fun clampExpandedValue(rawValue: Long): Int {
             var newValue = rawValue
-            minLimit?.let { newValue = maxOf(it * multiple, newValue) }
-            maxLimit?.let { newValue = minOf(it * multiple, newValue) }
-            return newValue
+            // 用 Long 计算上下限，避免 maxLimit * multiple 溢出成负数（例如 720 小时 * 3600000）。
+            minLimit?.let { newValue = maxOf(it.toLong() * multiple, newValue) }
+            maxLimit?.let { newValue = minOf(it.toLong() * multiple, newValue) }
+            return newValue.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
         }
 
         /**
@@ -134,15 +135,15 @@ open class IntegerModelField : ModelField<Int> {
 
         override fun setObjectValue(objectValue: Any?) {
             val parsedValue = parseIntValue(objectValue) ?: run {
-                value = clampExpandedValue(defaultValue ?: 0)
+                value = clampExpandedValue((defaultValue ?: 0).toLong())
                 return
             }
 
             val expandedValue = when {
                 // 兼容 UI / 旧配置中的“未乘倍率”值，例如 50(分钟)。
-                parsedValue >= 0 && maxLimit != null && parsedValue <= maxLimit -> parsedValue * multiple
+                parsedValue >= 0 && maxLimit != null && parsedValue <= maxLimit -> parsedValue.toLong() * multiple
                 // 已经是内部存储值（例如 3000000ms）时直接使用。
-                else -> parsedValue
+                else -> parsedValue.toLong()
             }
 
             value = clampExpandedValue(expandedValue)

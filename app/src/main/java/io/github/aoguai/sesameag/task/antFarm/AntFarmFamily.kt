@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.task.antFarm
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.model.modelFieldExt.FriendSelectionModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.SelectModelField
 import io.github.aoguai.sesameag.task.antFarm.AntFarm.AnimalFeedStatus
@@ -158,6 +159,7 @@ data object AntFarmFamily {
             if (!ResChecker.checkRes(TAG, treadMillRes)) {
                 null
             } else {
+                recordFamilyIntimacy(treadMillRes)
                 treadMillRes
             }
         } catch (t: Throwable) {
@@ -184,6 +186,25 @@ data object AntFarmFamily {
             return null
         }
         return optInt(key)
+    }
+
+    private fun JSONObject.optLongOrNull(key: String): Long? {
+        if (!has(key) || isNull(key)) {
+            return null
+        }
+        return optLong(key)
+    }
+
+    /** [LOCAL FEATURE] 记录当前账号的家庭亲密度贡献，供 dashboard 展示。 */
+    private fun recordFamilyIntimacy(state: JSONObject) {
+        val currentUserId = UserMap.currentUid
+        if (currentUserId.isNullOrBlank()) return
+        val member = findCurrentFamilyMemberState(state, currentUserId) ?: return
+        val today = member.optLongOrNull("todayIntimateNum")
+        val total = member.optLongOrNull("totalIntimateNum")
+        if (today != null || total != null) {
+            RuntimeMetrics.updateFamilyIntimacy(today, total)
+        }
     }
 
     private fun normalizeAssignableUserIds(userIds: Collection<String>): List<String> {
@@ -426,6 +447,7 @@ data object AntFarmFamily {
                 if (familyUserIds.isEmpty()) {
                     familyUserIds = buildFamilyUserIds(enterRes.optJSONArray("familyMemberInfoList"))
                 }
+                recordFamilyIntimacy(enterRes)
                 familyInteractActions = enterRes.optJSONArray("familyInteractActions") ?: JSONArray() // 互动功能列表
                 eatTogetherConfig = enterRes.optJSONObject("eatTogetherConfig") ?: JSONObject() // 美食配置对象
 

@@ -50,6 +50,7 @@ class BaseModel : Model() {
         modelFields.addField(execAtTimeList) // 定时执行的时间点列表
         modelFields.addField(wakenAtTimeList) // 定时唤醒的时间点列表
         modelFields.addField(allowPersistentForegroundLaunch) // 是否允许持久调度前台拉起目标应用
+        modelFields.addField(bootLaunchTargetApp) // [LOCAL FEATURE] 开机自动拉起目标应用
         modelFields.addField(energyTime) // 能量收集的时间范围
         modelFields.addField(timedTaskModel) // 辅助等待模式选择
         modelFields.addField(timeoutRestart) // 超时是否重启
@@ -139,9 +140,9 @@ class BaseModel : Model() {
                 "命中风控/验证时，自动关闭触发该风控的配置小项一段时间，强制重载配置后继续运行其余任务；到期自动恢复原开关。",
             )
 
-        /** [LOCAL FEATURE] 风控项自动屏蔽时长（小时）。 */
-        val riskItemSuspendHours: MultiplyIntegerModelField =
-            MultiplyIntegerModelField("riskItemSuspendHours", "风控屏蔽时长(小时)", 24, 1, 24 * 30, 3600000).withDesc(
+        /** [LOCAL FEATURE] 风控项自动屏蔽时长（小时）。按小时整数保存，避免换算毫秒时超出 Int 范围。 */
+        val riskItemSuspendHours: IntegerModelField =
+            IntegerModelField("riskItemSuspendHours", "风控屏蔽时长(小时)", 24, 1, 24 * 30).withDesc(
                 "命中风控后自动关闭对应小项的时长，默认 24 小时；到期自动恢复用户原开关。",
             )
 
@@ -236,6 +237,18 @@ class BaseModel : Model() {
                 false,
             ).withDesc(
                 "允许定时任务主动打开目标应用。关闭后，目标应用退出时需手动打开才能恢复任务。",
+            )
+
+        /**
+         * [LOCAL FEATURE] 设备重启后是否自动拉起目标应用
+         */
+        val bootLaunchTargetApp: BooleanModelField =
+            BooleanModelField(
+                "bootLaunchTargetApp",
+                "开机自动拉起目标应用",
+                true,
+            ).withDesc(
+                "设备重启后自动打开目标应用并恢复任务；需要 Root 或 Shizuku 执行器在重启后可用。",
             )
 
         /**

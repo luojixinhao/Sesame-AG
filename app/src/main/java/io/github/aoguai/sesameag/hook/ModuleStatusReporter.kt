@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.hook
 
 import io.github.aoguai.sesameag.data.General
+import io.github.aoguai.sesameag.hook.status.StatusExport
 import io.github.aoguai.sesameag.util.PermissionUtil
 import io.github.aoguai.sesameag.util.Log
 import java.util.concurrent.atomic.AtomicLong
@@ -55,6 +56,7 @@ object ModuleStatusReporter {
         val snapshot = buildStatusSnapshot(reason)
         lastSnapshot = snapshot
         lastWriteAtMs.set(snapshot["timestamp"] as? Long ?: System.currentTimeMillis())
+        StatusExport.requestWrite(reason ?: "status_report")
         return snapshot
     }
 

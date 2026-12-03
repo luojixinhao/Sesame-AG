@@ -217,6 +217,16 @@ class AriverRpcBridge : RpcBridge {
         maxErrorCount.set(0)
         val wasOffline = io.github.aoguai.sesameag.hook.ApplicationHookConstants.offline
         val cooldownMs = offlineCooldownMs()
+        // [LOCAL FEATURE] 风控归因到具体配置小项并自动屏蔽；无法归因时由 Suspender 记录原因。
+        if (!wasOffline) {
+            runCatching {
+                io.github.aoguai.sesameag.util.RiskItemSuspender.onRiskDetected(
+                    methodName ?: "rpc",
+                    "",
+                    offlineDetail,
+                )
+            }.onFailure { Log.printStackTrace(TAG, "风控项归因失败", it) }
+        }
         // 常驻标题与离线告警统一由 enterOffline 单点驱动，此处不再重复设置/发送
         if (!wasOffline) {
             io.github.aoguai.sesameag.hook.ApplicationHookConstants.enterOffline(

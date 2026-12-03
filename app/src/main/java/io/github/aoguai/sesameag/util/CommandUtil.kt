@@ -65,6 +65,33 @@ object CommandUtil {
     fun storageService(): ICommandService = commandService?.takeIf { it.asBinder().isBinderAlive }
         ?: throw java.io.IOException("模块存储服务未连接")
 
+    /** [LOCAL FEATURE] 从模块存储服务读取日志通道末尾内容；读取失败返回 null。 */
+    fun readLogTail(channel: String, maxLines: Int): String? = try {
+        storageService().readLogTail(channel, maxLines)
+    } catch (e: RemoteException) {
+        handleServiceLost()
+        null
+    } catch (e: Exception) {
+        android.util.Log.w(TAG, "读取日志尾部失败", e)
+        null
+    }
+
+    /**
+     * [LOCAL FEATURE] 将运行状态直接写入主用户下载目录。
+     *
+     * 目标应用进程只能访问所在用户的存储，主用户目录必须经由模块命令服务的 Root 通道写入；
+     * 服务未连接或 Root 不可用时返回 false，由调用方回退到当前用户的 MediaStore 导出。
+     */
+    fun writeStatusExport(path: String, content: String): Boolean = try {
+        storageService().writeStatusExport(path, content)
+    } catch (e: RemoteException) {
+        handleServiceLost()
+        false
+    } catch (e: Exception) {
+        android.util.Log.w(TAG, "写入运行状态导出失败", e)
+        false
+    }
+
     suspend fun connectStorage(context: Context): Boolean {
         val appContext = context.applicationContext ?: context
         bindRequested = true

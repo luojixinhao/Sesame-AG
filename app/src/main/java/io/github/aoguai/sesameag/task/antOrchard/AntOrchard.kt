@@ -12,6 +12,7 @@ import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleKind
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleRegistry
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleState
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.hook.internal.SecurityBodyHelper
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.ConfigPortScope
@@ -588,6 +589,7 @@ class AntOrchard : ModelTask() {
                     Log.error(TAG, "$sceneName 未取得有效肥料余额或单次成本，本轮不提交施肥")
                     return wateredThisCall > 0
                 }
+                RuntimeMetrics.updateOrchardBalance(happyPoint)
                 val effectiveGoldenBeanReserve = if (happyPoint >= goldenBeanReserve) goldenBeanReserve else 0
                 val availableManureForWatering = (happyPoint - effectiveGoldenBeanReserve).coerceAtLeast(0L)
                 val batchSpreadTimes = batchSpreadInfo?.optInt("batchSpreadTimes", 1)?.takeIf { it > 1 } ?: 1
@@ -815,6 +817,7 @@ class AntOrchard : ModelTask() {
                     if (setResponse.getString("resultCode") == "100") {
                         val typeName = if (from == "water") "礼盒" else "每日"
                         Log.orchard("领取${typeName}肥料💩[${num}g]")
+                        RuntimeMetrics.addFertilizerGained(num.toLong())
                     }
                 }
             }
@@ -873,6 +876,7 @@ class AntOrchard : ModelTask() {
                                 if (jo4.getString("itemId") == itemId) {
                                     val awardCount = jo4.optInt("awardCount", 1)
                                     Log.orchard("七日礼包🎁[获得肥料]#${awardCount}g")
+                                    RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                                     break
                                 }
                             }
@@ -1248,6 +1252,7 @@ class AntOrchard : ModelTask() {
                 val awardCount = response.optInt("incAwardCount", task.optInt("awardCount", task.optInt("confAwardCount", 0)))
                 val awardSuffix = if (awardCount > 0) "#${awardCount}g肥料" else ""
                 Log.orchard("领取奖励🎖️[${item.title}]$awardSuffix")
+                RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                 return TaskFlowActionResult.success()
             }
             return buildOrchardTaskFailureResult(
@@ -1564,6 +1569,7 @@ class AntOrchard : ModelTask() {
             val response = JSONObject(AntOrchardRpcCall.receiveTaskAwardAntOrchard(item.sceneCode, item.type, count))
             if (isOrchardRpcSuccessResponse(response)) {
                 Log.orchard("农场乐园[${item.title}] 领取${count}g肥料")
+                RuntimeMetrics.addFertilizerGained(count.toLong())
                 return TaskFlowActionResult.success()
             }
             return buildOrchardTaskFailureResult(
@@ -1668,6 +1674,7 @@ class AntOrchard : ModelTask() {
                 val collected = collectResp.optInt("collectManurePotNum", 0)
                 if (collected > 0) {
                     Log.orchard("庄园鸡屎💩[收取肥料]#${collected}g")
+                    RuntimeMetrics.addFertilizerGained(collected.toLong())
                 } else {
                     Log.orchard("庄园鸡屎💩任务：已触发收取，但本次为0g")
                 }
@@ -2496,6 +2503,7 @@ class AntOrchard : ModelTask() {
                 )
             if (isOrchardRpcSuccessResponse(awardResp)) {
                 Log.orchard("丰收奖励🎁[领取成功]#${awardCount}g肥料")
+                RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                 completeSpreadManureActivityTaskIfPresent()
             } else {
                 Log.error(TAG, "丰收奖励领取失败[classification=${classifyOrchardTaskFailure(awardResp)}] raw=$awardResp")
@@ -2594,6 +2602,7 @@ class AntOrchard : ModelTask() {
                             .getJSONObject("currentSignItem")
                             .getInt("awardCount")
                     Log.orchard("农场签到📅[获得肥料]#${awardCount}g")
+                    RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                     return joSign.optJSONObject("signTaskInfo")?.optJSONObject("currentSignItem")?.optBoolean("signed") == true
                 } else {
                     Log.error(TAG, "农场签到失败 raw=$joSign")
@@ -2623,6 +2632,7 @@ class AntOrchard : ModelTask() {
                         val manureCount = smashedItem.optInt("manureCount", 0)
                         val jackpot = smashedItem.optBoolean("jackpot", false)
                         Log.orchard("砸出肥料 🎖️: $manureCount g" + if (jackpot) "（触发大奖）" else "")
+                        RuntimeMetrics.addFertilizerGained(manureCount.toLong())
                     }
                 } else {
                     Log.orchard(jo.optString("resultDesc", "未知错误"))
@@ -2760,6 +2770,7 @@ class AntOrchard : ModelTask() {
                 val awardCount = award.optInt("awardCount", 0)
                 val awardDesc = award.optString("awardDesc")
                 Log.orchard("回访奖励[$awardDesc] $awardCount g肥料")
+                RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                 hasAwardReceived = true
             }
             if (hasAwardReceived) {
@@ -2891,7 +2902,9 @@ class AntOrchard : ModelTask() {
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
             val response = JSONObject(AntOrchardRpcCall.receiveTaskAward(item.sceneCode, item.type))
             if (isOrchardRpcSuccessResponse(response)) {
-                Log.orchard("${item.title}领取肥料: ${item.raw?.optInt("awardCount") ?: 0}")
+                val awardCount = item.raw?.optInt("awardCount") ?: 0
+                Log.orchard("${item.title}领取肥料: $awardCount")
+                RuntimeMetrics.addFertilizerGained(awardCount.toLong())
                 return TaskFlowActionResult.success()
             }
             return buildOrchardTaskFailureResult(
@@ -3093,6 +3106,7 @@ class AntOrchard : ModelTask() {
                         }
                         Log.orchard("农场对战🥊[$resultText]结果已确认" +
                             if (settledAmount > 0) "，领取肥料${settledAmount}g" else "")
+                        RuntimeMetrics.addFertilizerGained(settledAmount.toLong())
                         val refreshed = JSONObject(AntOrchardRpcCall.querySubplotsActivity(level))
                         if (!isOrchardRpcSuccessResponse(refreshed)) {
                             Log.error(TAG, "农场对战奖励状态回查失败: $refreshed")
@@ -3141,6 +3155,7 @@ class AntOrchard : ModelTask() {
                             val jo3 = JSONObject(AntOrchardRpcCall.receiveOrchardRights(activityId, "WISH"))
                             if (jo3.getString("resultCode") == "100") {
                                 Log.orchard("许愿奖励✨[肥料${jo3.getInt("amount")}g]")
+                                RuntimeMetrics.addFertilizerGained(jo3.optLong("amount", 0L))
                                 querySubplotsActivity(taskRequire, submittedBattles)
                                 return
                             } else {

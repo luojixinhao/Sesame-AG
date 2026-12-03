@@ -2,6 +2,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 
 plugins {
     alias(libs.plugins.android.application)
@@ -10,6 +12,22 @@ plugins {
     alias(libs.plugins.rikka.tools.refine)
 }
 var isCIBuild: Boolean = System.getenv("CI").toBoolean()
+
+/**
+ * 每次构建重新求值的构建时间标记。
+ *
+ * 直接使用 SimpleDateFormat 会在配置阶段求值，配置缓存命中时复用旧值；
+ * ValueSource 作为配置输入会参与缓存校验，值变化时自动失效重算。
+ */
+abstract class BuildTagValueSource : ValueSource<String, ValueSourceParameters.None> {
+    override fun obtain(): String {
+        val formatter =
+            SimpleDateFormat("yyyyMMddHHmm", Locale.CHINA).apply {
+                timeZone = TimeZone.getTimeZone("GMT+8")
+            }
+        return "lx" + formatter.format(Date())
+    }
+}
 
 // isCIBuild = true // 没有c++源码时开启CI构建, push前关闭
 
@@ -68,12 +86,13 @@ android {
                 }.format(Date())
 
         // [LOCAL FEATURE] 版本内显示与 APK 命名共用的构建时间标记：lx<yyyyMMddHHmm>
+        // 未显式传入 -PbuildTag 时由 ValueSource 每次构建重新生成，避免配置缓存复用旧时间。
         val buildTag =
-            providers.gradleProperty("buildTag").orNull?.trim().takeUnless { it.isNullOrBlank() }
-                ?: "lx" + SimpleDateFormat("yyyyMMddHHmm", Locale.CHINA)
-                    .apply {
-                        timeZone = TimeZone.getTimeZone("GMT+8")
-                    }.format(Date())
+            providers.gradleProperty("buildTag")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .orElse(providers.of(BuildTagValueSource::class.java) {})
+                .get()
 
         versionCode = gitCommitCount
         versionName = appVersionName

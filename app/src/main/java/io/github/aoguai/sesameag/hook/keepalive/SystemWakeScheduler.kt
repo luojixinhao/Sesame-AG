@@ -224,36 +224,110 @@ object SystemWakeScheduler {
     }
 
     suspend fun launchTargetNow(context: Context, schedule: PersistentSchedule): Boolean {
-        val component = runInterruptible {
+        val component = resolveTargetLaunchComponent(context) ?: return false
+        val command =
+            buildTargetLaunchCommand(
+                component = component,
+                scheduleId = schedule.id,
+                confirmationAtMs = schedule.updatedAtMs,
+            )
+        return executeTargetLaunchCommand(
+            context = context,
+            command = command,
+            label = schedule.name,
+            waitForConfirmation = true,
+        )
+    }
+
+    /**
+     * [LOCAL FEATURE] 开机自启：重启后直接拉起目标应用，由目标进程恢复调度与到期任务。
+     *
+     * 不带 scheduleId，目标进程初始化完成后会主动重排并执行到期的持久调度。
+     */
+    suspend fun launchTargetOnBoot(context: Context): Boolean {
+        val component = resolveTargetLaunchComponent(context) ?: run {
+            Log.record(TAG, "开机自启失败：未找到目标应用启动入口")
+            return false
+        }
+        val command =
+            buildTargetLaunchCommand(
+                component = component,
+                scheduleId = null,
+                confirmationAtMs = null,
+            )
+        return executeTargetLaunchCommand(
+            context = context,
+            command = command,
+            label = "开机自启",
+            waitForConfirmation = false,
+        )
+    }
+
+    private suspend fun resolveTargetLaunchComponent(context: Context): android.content.ComponentName? =
+        runInterruptible {
             context.packageManager.getLaunchIntentForPackage(General.PACKAGE_NAME)
                 ?.resolveActivity(context.packageManager)
-        } ?: return false
-        if (component.packageName != General.PACKAGE_NAME) return false
+        }?.takeIf { it.packageName == General.PACKAGE_NAME }
+
+    private fun buildTargetLaunchCommand(
+        component: android.content.ComponentName,
+        scheduleId: String?,
+        confirmationAtMs: Long?,
+    ): String {
         val userId = android.os.Process.myUserHandle().hashCode()
-        val command = listOf(
+        val parts = mutableListOf(
             "/system/bin/am", "start", "--user", userId.toString(), "-n", component.flattenToString(),
             "-a", Intent.ACTION_MAIN, "-f", Intent.FLAG_ACTIVITY_NEW_TASK.toString(),
-            "--es", EXTRA_SCHEDULE_ID, schedule.id,
             "--ez", EXTRA_PERSISTENT_ALARM_LAUNCH, "true",
-            "--el", EXTRA_CONFIRMATION_AT, schedule.updatedAtMs.toString(),
-        ).joinToString(" ")
-        return try {
-            // 五秒是拉起目标应用命令的等待上限，避免调度被卡住；命令提前返回就立即继续。
-            withTimeoutOrNull(5_000L) {
-                val output = CommandUtil.executeCommand(context, command)
-                if (output == null) {
-                    Log.record(TAG, "定向启动请求失败[${schedule.name}]")
-                    false
-                } else {
-                    Log.record(TAG, "已请求定向启动，等待持久任务确认[${schedule.name}]")
-                    true
-                }
-            } ?: false
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.printStackTrace(TAG, "定向启动目标应用失败[${schedule.name}]", e)
-            false
+        )
+        if (!scheduleId.isNullOrBlank()) {
+            parts += listOf("--es", EXTRA_SCHEDULE_ID, scheduleId)
         }
+        if (confirmationAtMs != null) {
+            parts += listOf("--el", EXTRA_CONFIRMATION_AT, confirmationAtMs.toString())
+        }
+        return parts.joinToString(" ")
+    }
+
+    private suspend fun executeTargetLaunchCommand(
+        context: Context,
+        command: String,
+        label: String,
+        waitForConfirmation: Boolean,
+    ): Boolean = try {
+        // 五秒是拉起目标应用命令的等待上限，避免调度被卡住；命令提前返回就立即继续。
+        withTimeoutOrNull(5_000L) {
+            val output = CommandUtil.executeCommand(context, command)
+            if (output == null) {
+                Log.record(
+                    TAG,
+                    if (waitForConfirmation) {
+                        "定向启动请求失败[$label]"
+                    } else {
+                        "$label 失败：执行器不可用或命令未执行"
+                    },
+                )
+                false
+            } else {
+                Log.record(
+                    TAG,
+                    if (waitForConfirmation) {
+                        "已请求定向启动，等待持久任务确认[$label]"
+                    } else {
+                        "$label：已请求拉起目标应用"
+                    },
+                )
+                true
+            }
+        } ?: false
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.printStackTrace(
+            TAG,
+            if (waitForConfirmation) "定向启动目标应用失败[$label]" else "$label 拉起目标应用失败",
+            e,
+        )
+        false
     }
 }
