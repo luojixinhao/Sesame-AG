@@ -98,6 +98,9 @@ webui_debug*
 
 /libxposed/
 
+# Local device deployment tools (autotask watchdog scripts, dashboard)
+/tools/
+
 # Local AI coding assistant state
 /.commandcode/
 /.agents/
