@@ -8,7 +8,7 @@ object ApplicationHookEntry {
         reason: String,
         deferGenericStartupTrigger: Boolean = false,
     ) {
-        if (reason == "broadcast_restart" || reason == "config_reload") {
+        if (reason == "broadcast_restart" || reason == "config_reload" || reason == "risk_offline_reload") {
             if (!ApplicationHook.resumeSchedulingAfterReload(reason)) {
                 ApplicationHookCore.dispatchIfNeeded()
                 return

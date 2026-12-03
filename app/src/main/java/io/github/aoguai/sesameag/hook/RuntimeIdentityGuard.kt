@@ -9,8 +9,8 @@ import io.github.aoguai.sesameag.util.SerialTaskQueue
 import java.io.File
 
 /**
- * Verifies that the module is running against the one supported Android user and target process.
- * Main-process execution is trusted separately from capture-only Alipay lite processes.
+ * Verifies that the module and the hooked target live in the same Android user as the running
+ * process. Main-process execution is trusted separately from capture-only Alipay lite processes.
  */
 data class RuntimeIdentity(
     val moduleUid: Int,
@@ -36,7 +36,6 @@ object RuntimeIdentityGuard {
         val processName: String,
     )
 
-    private const val PRIMARY_ANDROID_USER_ID = 0
     private const val ANDROID_PER_USER_RANGE = 100_000
     private data class IdentityState(
         val moduleSnapshot: ModuleSnapshot? = null,
@@ -58,7 +57,7 @@ object RuntimeIdentityGuard {
         val userId = androidUserId(applicationInfo.uid)
         val decision = when {
             packageName != General.MODULE_PACKAGE_NAME -> reject("module_package_mismatch")
-            userId != PRIMARY_ANDROID_USER_ID -> reject("module_non_primary_user")
+            // LSPosed 提供的 moduleApplicationInfo 固定来自主用户，用户一致性由 verifyApplicationAttach 按当前用户核对。
             sourceDir.isBlank() -> reject("module_source_missing")
             else -> {
                 state = state.copy(moduleSnapshot = ModuleSnapshot(applicationInfo.uid, sourceDir))
@@ -90,9 +89,8 @@ object RuntimeIdentityGuard {
             !isSupportedTargetProcess(targetProcessName) -> reject("target_unsupported_process")
             targetProcessName == General.PACKAGE_NAME && appProcessName != General.PACKAGE_NAME ->
                 reject("target_application_process_mismatch")
-            userId != PRIMARY_ANDROID_USER_ID -> reject("target_non_primary_user")
+            userId != processAndroidUserId() -> reject("target_user_mismatch")
             sourceDir.isBlank() -> reject("target_source_missing")
-            androidUserId(module.uid) != PRIMARY_ANDROID_USER_ID -> reject("module_non_primary_user")
             else -> {
                 state = state.copy(
                     targetSnapshot = TargetSnapshot(applicationInfo.uid, sourceDir, targetProcessName),
@@ -151,18 +149,31 @@ object RuntimeIdentityGuard {
             reject("package_metadata_unavailable")
         }
 
-        val confirmed = decision.accepted &&
-            CommandUtil.verifyRuntimeIdentity(context, module.uid, module.sourceDir)
+        // LSPosed 提供的 moduleApplicationInfo 固定来自主用户，按当前进程所在用户重新解析模块信息再核对身份。
+        val moduleInUser = runCatching {
+            context.packageManager.getApplicationInfo(General.MODULE_PACKAGE_NAME, 0)
+        }.getOrNull()
+        val moduleInUserReady = moduleInUser != null &&
+            androidUserId(moduleInUser.uid) == processAndroidUserId() &&
+            normalizedSourcePath(moduleInUser.sourceDir) == normalizedSourcePath(module.sourceDir)
+        if (!moduleInUserReady) {
+            android.util.Log.e("ApplicationHook", "module=${General.MODULE_PACKAGE_NAME} instance_rejected stage=attach reason=module_user_mismatch " +
+                "moduleUid=${module.uid} moduleUser=${androidUserId(module.uid)} moduleSource=${module.sourceDir} " +
+                "moduleInUserUid=${moduleInUser?.uid} moduleInUserSource=${moduleInUser?.sourceDir} processUser=${processAndroidUserId()}")
+        }
+        val confirmed = decision.accepted && moduleInUserReady &&
+            CommandUtil.verifyRuntimeIdentity(context, moduleInUser!!.uid, moduleInUser.sourceDir.orEmpty())
         updates.execute {
             if (state !== pending) return@execute reject("identity_changed")
             val result = when {
                 !decision.accepted -> decision
+                !moduleInUserReady -> reject("module_user_mismatch")
                 !confirmed -> reject("module_identity_unverified")
                 else -> accept()
             }
             state = pending.copy(
                 attachedIdentity = if (result.accepted) RuntimeIdentity(
-                    moduleUid = module.uid,
+                    moduleUid = moduleInUser?.uid ?: module.uid,
                     targetUid = target.uid,
                     targetSourceDir = target.sourceDir,
                     targetProcessName = target.processName,
@@ -206,7 +217,7 @@ object RuntimeIdentityGuard {
     private fun matchesTargetIdentity(info: ApplicationInfo, target: TargetSnapshot): Boolean =
         info.packageName == General.PACKAGE_NAME &&
             info.uid == target.uid &&
-            androidUserId(info.uid) == PRIMARY_ANDROID_USER_ID
+            androidUserId(info.uid) == processAndroidUserId()
 
     private fun matchesTargetSources(
         contextInfo: ApplicationInfo,
@@ -228,6 +239,9 @@ object RuntimeIdentityGuard {
     /** UserHandle.getUserId is hidden from this module's compile SDK; Android reserves 100000 UIDs per user. */
     private fun androidUserId(uid: Int): Int =
         if (uid >= 0) uid / ANDROID_PER_USER_RANGE else -1
+
+    private fun processAndroidUserId(): Int =
+        androidUserId(android.os.Process.myUid())
 
     private fun accept(): RuntimeIdentityDecision = RuntimeIdentityDecision(true)
 

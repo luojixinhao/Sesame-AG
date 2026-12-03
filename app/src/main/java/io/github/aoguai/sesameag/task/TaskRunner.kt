@@ -9,6 +9,7 @@ import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ApplicationHook
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.CustomRpcScheduler
+import io.github.aoguai.sesameag.hook.status.StatusExport
 import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.model.CustomSettings
 import io.github.aoguai.sesameag.model.Model
@@ -107,6 +108,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             maxConcurrency = BaseModel.taskMaxConcurrency.value ?: DEFAULT_MAX_CONCURRENCY
             taskConcurrencyLimiter = Semaphore(maxConcurrency)
             Log.record(TAG, "🚀 开始执行任务流程 (并发数: $maxConcurrency)")
+            StatusExport.beginRun()
 
             CustomSettings.loadForTaskRunner()
             val status = CustomSettings.getOnceDailyStatus(enableLog = true)
@@ -169,6 +171,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 )
             }
             printExecutionSummary(startTime, System.currentTimeMillis())
+            StatusExport.endRun()
         }
     }
 
@@ -581,6 +584,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 Log.record(TAG, "⏳ 待续接: $taskId (耗时: ${time}ms)")
             }
         }
+        StatusExport.recordOutcome(taskId, outcome, time)
     }
 
     private fun scheduleNext() {

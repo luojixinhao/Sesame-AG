@@ -178,6 +178,11 @@ class AntMember : ModelTask() {
     /** 账单拼贴世界自动推进功能开关 */
     private var billBlockWorld: BooleanModelField? = null
 
+    // [LOCAL FEATURE] 会员积分兑换连续失败保护：同一进程内连续失败达到阈值后，当日不再重复请求。
+    private var memberPointExchangeFailureDay: Long = -1L
+    private var memberPointExchangeFailureCount: Int = 0
+    private var memberPointExchangeSuspendedDay: Long = -1L
+
     private val goldTicketTaskBlacklistModule = "黄金票"
     private val beanTaskCenterHandledLimitCodes = setOf(
         "10001013",
@@ -8652,6 +8657,32 @@ class AntMember : ModelTask() {
         }
     }
 
+    private fun memberPointExchangeSuspendedToday(): Boolean {
+        val today = java.time.LocalDate.now().toEpochDay()
+        synchronized(this) { return memberPointExchangeSuspendedDay == today }
+    }
+
+    private fun recordMemberPointExchangeFailure() {
+        val today = java.time.LocalDate.now().toEpochDay()
+        synchronized(this) {
+            if (memberPointExchangeFailureDay != today) {
+                memberPointExchangeFailureDay = today
+                memberPointExchangeFailureCount = 0
+            }
+            memberPointExchangeFailureCount++
+            if (memberPointExchangeFailureCount >= MEMBER_POINT_EXCHANGE_MAX_CONSECUTIVE_FAILURES &&
+                memberPointExchangeSuspendedDay != today
+            ) {
+                memberPointExchangeSuspendedDay = today
+                Log.member("会员积分兑换连续失败 ${memberPointExchangeFailureCount} 次，今日停止重复重试")
+            }
+        }
+    }
+
+    private fun resetMemberPointExchangeFailure() {
+        synchronized(this) { memberPointExchangeFailureCount = 0 }
+    }
+
     private fun replenishMemberPointExchangeByNeed(
         need: ExchangeEffectNeed,
         reason: String,
@@ -8660,6 +8691,9 @@ class AntMember : ModelTask() {
     ): ExchangeReplenishResult {
         if (memberPointExchangeBenefit?.value != true) {
             return ExchangeReplenishResult.NOT_SELECTED
+        }
+        if (memberPointExchangeSuspendedToday()) {
+            return ExchangeReplenishResult.NOT_AVAILABLE
         }
         val selectedIds = ExchangeReplenisher.remainingSelectedIds(
             memberPointExchangeBenefitList?.value, ::canMemberPointExchangeBenefitToday
@@ -8714,7 +8748,14 @@ class AntMember : ModelTask() {
             if (failure == null) onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 rpc = "replenishMemberPointExchangeByNeed", message = it.message.orEmpty(), raw = it.toString()))
             Log.printStackTrace(TAG, "replenishMemberPointExchangeByNeed err:", it)
-        }.getOrDefault(ExchangeReplenishResult.RETRY_LATER)
+        }.getOrDefault(ExchangeReplenishResult.RETRY_LATER).also { result ->
+            // [LOCAL FEATURE] 连续失败计数用于停止同一失败 RPC 的无限重试。
+            when (result) {
+                ExchangeReplenishResult.RETRY_LATER,
+                ExchangeReplenishResult.BUSINESS_LIMIT -> recordMemberPointExchangeFailure()
+                else -> resetMemberPointExchangeFailure()
+            }
+        }
     }
 
     private fun replenishBeanExchangeByNeed(
@@ -9350,6 +9391,7 @@ class AntMember : ModelTask() {
         private const val MERCHANT_EXAM_PRODUCE_CHANNEL = "GW_MRCHSERVEBASE_DEFAULT"
         private const val MERCHANT_UNCLOSED_AD_TASK_CODE = "SYH_RTB_SHOW_TASK_INDEX_1"
         private const val INSURED_GOLD_WAIT_LIST_QUERY_LIMIT = 3
+        private const val MEMBER_POINT_EXCHANGE_MAX_CONSECUTIVE_FAILURES = 3
         private const val MEMBER_CALL_APP_VERIFY_RETRY_LIMIT = 5
         private const val BEAN_DRAW_PLAN_ID = "INSP29990111"
 

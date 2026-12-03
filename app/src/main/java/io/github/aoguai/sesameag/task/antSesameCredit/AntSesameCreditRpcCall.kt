@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.task.antSesameCredit
 
 import io.github.aoguai.sesameag.hook.RequestManager
+import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -78,10 +79,42 @@ object AntSesameCreditRpcCall {
      */
     @JvmStatic
     fun queryHome(): String {
-        return RequestManager.requestString(
+        val response = RequestManager.requestString(
             "com.antgroup.zmxy.zmcustprod.biz.rpc.home.api.HomeV7RpcManager.queryHome",
             """[{"invokeSource":"zmHome","miniZmGrayInside":"","version":"week"}]"""
         )
+        recordSesameGrainBalance(response)
+        return response
+    }
+
+    /** [LOCAL FEATURE] 记录芝麻粒余额，供 dashboard 展示。 */
+    private fun recordSesameGrainBalance(response: String) {
+        runCatching {
+            RuntimeMetrics.updateSesameGrain(findLongValue(JSONObject(response), "zmlBalance"))
+        }
+    }
+
+    private fun findLongValue(
+        json: JSONObject?,
+        key: String,
+        depth: Int = 0,
+    ): Long? {
+        if (json == null || depth > 2) return null
+        if (json.has(key) && !json.isNull(key)) {
+            val value =
+                when (val raw = json.opt(key)) {
+                    is Number -> raw.toLong()
+                    is String -> raw.trim().toLongOrNull()
+                    else -> null
+                }
+            if (value != null && value >= 0L) return value
+        }
+        val iterator = json.keys()
+        while (iterator.hasNext()) {
+            val nested = json.optJSONObject(iterator.next()) ?: continue
+            findLongValue(nested, key, depth + 1)?.let { return it }
+        }
+        return null
     }
 
     /**
@@ -96,10 +129,12 @@ object AntSesameCreditRpcCall {
             put("switchNewPage", true)
             put("version", "week")
         }
-        return RequestManager.requestString(
+        val response = RequestManager.requestString(
             "com.antgroup.zmxy.zmcustprod.biz.rpc.home.api.HomeV8RpcManager.queryHome",
             JSONArray().put(args).toString()
         )
+        recordSesameGrainBalance(response)
+        return response
     }
 
     @JvmStatic
@@ -156,10 +191,14 @@ object AntSesameCreditRpcCall {
         )
     }
 
-    fun querySplitActivity(): String = RequestManager.requestString(
-        "com.antgroup.zmxy.zmmemberop.biz.rpc.activity.ZmlSplitActivityRpcManager.query",
-        "[{\"triggerSettle\":true}]",
-    )
+    fun querySplitActivity(): String {
+        val response = RequestManager.requestString(
+            "com.antgroup.zmxy.zmmemberop.biz.rpc.activity.ZmlSplitActivityRpcManager.query",
+            "[{\"triggerSettle\":true}]",
+        )
+        recordSesameGrainBalance(response)
+        return response
+    }
 
     fun signSplitActivity(): String = RequestManager.requestString(
         "com.antgroup.zmxy.zmmemberop.biz.rpc.activity.ZmlSplitActivityRpcManager.sign", "[null]",
@@ -722,10 +761,12 @@ object AntSesameCreditRpcCall {
 
             @JvmStatic
             fun alchemyQueryHome(): String {
-                return RequestManager.requestString(
+                val response = RequestManager.requestString(
                     METHOD_ALCHEMY_QUERY_HOME,
                     "[{}]"
                 )
+                recordSesameGrainBalance(response)
+                return response
             }
 
             @JvmStatic

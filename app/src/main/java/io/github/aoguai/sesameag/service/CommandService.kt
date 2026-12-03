@@ -55,6 +55,11 @@ class CommandService : Service() {
 
         // 设置命令执行超时时间，例如 15 秒
         private const val COMMAND_TIMEOUT_MS = 15000L
+
+        // [LOCAL FEATURE] 运行状态导出固定落到主用户下载目录（user 0 的 FUSE 视图），调用方不能指定任意路径。
+        private const val STATUS_EXPORT_MAX_BYTES = 512 * 1024
+        private val STATUS_EXPORT_PATH =
+            Regex("^/mnt/user/0/emulated/0/Download/sesame-AG/status/status-[A-Za-z0-9._-]+\\.json$")
     }
 
     /**
@@ -76,6 +81,11 @@ class CommandService : Service() {
 
     @Volatile
     private var captureSessionProvider: ICaptureSession? = null
+
+    // [LOCAL FEATURE] 状态导出写入复用已探测的 Root 通道，避免每次导出都重新探测 su。
+    @Volatile
+    private var cachedRootCommandFactory: ((String) -> java.lang.Process)? = null
+    private val statusExportLock = Any()
 
     private val binder = object : ICommandService.Stub() {
         override fun beginStoreTransaction(client: IBinder): io.github.aoguai.sesameag.IStoreTransaction {
@@ -103,6 +113,20 @@ class CommandService : Service() {
         override fun openLogStream(channel: String, processName: String): android.os.ParcelFileDescriptor {
             enforceTrustedCaller()
             return io.github.aoguai.sesameag.storage.StoreLogs.open(channel, processName)
+        }
+
+        override fun readLogTail(channel: String, maxLines: Int): String {
+            enforceTrustedCaller()
+            return io.github.aoguai.sesameag.storage.StoreLogs.readTail(channel, maxLines)
+        }
+
+        override fun writeStatusExport(path: String?, content: String?): Boolean {
+            enforceTrustedCaller()
+            val target = path ?: return false
+            if (!STATUS_EXPORT_PATH.matches(target)) throw SecurityException("status export path rejected")
+            val body = content ?: return false
+            if (body.toByteArray(Charsets.UTF_8).size > STATUS_EXPORT_MAX_BYTES) return false
+            return writeStatusExportAsRoot(target, body)
         }
 
         override fun executeCommand(command: String, callback: ICallback?) {
@@ -225,7 +249,7 @@ class CommandService : Service() {
 
         override fun verifyRuntimeIdentity(expectedModuleUid: Int, expectedModuleSourceDir: String?): Boolean {
             val callerUid = enforceTrustedCaller()
-            if (expectedModuleUid !in 0 until 100_000 || expectedModuleSourceDir.isNullOrBlank()) return false
+            if (expectedModuleUid <= 0 || expectedModuleSourceDir.isNullOrBlank()) return false
             val identity = Binder.clearCallingIdentity()
             return try {
                 @Suppress("DEPRECATION")
@@ -246,7 +270,6 @@ class CommandService : Service() {
                     moduleInfo.uid == expectedModuleUid &&
                     moduleInfo.sourceDir == expectedModuleSourceDir &&
                     targetInfo.packageName == General.PACKAGE_NAME &&
-                    targetInfo.uid in 0 until 100_000 &&
                     callerUid == targetInfo.uid &&
                     !targetInfo.sourceDir.isNullOrBlank()
                 if (!accepted) {
@@ -314,11 +337,49 @@ class CommandService : Service() {
         }
     }
 
-    /** 在切换协程或清除 Binder 身份前校验调用者，避免转借执行器权限。 */
+    /**
+     * [LOCAL FEATURE] 通过 Root 通道把运行状态写入主用户下载目录。
+     *
+     * 内容先落到模块缓存文件，再由 Root 复制到目标路径，避免把 JSON 拼进命令行或依赖 su 的 stdin。
+     * 目标位于 /mnt/user/0/emulated/0（user 0 的 FUSE 视图），写入会经过 MediaProvider，
+     * 无需 chown/scan_file；直写 /data/media 反而绕过 FUSE，让 Syncthing 读到缓存旧值。
+     */
+    private fun writeStatusExportAsRoot(target: String, body: String): Boolean = synchronized(statusExportLock) {
+        val staging = File(cacheDir, "status-export.json")
+        try {
+            staging.writeText(body, Charsets.UTF_8)
+            val directory = target.substringBeforeLast('/')
+            val temporary = "$target.tmp"
+            val command =
+                "mkdir -p ${shellQuote(directory)}" +
+                    " && cp -f ${shellQuote(staging.absolutePath)} ${shellQuote(temporary)}" +
+                    " && mv -f ${shellQuote(temporary)} ${shellQuote(target)}"
+            val process = rootCommandFactory()(command)
+            val exitCode = process.waitFor()
+            if (exitCode != 0) Log.w(TAG, "状态导出写入失败: exit=$exitCode target=$target")
+            exitCode == 0
+        } catch (e: Exception) {
+            // Root 通道可能失效（su 被回收/撤销），下次写入重新探测。
+            cachedRootCommandFactory = null
+            Log.e(TAG, "状态导出写入异常", e)
+            false
+        } finally {
+            staging.delete()
+        }
+    }
+
+    private fun rootCommandFactory(): (String) -> java.lang.Process =
+        cachedRootCommandFactory
+            ?: io.github.aoguai.sesameag.service.patch.SafeRootShell()
+                .streamingCommandFactory()
+                .also { cachedRootCommandFactory = it }
+
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    /** 在切换协程或清除 Binder 身份前校验调用者，避免转借执行器权限；调用方必须与目标应用同 Android 用户。 */
     private fun enforceTrustedCaller(): Int {
         val callerUid = Binder.getCallingUid()
-        if (Process.myUid() !in 0 until 100_000 ||
-            packageName != General.MODULE_PACKAGE_NAME || applicationInfo.uid != Process.myUid()
+        if (packageName != General.MODULE_PACKAGE_NAME || applicationInfo.uid != Process.myUid()
         ) {
             throw SecurityException("Untrusted command service instance")
         }
@@ -327,7 +388,7 @@ class CommandService : Service() {
         try {
             @Suppress("DEPRECATION")
             val target = packageManager.getApplicationInfo(General.PACKAGE_NAME, 0)
-            if (callerUid != target.uid || target.uid !in 0 until 100_000 ||
+            if (callerUid != target.uid ||
                 target.packageName != General.PACKAGE_NAME || target.sourceDir.isNullOrBlank()
             ) {
                 throw SecurityException("Untrusted command service caller")

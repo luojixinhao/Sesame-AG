@@ -10,12 +10,13 @@ import java.util.concurrent.Executors
 
 /** Short-lived Shizuku transport, bound only while the user-requested migration is running. */
 @Keep
-class MigrationUserService(context: Context) : IMigrationReader.Stub() {
-    private val moduleUid = context.packageManager.getApplicationInfo(General.MODULE_PACKAGE_NAME, 0).uid
+class MigrationUserService(private val context: Context) : IMigrationReader.Stub() {
     private val workers = Executors.newCachedThreadPool()
 
     override fun execute(command: String): ParcelFileDescriptor {
-        check(Process.myUid() == 0 && Binder.getCallingUid() == moduleUid) { "Migration requires the module and UID 0" }
+        check(Process.myUid() == 0 && isModuleCaller(Binder.getCallingUid())) {
+            "Migration requires the module and UID 0"
+        }
         val pipe = ParcelFileDescriptor.createReliablePipe()
         workers.execute {
             var process: java.lang.Process? = null
@@ -40,4 +41,11 @@ class MigrationUserService(context: Context) : IMigrationReader.Stub() {
         workers.shutdownNow()
         kotlin.system.exitProcess(0)
     }
+
+    /**
+     * Shizuku 用户服务进程运行在服务器所在用户（主用户），调用方可能来自分身等其他 Android 用户，
+     * 因此不能按主用户下的模块 UID 比对，改为按 UID 反查包名确认调用者就是模块本人。
+     */
+    private fun isModuleCaller(uid: Int): Boolean =
+        context.packageManager.getPackagesForUid(uid)?.contains(General.MODULE_PACKAGE_NAME) == true
 }

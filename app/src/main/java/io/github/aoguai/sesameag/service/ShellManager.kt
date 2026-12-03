@@ -136,8 +136,26 @@ class ShellManager(context: Context) {
     suspend fun exec(command: String, refreshExecutor: Boolean = true): ShellResult {
         if (refreshExecutor) selectExecutor()
         val shell = selectedShell ?: return ShellResult( "", "No valid Root/Shizuku shell found.",-1)
-        Log.d(TAG, "执行命令: $command (via $selectedName)")
-        return shell.exec(command, 5_000L)
+        val lines = command.split('\n').map(String::trim).filter(String::isNotEmpty)
+        if (lines.size <= 1) {
+            Log.d(TAG, "执行命令: $command (via $selectedName)")
+            return shell.exec(command, 5_000L)
+        }
+        // [LOCAL FEATURE] Shizuku 执行器使用 Runtime.exec(String)，不解释 ; / && / sleep 等 shell 语法；
+        // 多行命令改为逐行顺序执行，保证“先 force-stop 再 am start”真正生效。
+        val stdout = StringBuilder()
+        var lastError = ""
+        var lastExit = 0
+        lines.forEachIndexed { index, line ->
+            if (index > 0) kotlinx.coroutines.delay(1_000L)
+            Log.d(TAG, "执行命令[$index]: $line (via $selectedName)")
+            val result = shell.exec(line, 5_000L)
+            stdout.append(result.stdout)
+            lastError = result.stderr
+            lastExit = result.exitCode
+            if (!result.isSuccess) return ShellResult(stdout.toString(), lastError, lastExit)
+        }
+        return ShellResult(stdout.toString(), lastError, lastExit)
     }
 }
 
