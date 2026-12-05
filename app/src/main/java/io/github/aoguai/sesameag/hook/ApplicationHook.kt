@@ -1409,6 +1409,13 @@ class ApplicationHook {
                     // ignore
                 }
 
+                // [LOCAL FEATURE] 外部配置热重载：DataStore 就绪后开始轮询 status/config-<账号>.json。
+                try {
+                    ExternalConfigWatcher.start(userId)
+                } catch (failure: Throwable) {
+                    Log.printStackTrace(TAG, "启动外部配置监听失败", failure)
+                }
+
                 // 仅在用户开启“抓包调试模式”时启动调试 HTTP 服务（release 也可用）
                 try {
                     if (debugMode.value == true) {
@@ -1532,6 +1539,8 @@ class ApplicationHook {
                 ApplicationResumeCoordinator.reset()
                 lastExecTime = 0
                 EnergyWaitingManager.resetForSessionSwitch(reason)
+                // [LOCAL FEATURE] 会话销毁时停止外部配置轮询，账号切换后由 initHandler 重新启动。
+                ExternalConfigWatcher.stop()
                 try {
                     io.github.aoguai.sesameag.util.DataStore
                         .shutdown()

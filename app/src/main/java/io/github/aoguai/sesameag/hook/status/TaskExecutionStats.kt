@@ -29,6 +29,9 @@ object TaskExecutionStats {
 
     data class Snapshot(
         var tasks: MutableMap<String, Counters> = LinkedHashMap(),
+        // [LOCAL FEATURE] 当日计数：dayKey 为本地日期 yyyy-MM-dd，跨天后清空 today 重新累计。
+        var dayKey: String = "",
+        var today: MutableMap<String, Counters> = LinkedHashMap(),
     )
 
     private val cache = HashMap<String, Snapshot>()
@@ -68,7 +71,23 @@ object TaskExecutionStats {
         if (taskName.isBlank()) return
         val owner = ownerKey(userId)
         val snapshot = load(owner)
-        val counters = snapshot.tasks.getOrPut(taskName) { Counters() }
+        val now = System.currentTimeMillis()
+        bump(snapshot.tasks.getOrPut(taskName) { Counters() }, outcome, now)
+        // [LOCAL FEATURE] 跨天先清空当日计数，再累加本次结果。
+        val dayKey = dayKey(now)
+        if (snapshot.dayKey != dayKey) {
+            snapshot.dayKey = dayKey
+            snapshot.today.clear()
+        }
+        bump(snapshot.today.getOrPut(taskName) { Counters() }, outcome, now)
+        persist(owner, snapshot)
+    }
+
+    private fun bump(
+        counters: Counters,
+        outcome: TaskExecutionOutcome,
+        now: Long,
+    ) {
         counters.total += 1L
         when (outcome) {
             TaskExecutionOutcome.SUCCESS -> counters.success += 1L
@@ -77,13 +96,17 @@ object TaskExecutionStats {
             TaskExecutionOutcome.CANCELLED -> counters.cancelled += 1L
             TaskExecutionOutcome.DEFERRED -> counters.deferred += 1L
         }
-        counters.lastAtMs = System.currentTimeMillis()
-        persist(owner, snapshot)
+        counters.lastAtMs = now
     }
+
+    private fun dayKey(nowMs: Long): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(nowMs))
 
     @Synchronized
     fun snapshot(userId: String?): List<Map<String, Any?>> {
         val snapshot = load(ownerKey(userId))
+        // [LOCAL FEATURE] 跨过午夜但当天还没执行过任务时，当日计数按 0 处理。
+        val today = if (snapshot.dayKey == dayKey(System.currentTimeMillis())) snapshot.today else emptyMap()
         return snapshot.tasks.entries
             .sortedWith(compareByDescending<Map.Entry<String, Counters>> { it.value.total }.thenBy { it.key })
             .map { (name, counters) ->
@@ -96,9 +119,21 @@ object TaskExecutionStats {
                     "cancelled" to counters.cancelled,
                     "deferred" to counters.deferred,
                     "lastAtMs" to counters.lastAtMs,
+                    "today" to countersMap(today[name]),
                 )
             }
     }
+
+    private fun countersMap(counters: Counters?): Map<String, Any?> =
+        linkedMapOf(
+            "total" to (counters?.total ?: 0L),
+            "success" to (counters?.success ?: 0L),
+            "failed" to (counters?.failed ?: 0L),
+            "skipped" to (counters?.skipped ?: 0L),
+            "cancelled" to (counters?.cancelled ?: 0L),
+            "deferred" to (counters?.deferred ?: 0L),
+            "lastAtMs" to (counters?.lastAtMs ?: 0L),
+        )
 
     private fun persist(
         owner: String,

@@ -8,6 +8,7 @@ import android.content.ServiceConnection
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import io.github.aoguai.sesameag.BuildConfig
 import io.github.aoguai.sesameag.ICallback
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /**
  * 命令服务客户端工具类
@@ -90,6 +92,69 @@ object CommandUtil {
     } catch (e: Exception) {
         android.util.Log.w(TAG, "写入运行状态导出失败", e)
         false
+    }
+
+    /**
+     * [LOCAL FEATURE] 经模块存储服务读取主用户下载目录中的外部配置。
+     *
+     * 目标应用进程只能访问所在用户的存储，主用户目录必须由 Root 通道读回；
+     * 配置可过 MB，因此通过文件描述符读取，避免 Binder 事务体积限制。
+     * 文件不存在、读取失败或服务未连接时返回 null。
+     */
+    fun readStatusConfig(userId: String): String? {
+        val descriptor =
+            try {
+                storageService().readStatusConfig(userId)
+            } catch (e: RemoteException) {
+                handleServiceLost()
+                null
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "读取外部配置失败", e)
+                null
+            } ?: return null
+        return try {
+            ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "读取外部配置内容失败", e)
+            null
+        }
+    }
+
+    /**
+     * [LOCAL FEATURE] 把内部配置原文镜像到主用户下载目录的外部文件。
+     *
+     * 写端放到独立线程：同步 Binder 调用会等待管道数据，不能占用调用方的 IO 线程池。
+     */
+    fun writeStatusConfig(userId: String, content: String): Boolean {
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        val writer =
+            thread(start = false, isDaemon = true, name = "SesameConfigMirrorWriter") {
+                val output = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+                try {
+                    output.write(content.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    output.close()
+                } catch (failure: Exception) {
+                    runCatching { pipe[1].closeWithError(failure.message ?: "write failed") }
+                } finally {
+                    runCatching { output.close() }
+                }
+            }
+        return try {
+            writer.start()
+            storageService().writeStatusConfig(userId, pipe[0])
+            true
+        } catch (e: RemoteException) {
+            handleServiceLost()
+            false
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "写入外部配置镜像失败", e)
+            false
+        } finally {
+            pipe[0].close()
+            runCatching { pipe[1].close() }
+            writer.interrupt()
+        }
     }
 
     suspend fun connectStorage(context: Context): Boolean {

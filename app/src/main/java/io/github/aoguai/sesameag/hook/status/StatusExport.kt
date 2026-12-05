@@ -54,7 +54,10 @@ object StatusExport {
     private const val TAG = "StatusExport"
     private const val SCHEMA_VERSION = 1
     private const val WRITE_INTERVAL_MS = 15_000L
-    private const val RUN_TICK_MS = 15_000L
+    // [LOCAL FEATURE] 运行期刷新间隔 60 秒：任务进行中由 task 结果变化即时触发写入，
+    // 这个定时刷新只保证 dashboard 的粒度；真正影响 Syncthing 上传的是写入方式（原地覆盖，
+    // 见 CommandService.copyInPlace），与刷新频率无关。
+    private const val RUN_TICK_MS = 60_000L
     private const val HEARTBEAT_INTERVAL_MS = 5 * 60_000L
     private const val EXPORT_DIR = "sesame-AG/status"
     // [LOCAL FEATURE] 状态文件写到主用户（user 0）下载目录，由电脑端 Syncthing 同步；
@@ -73,6 +76,16 @@ object StatusExport {
     private const val MAX_SUSPENDED_ITEMS = 40
     private const val RECORD_LOG_LINES = 100
     private const val RECORD_LOG_CACHE_MS = 60_000L
+    // [LOCAL FEATURE] 存储服务断连后的重连间隔，避免心跳期间反复绑定。
+    private const val STORAGE_RECONNECT_INTERVAL_MS = 5 * 60_000L
+
+    /** 上一次成功写入的实质内容指纹，用于跳过重复写入（`updatedAt` 每轮都变，不能直接比 JSON）。 */
+    @Volatile
+    private var lastWrittenFingerprint: String? = null
+
+    /** 上一次实际落盘的时间，用于内容不变时的强制心跳刷新。 */
+    @Volatile
+    private var lastWrittenAt = 0L
 
     private val UNSAFE_FILE_NAME_CHARS = Regex("[^A-Za-z0-9._-]+")
 
@@ -103,6 +116,12 @@ object StatusExport {
     private var recordLogTailCache: List<String> = emptyList()
 
     private val recordLogTailAt = AtomicLong(0L)
+
+    // [LOCAL FEATURE] 存储服务断连后的重连节流状态。
+    private val storageReconnectQueued = AtomicBoolean(false)
+
+    @Volatile
+    private var lastStorageReconnectAt = 0L
 
     private data class TaskResult(
         val outcome: String,
@@ -190,6 +209,22 @@ object StatusExport {
         }
     }
 
+    /**
+     * [LOCAL FEATURE] 生成“实质内容”指纹：剔除每轮都会变化的字段。
+     *
+     * `updatedAt`/`updatedAtText`/`reason` 只表示“这次快照的时机”，不代表状态变化；
+     * 保留它们写入文件可让电脑端区分待命与退出，但不能用于判断是否需要重写。
+     */
+    private fun snapshotFingerprint(snapshot: Map<String, Any?>): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        snapshot.forEach { (key, value) ->
+            if (key == "updatedAt" || key == "updatedAtText" || key == "reason") return@forEach
+            digest.update(key.toByteArray(Charsets.UTF_8))
+            digest.update(ServerCommon.jsonMapper.writeValueAsBytes(value))
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private fun writeNow(reason: String) {
         synchronized(writeLock) {
             val context = ApplicationHook.appContext ?: return
@@ -197,15 +232,38 @@ object StatusExport {
             try {
                 val session = runCatching { AccountSessionCoordinator.currentSession() }.getOrNull()
                 val activeUserId = session?.userId
+                val snapshot = buildSnapshot(reason, session)
                 val json =
                     ServerCommon.jsonMapper
                         .writerWithDefaultPrettyPrinter()
-                        .writeValueAsString(buildSnapshot(reason, session))
+                        .writeValueAsString(snapshot)
+                // 指纹剔除每次都变的字段，只反映真正的状态变化。
+                val fingerprint = snapshotFingerprint(snapshot)
                 val fileName = exportFileName(activeUserId)
+                // [LOCAL FEATURE] 内容没变就不重写文件。
+                // 只比较实质内容：`updatedAt`/`reason` 每次都会变，不能作为“是否值得重写”的依据；
+                // 但保留它们，让“进程还活着”的心跳仍然按时刷新文件时间。
+                // 内容无实质变化时不重写，减少无意义的落盘与同步流量；
+                // 但超过心跳间隔仍强制刷新一次，让电脑端能区分“待命中”与“进程已退出”。
+                val now = System.currentTimeMillis()
+                if (fingerprint == lastWrittenFingerprint && now - lastWrittenAt < HEARTBEAT_INTERVAL_MS) {
+                    lastWriteAt.set(now)
+                    return
+                }
                 if (writeToPrimaryUser(fileName, json)) {
+                    lastWrittenFingerprint = fingerprint
+                    lastWrittenAt = now
                     removeLegacyExports(context)
+                    // 主用户写入恢复后，清掉之前回退期间产生的 " (N)" 冲突副本。
+                    removeConflictCopies(context, fileName)
                 } else {
+                    // [LOCAL FEATURE] 模块覆盖安装/进程重建后 binder 会断开且不会自动重连，
+                    // 之后每次心跳都只能走 MediaStore 回退并产生重复文件；这里后台发起重连，
+                    // 成功后的下一次心跳回到主用户写入。
+                    scheduleStorageReconnect(context)
                     writeToDownloads(context, fileName, json)
+                    lastWrittenFingerprint = fingerprint
+                    lastWrittenAt = now
                     if (activeUserId != null) removeStaleExports(context, fileName)
                 }
                 if (exportLogged.compareAndSet(false, true)) {
@@ -215,6 +273,31 @@ object StatusExport {
                 if (failureLogged.compareAndSet(false, true)) {
                     Log.printStackTrace(TAG, "导出运行状态失败", e)
                 }
+            }
+        }
+    }
+
+    /**
+     * [LOCAL FEATURE] 存储服务断连后在后台重新绑定，最多每 5 分钟一次。
+     *
+     * 绑定本身会阻塞等待，不能在状态写入线程里同步等待；这里只发起重连，成功后的下一次心跳自然走主用户写入。
+     */
+    private fun scheduleStorageReconnect(context: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastStorageReconnectAt < STORAGE_RECONNECT_INTERVAL_MS) return
+        if (!storageReconnectQueued.compareAndSet(false, true)) return
+        lastStorageReconnectAt = now
+        GlobalThreadPools.execute(Dispatchers.IO) {
+            try {
+                val connected = runCatching { CommandUtil.connectStorage(context) }
+                    .onFailure { Log.printStackTrace(TAG, "重连模块存储服务失败", it) }
+                    .getOrDefault(false)
+                if (connected) {
+                    primaryWriteFailureLogged.set(false)
+                    Log.record(TAG, "模块存储服务已重连，恢复主用户状态写入")
+                }
+            } finally {
+                storageReconnectQueued.set(false)
             }
         }
     }
@@ -591,6 +674,39 @@ object StatusExport {
                 arrayOf("${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/", "status-%.json"),
             )
         }
+    }
+
+    /**
+     * [LOCAL FEATURE] 清理同名状态文件的 MediaStore 冲突副本（`status-<账号> (N).json`）。
+     *
+     * MediaStore 在目录里已有同名文件、但自身没有对应行时会自动改名插入；
+     * 主用户写入恢复后这些副本不再更新，留着只会让电脑端看到重复的旧卡片。
+     */
+    private fun removeConflictCopies(
+        context: Context,
+        fileName: String,
+    ) {
+        val base = fileName.removeSuffix(".json")
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/"
+        runCatching {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+            resolver
+                .query(
+                    collection,
+                    projection,
+                    "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+                    arrayOf(relativePath, "$base (%).json"),
+                    null,
+                )
+                ?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
+                        runCatching { resolver.delete(uri, null, null) }
+                    }
+                }
+        }.onFailure { Log.printStackTrace(TAG, "清理状态冲突副本失败", it) }
     }
 
     private fun writeToDownloads(

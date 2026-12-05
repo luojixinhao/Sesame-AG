@@ -18,6 +18,8 @@ interface ICommandService {
     ParcelFileDescriptor openLogStream(String channel, String processName);
     String readLogTail(String channel, int maxLines);
     boolean writeStatusExport(String path, String content);
+    ParcelFileDescriptor readStatusConfig(String userId);
+    void writeStatusConfig(String userId, in ParcelFileDescriptor source);
     void executeCommand(String command, ICallback callback);
     void registerListener(IStatusListener listener);
     void unregisterListener(IStatusListener listener);
