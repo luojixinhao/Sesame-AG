@@ -60,6 +60,7 @@ class BaseModel : Model() {
         modelFields.addField(setMaxErrorCount) // 异常次数阈值
         modelFields.addField(customRpcScheduleEnable) // 自定义RPC(配置文件+定时执行)
         modelFields.addField(debugMode) // 是否开启抓包调试模式
+        modelFields.addField(externalConfigWatchEnabled) // [LOCAL FEATURE] 外部配置自动载入
         modelFields.addField(logTotalSizeCapMb) // 日志归档总容量上限
         modelFields.addField(sendHookData) // 启用Hook数据转发
         modelFields.addField(sendHookDataUrl) // Hook数据转发地址
@@ -336,6 +337,17 @@ class BaseModel : Model() {
         val debugMode: BooleanModelField =
             BooleanModelField("debugMode", "开启RPC抓包", false).withDesc(
                 "抓包总开关。开启后自动记录模块主动 RPC、页面自然流量 RPC，并启动本地调试服务；关闭后停止抓包日志与转发。",
+            )
+
+        /**
+         * [LOCAL FEATURE] 外部配置热重载开关。
+         *
+         * 监听主用户下载目录的 status/config-<账号>.json，外部修改后自动导入并重载工作流。
+         */
+        val externalConfigWatchEnabled: BooleanModelField =
+            BooleanModelField("externalConfigWatchEnabled", "外部配置自动载入", true).withDesc(
+                "开启后每 30 秒检查 Download/sesame-AG/status/config-<账号>.json，内容变化时自动导入并重载任务；" +
+                    "导入内容需与设置页导出的格式一致，非法内容只在日志中提示且不生效。",
             )
 
         /**

@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteCallbackList
 import android.os.RemoteException
@@ -34,6 +35,7 @@ import kotlinx.coroutines.launch
 import io.github.aoguai.sesameag.util.SerialTaskQueue
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -60,6 +62,13 @@ class CommandService : Service() {
         private const val STATUS_EXPORT_MAX_BYTES = 512 * 1024
         private val STATUS_EXPORT_PATH =
             Regex("^/mnt/user/0/emulated/0/Download/sesame-AG/status/status-[A-Za-z0-9._-]+\\.json$")
+        // [LOCAL FEATURE] 外部配置文件固定为 status/config-<账号>.json，账号名只允许安全字符。
+        private const val STATUS_EXPORT_DIR = "/mnt/user/0/emulated/0/Download/sesame-AG/status"
+        // 内容经 ParcelFileDescriptor 传给调用方，不再受 Binder 事务 1 MB 限制；
+        // 这里只做防御性上限，避免误读超大文件。
+        private const val STATUS_CONFIG_MAX_BYTES = 8L * 1024 * 1024
+        private val STATUS_CONFIG_USER_ID = Regex("^[A-Za-z0-9._-]{1,64}$")
+        private const val STATUS_CONFIG_MISSING = "@sesame-missing"
     }
 
     /**
@@ -127,6 +136,30 @@ class CommandService : Service() {
             val body = content ?: return false
             if (body.toByteArray(Charsets.UTF_8).size > STATUS_EXPORT_MAX_BYTES) return false
             return writeStatusExportAsRoot(target, body)
+        }
+
+        // [LOCAL FEATURE] 目标应用进程无法直接访问主用户下载目录，外部配置只能经 Root 通道读写。
+        // 内容通过 ParcelFileDescriptor 传输：配置可过 MB，超过 Binder 事务 1 MB 上限。
+        override fun readStatusConfig(userId: String?): ParcelFileDescriptor? {
+            enforceTrustedCaller()
+            val safeUserId = userId?.trim().orEmpty()
+            if (!STATUS_CONFIG_USER_ID.matches(safeUserId)) throw SecurityException("status config user rejected")
+            return readStatusConfigAsRoot("$STATUS_EXPORT_DIR/config-$safeUserId.json")
+        }
+
+        // [LOCAL FEATURE] 内部配置变更后把原样内容镜像到外部文件（同一份 JSON，不做交换包封装）。
+        override fun writeStatusConfig(
+            userId: String?,
+            source: ParcelFileDescriptor?,
+        ) {
+            enforceTrustedCaller()
+            val safeUserId = userId?.trim().orEmpty()
+            if (!STATUS_CONFIG_USER_ID.matches(safeUserId)) throw SecurityException("status config user rejected")
+            val input = source ?: throw IllegalArgumentException("status config source missing")
+            val target = "$STATUS_EXPORT_DIR/config-$safeUserId.json"
+            ParcelFileDescriptor.AutoCloseInputStream(input).use { stream ->
+                writeStatusConfigAsRoot(target, stream)
+            }
         }
 
         override fun executeCommand(command: String, callback: ICallback?) {
@@ -348,16 +381,9 @@ class CommandService : Service() {
         val staging = File(cacheDir, "status-export.json")
         try {
             staging.writeText(body, Charsets.UTF_8)
-            val directory = target.substringBeforeLast('/')
-            val temporary = "$target.tmp"
-            val command =
-                "mkdir -p ${shellQuote(directory)}" +
-                    " && cp -f ${shellQuote(staging.absolutePath)} ${shellQuote(temporary)}" +
-                    " && mv -f ${shellQuote(temporary)} ${shellQuote(target)}"
-            val process = rootCommandFactory()(command)
-            val exitCode = process.waitFor()
-            if (exitCode != 0) Log.w(TAG, "状态导出写入失败: exit=$exitCode target=$target")
-            exitCode == 0
+            if (copyInPlace(staging.absolutePath, target)) return true
+            Log.w(TAG, "状态导出写入失败: target=$target")
+            false
         } catch (e: Exception) {
             // Root 通道可能失效（su 被回收/撤销），下次写入重新探测。
             cachedRootCommandFactory = null
@@ -368,13 +394,166 @@ class CommandService : Service() {
         }
     }
 
+    /**
+     * [LOCAL FEATURE] 原地覆盖目标文件：直接 `cp` 覆盖，保持目标 inode 不变。
+     *
+     * 不能用“写临时文件 + `mv` 覆盖”的原子落盘：Android 16+/FUSE 上 rename 会换掉 inode，
+     * Syncthing 扫描该文件时路径与句柄两次 stat 拿到不同元数据，报
+     * `hashing: file changed during hashing`，文件长期无法上传、电脑端一直是旧版本
+     * （10.31.30.80 实测：每次 rename 后扫描必失败，原地覆盖则全部成功）。
+     * 内容先落在模块缓存，再整份复制；半截内容只存在一次 `cp` 的时间，下一轮写入会自行修正。
+     */
+    private fun copyInPlace(sourcePath: String, target: String): Boolean {
+        // 多行简单命令由 ShellManager 逐行执行：Shizuku 按空格切分且不解释引号，路径不能带引号。
+        val command =
+            "mkdir -p ${target.substringBeforeLast('/')}\n" +
+                "cp -f $sourcePath $target"
+        return runPrivilegedCommand(command)
+    }
+
+    /**
+     * [LOCAL FEATURE] 用当前可用的特权执行器运行命令，返回是否成功。
+     *
+     * 优先走 [ShellManager]：它同时支持 su 与 Shizuku，部分设备只授权了 Shizuku（如 10.31.30.80）；
+     * 直连 su 的探测在那些设备上必然失败，导致状态导出与外部配置镜像双双不可用。
+     *
+     * 注意 Shizuku 走 `Runtime.exec(String)`，不经过 shell，引号与 `&&`/`;` 都不会被解释，
+     * 因此这里只传多行简单命令（每行一条），由 [ShellManager] 逐行顺序执行。
+     */
+    private fun runPrivilegedCommand(command: String): Boolean {
+        // 状态导出与配置镜像可能在服务尚未执行过命令时触发，这里补齐执行器初始化。
+        ensureShellManager()
+        val manager = shellManager
+        if (manager != null) {
+            val selected = runCatching { manager.selectedName }.getOrDefault("no_executor")
+            if (selected == "no_executor") {
+                runCatching { kotlinx.coroutines.runBlocking { manager.refreshSelection(notifyUnavailable = false) } }
+                    .onFailure { Log.w(TAG, "刷新特权执行器失败: ${it.message}") }
+            }
+            if (manager.selectedName != "no_executor") {
+                // 这些调用来自 Binder 线程或状态写入线程，必须有界返回，不能无限等待执行器。
+                val result =
+                    runCatching { kotlinx.coroutines.runBlocking { manager.exec(command, refreshExecutor = false) } }
+                        .getOrElse { failure ->
+                            Log.w(TAG, "特权命令执行异常: ${failure.message}")
+                            null
+                        }
+                if (result != null && result.isSuccess) return true
+                if (result != null) {
+                    Log.w(
+                        TAG,
+                        "特权命令失败: exit=${result.exitCode} err=${result.stderr.take(200)} via=${manager.selectedName}",
+                    )
+                }
+                return false
+            }
+        }
+        return runRootProcess(command)
+    }
+
+    /** 直连 su 的兜底通道，仅在 ShellManager 不可用时使用；su 经 shell -c，可把多行并入一条。 */
+    private fun runRootProcess(command: String): Boolean = try {
+        val single = command.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" && ")
+        val process = rootCommandFactory()(single)
+        process.errorStream.bufferedReader().use { it.readText() }
+        process.waitFor() == 0
+    } catch (e: Exception) {
+        // Root 通道可能失效（su 被回收/撤销或被拒绝授权），下次写入重新探测。
+        cachedRootCommandFactory = null
+        throw e
+    }
+
     private fun rootCommandFactory(): (String) -> java.lang.Process =
         cachedRootCommandFactory
             ?: io.github.aoguai.sesameag.service.patch.SafeRootShell()
                 .streamingCommandFactory()
                 .also { cachedRootCommandFactory = it }
 
+    /**
+     * [LOCAL FEATURE] 经 Root 通道把主用户下载目录中的外部配置读回给调用方。
+     *
+     * 导出包可能达到数 MB，无法放进 Binder 事务，因此把内容暂存为模块缓存文件后
+     * 以只读 ParcelFileDescriptor 返回：
+     * - 文件不存在或读取失败：返回 null（调用方按“暂无可应用配置”处理）。
+     * - 超过 [STATUS_CONFIG_MAX_BYTES]：返回 null 并记录日志，避免误读超大文件。
+     */
+    private fun readStatusConfigAsRoot(target: String): ParcelFileDescriptor? = synchronized(statusExportLock) {
+        val staging = File(cacheDir, "status-config.json")
+        try {
+            staging.delete()
+            // 多行简单命令：第一行用 `cp` 的失败退出码表示“文件不存在”，无需 shell 分支语法。
+            // 镜像由 root 执行时 staging 属主是 root，必须放开读权限，否则本进程无法 open。
+            val command =
+                "cp -f $target ${staging.absolutePath}\n" +
+                    "chmod 644 ${staging.absolutePath}"
+            val copied =
+                runCatching { runPrivilegedCommand(command) }.getOrElse { failure ->
+                    Log.w(TAG, "读取外部配置异常: ${failure.message}")
+                    false
+                }
+            if (!copied || !staging.isFile) {
+                // 命令失败通常意味着文件不存在（exit 3）或执行器不可用；
+                // 后者由调用方在下次轮询重试，这里不再刷错误日志。
+                staging.delete()
+                return null
+            }
+            if (staging.length() > STATUS_CONFIG_MAX_BYTES) {
+                Log.w(TAG, "外部配置超出大小限制，已忽略: $target size=${staging.length()}")
+                staging.delete()
+                return null
+            }
+            return ParcelFileDescriptor.open(staging, ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (e: Exception) {
+            cachedRootCommandFactory = null
+            Log.e(TAG, "读取外部配置异常", e)
+            null
+        }
+    }
+
     private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    /**
+     * [LOCAL FEATURE] 把内部配置的原始 JSON 镜像到主用户下载目录。
+     *
+     * 内容先落到模块缓存，再由 Root 原地覆盖目标文件，避免把 JSON 拼进命令行；
+     * 必须保持目标 inode 不变（见 [copyInPlace]），否则 Syncthing 无法完成哈希。
+     */
+    private fun writeStatusConfigAsRoot(
+        target: String,
+        source: java.io.InputStream,
+    ): Boolean = synchronized(statusExportLock) {
+        val staging = File(cacheDir, "status-config-out.json")
+        try {
+            FileOutputStream(staging).use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > STATUS_CONFIG_MAX_BYTES) {
+                        Log.w(TAG, "内部配置超出镜像上限，已跳过: size>${STATUS_CONFIG_MAX_BYTES}")
+                        return false
+                    }
+                    output.write(buffer, 0, read)
+                }
+                output.fd.sync()
+            }
+            val written =
+                runCatching { copyInPlace(staging.absolutePath, target) }.getOrElse { failure ->
+                    Log.w(TAG, "外部配置镜像写入异常: ${failure.message}")
+                    false
+                }
+            if (!written) Log.w(TAG, "外部配置镜像写入失败: target=$target")
+            written
+        } catch (e: Exception) {
+            cachedRootCommandFactory = null
+            Log.e(TAG, "外部配置镜像写入异常", e)
+            false
+        } finally {
+            staging.delete()
+        }
+    }
 
     /** 在切换协程或清除 Binder 身份前校验调用者，避免转借执行器权限；调用方必须与目标应用同 Android 用户。 */
     private fun enforceTrustedCaller(): Int {
