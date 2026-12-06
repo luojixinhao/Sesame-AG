@@ -278,6 +278,16 @@ class Config private constructor() {
         @JvmStatic
         fun isLegalAcceptedForCurrentVersion(): Boolean = INSTANCE.hasAcceptedLegalForCurrentVersion()
 
+        /**
+         * [LOCAL FEATURE] 免界面确认协议（仅用于本地验证/自动化调试）。
+         *
+         * 正常流程仍应在模块首页手动勾选；此方法把协议版本写入配置文件，
+         * 供无法操作界面时（如脚本化验证）快速恢复执行条件。
+         */
+        @JvmStatic
+        fun acceptLegalForVerification(userId: String?): Boolean =
+            saveLegalAcceptedForCurrentVersion(userId, true)
+
         @JvmStatic
         fun setLegalAcceptedForCurrentVersion(accepted: Boolean) {
             INSTANCE.updateLegalAcceptedForCurrentVersion(accepted)
