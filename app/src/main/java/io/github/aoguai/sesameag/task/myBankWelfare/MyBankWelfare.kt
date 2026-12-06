@@ -789,6 +789,15 @@ class MyBankWelfare : ModelTask() {
             val pointBalance = response.optJSONObject("result")?.opt("pointBalance")?.toString().orEmpty()
                 .ifBlank { response.opt("pointBalance")?.toString().orEmpty() }
             if (pointBalance.isNotBlank()) {
+                // [LOCAL FEATURE] 同步到面板指标：福利金余额。
+                runCatching {
+                    pointBalance.trim().toBigDecimalOrNull()?.toLong()?.let { balance ->
+                        io.github.aoguai.sesameag.core.state.MetricStore.put(
+                            io.github.aoguai.sesameag.core.state.MetricStore.Keys.MYBANK_WELFARE_POINT,
+                            balance,
+                        )
+                    }
+                }.onFailure { Log.printStackTrace(TAG, "写入福利金指标失败", it) }
                 Log.mybank("${BUSINESS_NAME}💰当前可用福利金${formatDecimalAmount(pointBalance)}")
             }
         } catch (t: Throwable) {

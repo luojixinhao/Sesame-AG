@@ -193,11 +193,15 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         TaskCommon.update()
         val energyOnlyMode = TaskCommon.IS_ENERGY_TIME
 
+        // [LOCAL FEATURE] 到期解除 + 状态判定（只读 lxself-state.json，不动配置）。
+        runCatching { io.github.aoguai.sesameag.core.guard.RiskGovernor.purgeExpired() }
+
         // 1. 筛选任务
         val tasksToRun = taskList.filter { task ->
             task.isEnable() &&
                 !CustomSettings.isOnceDailyBlackListed(task.getName(), status) &&
-                (!energyOnlyMode || task is AntForest)
+                (!energyOnlyMode || task is AntForest) &&
+                !isBlockedByRisk(task)
         }
 
         val excludedCount = taskList.count { it.isEnable() } - tasksToRun.size
@@ -302,6 +306,25 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 executeSingleTask(task, round)
             }
         }
+    }
+
+    /**
+     * [LOCAL FEATURE] 大项是否处于风控屏蔽/暂停窗口。
+     *
+     * 只读 `lxself-state.json`：命中时不执行该大项，但**不修改任何配置**。
+     */
+    private fun isBlockedByRisk(task: ModelTask): Boolean {
+        return runCatching {
+            val modelCode = task.javaClass.simpleName
+            val key = io.github.aoguai.sesameag.core.catalog.ItemKey.model(modelCode)
+            val reason = io.github.aoguai.sesameag.core.guard.RiskGovernor.holdingReason(key)
+            if (reason != null) {
+                Log.record(TAG, "⛔ 跳过 ${task.getName()}：$reason")
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
     }
 
     private fun buildExecutionBatches(tasks: List<ModelTask>): List<List<ModelTask>> {

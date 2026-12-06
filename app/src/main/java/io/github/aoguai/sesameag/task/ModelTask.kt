@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.task
 
 import android.annotation.SuppressLint
+import io.github.aoguai.sesameag.core.guard.RiskGovernor
 import io.github.aoguai.sesameag.data.RuntimeInfo
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.AccountSessionIdentity
@@ -169,11 +170,17 @@ abstract class ModelTask : Model() {
     open fun check(): Boolean {
         TaskCommon.update()
 
-        // [LOCAL FEATURE] 风控自动屏蔽：到期恢复原开关，屏蔽期内强制关闭命中的配置小项。
+        // [LOCAL FEATURE] 风控治理：到期解除 + 只读状态判定，全程不修改配置。
+        // 旧 RiskItemSuspender.enforceForModel 会把命中项的 enable 写回 false，与“配置只能人工修改”冲突。
         runCatching {
-            RiskItemSuspender.restoreExpiredIfNeeded()
-            RiskItemSuspender.enforceForModel(javaClass.simpleName)
-        }.onFailure { Log.printStackTrace("风控项自动屏蔽检查失败", it) }
+            RiskGovernor.purgeExpired()
+            val modelCode = javaClass.simpleName
+            val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(modelCode)
+            RiskGovernor.holdingReason(modelKey)?.let { reason ->
+                recordModuleCheckMessage("⛔ $reason，暂不执行检测！")
+                return false
+            }
+        }.onFailure { Log.printStackTrace("风控状态检查失败", it) }
 
         // 任务级异常暂停：未到期则拦截执行；到期项由 activeTaskPauseMap 惰性清理，通知随之恢复
         val pausedUntil = activeTaskPauseMap()[getName()]
@@ -526,26 +533,76 @@ abstract class ModelTask : Model() {
                         return@submit TaskExecutionOutcome.SKIPPED
                     }
                     val runningName = runningStatusName()
+                    val modelCode = javaClass.simpleName
+                    val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(modelCode)
+                    val executedAtMs = System.currentTimeMillis()
+                    // [LOCAL FEATURE] 小项统计：登记本轮已启用且未被屏蔽的小项。
+                    val participatingItems = runCatching {
+                        io.github.aoguai.sesameag.core.guard.ItemRecorder.begin(modelCode)
+                    }.getOrDefault(emptyList())
+                    io.github.aoguai.sesameag.core.state.ItemStateStore.onRunStart(modelKey)
                     try {
                         isRunning = true
                         addRunCents()
                         report.startupStage = "发布模块运行状态"
                         startTaskRunning(runningName)
                         report.startupStage = "已发布运行状态，等待进入模块"
-                        withContext(report.context) {
-                            executeMultiRoundTask(rounds)
-                            ensureActive()
+                        // [LOCAL FEATURE] 大项级执行上下文：业务内部的 RPC / 响应归因默认落到本大项，
+                        // 能进一步定位到具体小项时由 ItemContext 内层覆盖。
+                        io.github.aoguai.sesameag.core.guard.ItemContext.setCoroutineFallback(modelKey)
+                        try {
+                            withContext(report.context) {
+                                io.github.aoguai.sesameag.core.guard.ItemContext.withSuspend(modelKey) {
+                                    executeMultiRoundTask(rounds)
+                                    ensureActive()
+                                }
+                            }
+                        } finally {
+                            io.github.aoguai.sesameag.core.guard.ItemContext.setCoroutineFallback(null)
                         }
                     } catch (e: CancellationException) {
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
+                            modelKey, success = false,
+                            durationMs = System.currentTimeMillis() - executedAtMs,
+                        )
+                        runCatching {
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
+                                participatingItems, success = false,
+                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
+                            )
+                        }
                         Log.record(TAG, "任务被取消: ${getName()}")
                         throw e
                     } catch (e: Exception) {
                         Log.printStackTrace("startTask err: ${getName()}", e)
                         report.recordException()
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
+                            modelKey, success = false,
+                            durationMs = System.currentTimeMillis() - executedAtMs,
+                        )
+                        runCatching {
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
+                                participatingItems, success = false,
+                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
+                            )
+                        }
                     } finally {
                         isRunning = false
                         finishTaskRunning(runningName)
                         updateRunningNextExec(-1)
+                        io.github.aoguai.sesameag.core.guard.ItemContext.clear()
+                    }
+                    if (!report.hasException) {
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
+                            modelKey, success = true,
+                            durationMs = System.currentTimeMillis() - executedAtMs,
+                        )
+                        runCatching {
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
+                                participatingItems, success = true,
+                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
+                            )
+                        }
                     }
                     if (report.hasException) onTaskRunFailure() else consecutiveFailures.set(0)
                     report.outcome()

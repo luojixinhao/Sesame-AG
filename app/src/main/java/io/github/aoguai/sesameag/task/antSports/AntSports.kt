@@ -1518,6 +1518,13 @@ class AntSports : ModelTask() {
             return
         }
         val safeOriginStep = originStep.coerceAtLeast(0)
+        // [LOCAL FEATURE] 面板指标：今日真实步数（取当日最大值，跨天自动清零）。
+        runCatching {
+            io.github.aoguai.sesameag.core.state.MetricStore.put(
+                io.github.aoguai.sesameag.core.state.MetricStore.Keys.SPORTS_TODAY_STEPS,
+                safeOriginStep.toLong(),
+            )
+        }
         if (cachedTargetDailyStep > 0 && safeOriginStep >= cachedTargetDailyStep) {
             return
         }

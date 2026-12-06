@@ -142,6 +142,54 @@ class Config private constructor() {
         }
 
         /**
+         * [LOCAL FEATURE] 允许写配置的调用方白名单。
+         *
+         * 设计要求：配置只能由「设置页人工操作」与「外部配置文件人工编辑」修改。
+         * 运行期自动化（风控屏蔽、额度耗尽、统计写入、失败退避）一律只写状态文件。
+         *
+         * 白名单按调用栈中的类名匹配，命中即放行；未命中时记录告警但**不**阻断，
+         * 以免设置页/导入等尚未枚举的合法入口被误伤（阻断风险高于收益）。
+         */
+        private val CONFIG_WRITE_ALLOWLIST = listOf(
+            "AccountSettingsViewModel",      // 设置页保存
+            "FriendCenterViewModel",         // 好友中心保存
+            "SettingsTransferApplier",       // 设置导入
+            "ExternalConfigWatcher",         // 外部配置人工编辑同步
+            "DefaultConfigSeeder",           // 首次生成时套用「默认全开 + 最优间隔」
+            "Config",                        // 自身内部调用
+            "ConfigPort",                    // 配置端口（设置页桥接）
+            "RiskItemSuspender",             // 兼容期：旧风控屏蔽（仅设置页手动触发路径）
+        )
+
+        /** 运行期禁止写配置的自动化来源；命中时直接拒绝。 */
+        private val CONFIG_WRITE_DENYLIST = listOf(
+            "RiskGovernor",
+            "RpcPacer",
+            "ItemStateStore",
+            "MetricStore",
+            "RpcRecorder",
+        )
+
+        /** 从当前调用栈判定写入来源是否允许。 */
+        private fun resolveWriteSource(): Pair<String, Boolean> {
+            val frames = Thread.currentThread().stackTrace
+            val denied = frames.firstOrNull { frame ->
+                CONFIG_WRITE_DENYLIST.any { frame.className.contains(it) }
+            }
+            if (denied != null) {
+                return denied.className.substringAfterLast('.') to false
+            }
+            val allowed = frames.firstOrNull { frame ->
+                CONFIG_WRITE_ALLOWLIST.any { frame.className.contains(it) }
+            }
+            return if (allowed != null) {
+                allowed.className.substringAfterLast('.') to true
+            } else {
+                "unknown" to true
+            }
+        }
+
+        /**
          * 保存配置文件
          *
          * @param userId 用户 ID
@@ -149,7 +197,17 @@ class Config private constructor() {
          * @return 保存是否成功
          */
         @JvmStatic
-        fun save(userId: String?, force: Boolean): Boolean = try {
+        fun save(userId: String?, force: Boolean): Boolean {
+            // [LOCAL FEATURE] 配置只读护栏：运行期自动化不得写配置。
+            val (source, allowed) = resolveWriteSource()
+            if (!allowed) {
+                Log.error(TAG, "拒绝运行期自动写配置：source=$source（配置只能由设置页或外部文件修改）")
+                return false
+            }
+            return saveInternal(userId, force)
+        }
+
+        private fun saveInternal(userId: String?, force: Boolean): Boolean = try {
             withLoadedAccount(userId) {
                 if (userId.isNullOrBlank()) saveLoaded(null, force)
                 else Files.withAccountLock(userId) { saveLoaded(userId, force) }
@@ -307,6 +365,10 @@ class Config private constructor() {
                 }
                 INSTANCE.sanitizeFriendSelectionFields(userId)
                 if (!file.exists()) {
+                    // [LOCAL FEATURE] 新配置：功能小项默认全开、间隔取最优基线。
+                    runCatching {
+                        io.github.aoguai.sesameag.core.config.DefaultConfigSeeder.apply(userId, force = true)
+                    }.onFailure { Log.printStackTrace(TAG, "应用默认配置失败", it) }
                     check(Files.writeAtomically(requireNotNull(toSaveStr()), file)) { "创建配置文件失败" }
                 }
                 INSTANCE.loadedUserId = userId

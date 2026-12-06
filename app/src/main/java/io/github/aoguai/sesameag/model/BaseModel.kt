@@ -40,7 +40,8 @@ class BaseModel : Model() {
         modelFields.addField(offlineCooldown) // 离线冷却时间
         modelFields.addField(riskItemSuspendEnabled) // 风控项自动屏蔽
         modelFields.addField(riskItemSuspendHours) // 风控项屏蔽时长
-        modelFields.addField(riskSuspendedItems) // 当前被屏蔽的风控项
+        // [LOCAL FEATURE] 不再提供 riskSuspendedItems 配置字段：
+        // 屏蔽清单是运行时状态，写入 lxself-state.json，面板与设置页只读展示。
         modelFields.addField(taskExecutionRounds) // 轮数
         modelFields.addField(taskMaxConcurrency) // 任务并发数
         modelFields.addField(taskOrderMode)
@@ -148,11 +149,7 @@ class BaseModel : Model() {
                 "命中风控后自动关闭对应小项的时长，默认 24 小时；到期自动恢复用户原开关。",
             )
 
-        /** [LOCAL FEATURE] 当前被风控自动屏蔽的配置小项（只读，由 RiskItemSuspender 刷新）。 */
-        val riskSuspendedItems: ReadOnlyTextModelField =
-            ReadOnlyTextModelField("riskSuspendedItems", "当前风控屏蔽项", "无").withDesc(
-                "只读。显示当前因风控/验证被自动屏蔽的配置小项及其恢复时间，恢复后自动变为“无”。",
-            )
+        /** [LOCAL FEATURE] 风控屏蔽态已移出配置：清单由 lxself-state.json 提供，配置里不再保留该字段。 */
 
         /**
          * 任务执行轮数配置
@@ -166,8 +163,8 @@ class BaseModel : Model() {
          * 任务并发数配置
          */
         val taskMaxConcurrency: IntegerModelField =
-            IntegerModelField("taskMaxConcurrency", "任务并发数", 2, 1, 3).withDesc(
-                "最多同时运行的模块数；调高会增加请求频率和风控概率。",
+            IntegerModelField("taskMaxConcurrency", "任务并发数", 1, 1, 3).withDesc(
+                "最多同时运行的模块数，默认 1（串行）。只有标记为可并行的大项（如新村/绿色经营/网商）会临时提升并发，调高会增加请求频率和风控概率。",
             )
 
         // 仅这些独立模块允许默认同批随机和跨批补位；全模块手动排序不扩大此并发许可。
