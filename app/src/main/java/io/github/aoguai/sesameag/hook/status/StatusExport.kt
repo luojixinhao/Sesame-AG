@@ -62,6 +62,12 @@ object StatusExport {
     // 见 CommandService.copyInPlace），与刷新频率无关。
     private const val RUN_TICK_MS = 60_000L
     private const val HEARTBEAT_INTERVAL_MS = 5 * 60_000L
+    // [LOCAL FEATURE] 状态导出文件名前缀与老版本隔离。
+    private const val EXPORT_FILE_PREFIX = "lxself-status-"
+    private const val LEGACY_EXPORT_FILE_PREFIX = "status-"
+    /** 清理历史文件时匹配两种前缀，避免旧文件残留成重复卡片。 */
+    private const val EXPORT_FILE_LIKE = "lxself-status-%.json"
+    private const val LEGACY_EXPORT_FILE_LIKE = "status-%.json"
     private const val EXPORT_DIR = "sesame-AG/status"
     // [LOCAL FEATURE] 状态文件写到主用户（user 0）下载目录，由电脑端 Syncthing 同步；
     // 目标应用进程只能访问所在用户存储，写入经模块命令服务的 Root 通道完成。
@@ -647,7 +653,9 @@ object StatusExport {
                 .trim('-')
                 .take(48)
                 .ifBlank { instanceId() }
-        return "status-$safe.json"
+        // [LOCAL FEATURE] 升级为独立文件名，避免与上游版本互相覆盖；旧 `status-<账号>.json`
+        // 仍会被 [removeStaleExports] 清理，不会在电脑端留下重复卡片。
+        return "$EXPORT_FILE_PREFIX$safe.json"
     }
 
     /** 切换账号后删除该设备上一个账号的导出文件，避免电脑端出现重复卡片。 */
@@ -665,11 +673,20 @@ object StatusExport {
                 val selection =
                     "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
                 resolver
-                    .query(collection, projection, selection, arrayOf(relativePath, "status-%.json"), null)
+                    .query(collection, projection, selection, arrayOf(relativePath, EXPORT_FILE_LIKE), null)
                     ?.use { cursor ->
                         while (cursor.moveToNext()) {
                             val name = cursor.getString(1) ?: continue
                             if (name == keepName) continue
+                            val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
+                            runCatching { resolver.delete(uri, null, null) }
+                        }
+                    }
+                // [LOCAL FEATURE] 顺带清理老版本留下的 `status-<账号>.json`，避免重复卡片。
+                resolver
+                    .query(collection, projection, selection, arrayOf(relativePath, LEGACY_EXPORT_FILE_LIKE), null)
+                    ?.use { cursor ->
+                        while (cursor.moveToNext()) {
                             val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
                             runCatching { resolver.delete(uri, null, null) }
                         }
@@ -723,11 +740,17 @@ object StatusExport {
     private fun removeLegacyExports(context: Context) {
         if (!legacyExportCleaned.compareAndSet(false, true)) return
         runCatching {
-            context.contentResolver.delete(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
-                arrayOf("${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/", "status-%.json"),
-            )
+            // [LOCAL FEATURE] 新名字优先写主用户后，当前用户名下的新老状态文件都清掉，避免重复。
+            val resolver = context.contentResolver
+            val selection =
+                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+            listOf(EXPORT_FILE_LIKE, LEGACY_EXPORT_FILE_LIKE).forEach { like ->
+                resolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    selection,
+                    arrayOf("${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/", like),
+                )
+            }
         }
     }
 

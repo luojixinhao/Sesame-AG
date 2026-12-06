@@ -60,10 +60,14 @@ class CommandService : Service() {
 
         // [LOCAL FEATURE] 运行状态导出固定落到主用户下载目录（user 0 的 FUSE 视图），调用方不能指定任意路径。
         private const val STATUS_EXPORT_MAX_BYTES = 512 * 1024
+        // [LOCAL FEATURE] 文件名与老版本隔离：新版本写 `lxself-status-<账号>.json`；
+        // 仍接受旧 `status-<账号>.json`，让升级过渡期的写入不被拒绝。
         private val STATUS_EXPORT_PATH =
-            Regex("^/mnt/user/0/emulated/0/Download/sesame-AG/status/status-[A-Za-z0-9._-]+\\.json$")
-        // [LOCAL FEATURE] 外部配置文件固定为 status/config-<账号>.json，账号名只允许安全字符。
+            Regex("^/mnt/user/0/emulated/0/Download/sesame-AG/status/(lxself-status|status)-[A-Za-z0-9._-]+\\.json$")
+        // [LOCAL FEATURE] 外部配置文件固定为 status/lxself-config-<账号>.json，账号名只允许安全字符。
         private const val STATUS_EXPORT_DIR = "/mnt/user/0/emulated/0/Download/sesame-AG/status"
+        private const val STATUS_CONFIG_PREFIX = "lxself-config-"
+        private const val LEGACY_STATUS_CONFIG_PREFIX = "config-"
         // 内容经 ParcelFileDescriptor 传给调用方，不再受 Binder 事务 1 MB 限制；
         // 这里只做防御性上限，避免误读超大文件。
         private const val STATUS_CONFIG_MAX_BYTES = 8L * 1024 * 1024
@@ -144,7 +148,11 @@ class CommandService : Service() {
             enforceTrustedCaller()
             val safeUserId = userId?.trim().orEmpty()
             if (!STATUS_CONFIG_USER_ID.matches(safeUserId)) throw SecurityException("status config user rejected")
-            return readStatusConfigAsRoot("$STATUS_EXPORT_DIR/config-$safeUserId.json")
+            // [LOCAL FEATURE] 优先读新文件名；不存在时回退旧 `config-<账号>.json`，
+            // 让用户在升级后第一次打开就能把老的外部配置捞回来。
+            val primary = readStatusConfigAsRoot("$STATUS_EXPORT_DIR/$STATUS_CONFIG_PREFIX$safeUserId.json")
+            if (primary != null) return primary
+            return readStatusConfigAsRoot("$STATUS_EXPORT_DIR/$LEGACY_STATUS_CONFIG_PREFIX$safeUserId.json")
         }
 
         // [LOCAL FEATURE] 内部配置变更后把原样内容镜像到外部文件（同一份 JSON，不做交换包封装）。
@@ -156,7 +164,7 @@ class CommandService : Service() {
             val safeUserId = userId?.trim().orEmpty()
             if (!STATUS_CONFIG_USER_ID.matches(safeUserId)) throw SecurityException("status config user rejected")
             val input = source ?: throw IllegalArgumentException("status config source missing")
-            val target = "$STATUS_EXPORT_DIR/config-$safeUserId.json"
+            val target = "$STATUS_EXPORT_DIR/$STATUS_CONFIG_PREFIX$safeUserId.json"
             ParcelFileDescriptor.AutoCloseInputStream(input).use { stream ->
                 writeStatusConfigAsRoot(target, stream)
             }

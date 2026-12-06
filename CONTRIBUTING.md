@@ -93,6 +93,8 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 | 业务指标采集 | 按账号落盘 `config/<账号>/lxself-metrics.json`：森林能量/今日获得、肥料余额与今日获得、家庭亲密度、会员/商家积分、芝麻粒、金豆、网商福利金、今日步数等；余额类跨天保留、当日类清零。 | `core/state/MetricStore.kt`、`hook/status/RuntimeMetrics.kt`、`task/myBankWelfare/MyBankWelfare.kt`、`task/antSports/AntSports.kt` |
 | 状态导出 v2 | 状态文件新增 `lxself` 段（大项→小项全量状态 + 指标 + 风控屏蔽 + RPC 预算）；旧字段保留一个版本用于兼容。`schemaVersion=2`。 | `core/state/StatusSnapshot.kt`、`hook/status/StatusExport.kt` |
 | 新版面板 | 独立 HTML：顶部指标卡、红色惩罚告警条（含天数/到期/来源）、大项可展开小项表、行内状态徽章、最近 3 条异常、RPC 预算条、整模块受限建议。支持新版与旧版状态文件。 | `dashboard/sesame-status-dashboard.html`、`dashboard/verify-punish-parse.py` |
+| 文件命名隔离 | 配置 `lxself-config.json`、状态 `lxself-state.json`、指标 `lxself-metrics.json`、外部镜像 `lxself-config-<账号>.json`、状态导出 `lxself-status-<账号>.json`；与上游 `config_v2.json`/`status-<账号>.json` 互不覆盖。首次升级自动复制老配置，老文件保留可回退；外部文件读新名、缺失回退老名。 | `util/Files.kt`（`CONFIG_FILE_NAME`/`LEGACY_CONFIG_FILE_NAME`）、`service/CommandService.kt`、`hook/status/StatusExport.kt`、`hook/ExternalConfigWatcher.kt`、`hook/AccountSlotRegistry.kt`、`storage/StorageBackup.kt` |
+| 目录驱动执行波次 | `TaskRunner.buildExecutionBatches` 的 12 段硬编码改为读 `ItemPolicies.majors[].wave`；合种/古树/保护地独立末波（forest-tail），避免抢在农场/会员前消耗森林能量。顺序由脚本对照旧批次校验。 | `task/TaskRunner.kt`、`core/catalog/ItemPolicies.kt`、`dashboard/verify-batch-order.py` |
 
 ### 历史功能
 

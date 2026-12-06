@@ -398,7 +398,11 @@ object RpcTrafficCapture {
                 }
                 return@observe
             }
-            if (change.name.isNotEmpty() && change.name != "config_v2.json" && change.name != "DataStore.json") return@observe
+            if (change.name.isNotEmpty() &&
+                change.name != Files.CONFIG_FILE_NAME &&
+                change.name != Files.LEGACY_CONFIG_FILE_NAME &&
+                change.name != "DataStore.json"
+            ) return@observe
             refreshCaptureState()
         }
     }
@@ -2780,7 +2784,7 @@ object RpcTrafficCapture {
         return runCatching {
             val now = System.currentTimeMillis()
             val configDir = Files.CONFIG_DIR
-            val userConfigFile = Files.child(Files.child(configDir, activeUserId), "config_v2.json").takeIf { it.isFile }
+            val userConfigFile = Files.getConfigV2File(activeUserId).takeIf { it.isFile }
             observeCaptureConfig(configDir, Files.child(configDir, activeUserId))
             val configFile = userConfigFile ?: Files.getDefaultConfigV2File().takeIf { it.isFile }
             val fingerprint = listOf(
