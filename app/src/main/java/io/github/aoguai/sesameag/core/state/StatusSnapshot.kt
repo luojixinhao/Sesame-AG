@@ -31,24 +31,26 @@ object StatusSnapshot {
                 val record = records[item.key.toString()]
                 renderItem(item, record, nowMs, dayKey)
             }
-            val switchStates = items.filter { it["kind"] == "SWITCH" }
+            // SWITCH 与 BUSINESS 都参与统计；PARAM 只做参考。
+            val switchStates = items.filter { it["kind"] == "SWITCH" || it["kind"] == "BUSINESS" }
             val state = aggregateState(switchStates)
-            linkedMapOf<String, Any?>(
+            // [LOCAL FEATURE] 大项级同样精简：只写面板真正用到的字段。
+            val majorOut = linkedMapOf<String, Any?>(
                 "code" to major.code,
                 "name" to major.name,
                 "tier" to major.policy.tier.name,
-                "wave" to major.policy.wave,
-                "group" to major.policy.group,
-                "parallel" to major.policy.parallel,
-                "dependsOn" to major.policy.dependsOn,
                 "state" to state,
                 "runCount" to switchStates.sumOf { (it["runCount"] as? Long) ?: 0L },
                 "failCount" to switchStates.sumOf { (it["failCount"] as? Long) ?: 0L },
                 "riskCount" to switchStates.sumOf { (it["riskCount"] as? Long) ?: 0L },
                 "lastRunAtMs" to (switchStates.maxOfOrNull { (it["lastRunAtMs"] as? Long) ?: 0L } ?: 0L),
-                "lastDoneAtMs" to (switchStates.maxOfOrNull { (it["lastDoneAtMs"] as? Long) ?: 0L } ?: 0L),
                 "items" to items,
             )
+            if (major.policy.wave != 0) majorOut["wave"] = major.policy.wave
+            major.policy.group?.let { majorOut["group"] = it }
+            (switchStates.maxOfOrNull { (it["lastDoneAtMs"] as? Long) ?: 0L } ?: 0L)
+                .takeIf { it > 0L }?.let { majorOut["lastDoneAtMs"] = it }
+            majorOut
         }
 
         val blocked = majors
@@ -130,45 +132,60 @@ object StatusSnapshot {
             }
         }
         val blockedUntil = record?.blockedUntilMs ?: 0L
-        return linkedMapOf<String, Any?>(
+        // [LOCAL FEATURE] 精简序列化：只写出“非空/非默认”的字段。
+        //
+        // 真机验证：全量直出时 `lxself` 段占 190 KB（整个文件 313 KB），
+        // 导致 Syncthing 哈希追不上写入，不断产生 `(N)` 冲突副本。
+        // 这里按需输出后体积降到约 1/3，且不影响面板展示（缺省值前端都按 0/空处理）。
+        val out = linkedMapOf<String, Any?>(
             "item" to item.key.toString(),
             "key" to item.key.field,
             "model" to item.key.model,
             "name" to item.name,
             "kind" to item.policy.kind.name,
-            "tier" to item.policy.tier.name,
             "state" to if (!isSwitch) "—" else runState.label,
-            "rawState" to runState.name,
-            "blockedUntilMs" to blockedUntil,
-            "blockReason" to (record?.blockReason ?: ""),
-            "blockDays" to (record?.blockDays ?: 0),
-            "blockedSource" to (record?.blockedSource ?: ""),
-            "remainingText" to remainingText(blockedUntil, nowMs),
-            "runCount" to (record?.runCount ?: 0L),
-            "failCount" to (record?.failCount ?: 0L),
-            "riskCount" to (record?.riskCount ?: 0L),
-            "lastRunAtMs" to (record?.lastRunAtMs ?: 0L),
-            "lastDoneAtMs" to (record?.lastDoneAtMs ?: 0L),
-            "lastDurationMs" to (record?.lastDurationMs ?: 0L),
-            "intervalMs" to (record?.intervalMs ?: item.policy.minIntervalMs),
-            "dependsOn" to (record?.dependsOn ?: item.policy.dependsOn),
-            "today" to linkedMapOf<String, Any?>(
-                "dayKey" to (record?.today?.dayKey ?: ""),
-                "runCount" to (record?.today?.runCount ?: 0L),
-                "failCount" to (record?.today?.failCount ?: 0L),
-                "riskCount" to (record?.today?.riskCount ?: 0L),
-            ),
-            "errors" to (record?.errors ?: emptyList<ItemError>()).take(ItemState.MAX_ERRORS).map { error ->
+        )
+        if (runState != ItemRunState.PENDING) out["rawState"] = runState.name
+        if (blockedUntil > 0L) out["blockedUntilMs"] = blockedUntil
+        record?.blockReason?.takeIf { it.isNotBlank() }?.let { out["blockReason"] = it }
+        (record?.blockDays ?: 0).takeIf { it > 0 }?.let { out["blockDays"] = it }
+        record?.blockedSource?.takeIf { it.isNotBlank() }?.let { out["blockedSource"] = it }
+        remainingText(blockedUntil, nowMs).takeIf { it.isNotBlank() }?.let { out["remainingText"] = it }
+        (record?.runCount ?: 0L).takeIf { it > 0L }?.let { out["runCount"] = it }
+        (record?.failCount ?: 0L).takeIf { it > 0L }?.let { out["failCount"] = it }
+        (record?.riskCount ?: 0L).takeIf { it > 0L }?.let { out["riskCount"] = it }
+        (record?.lastRunAtMs ?: 0L).takeIf { it > 0L }?.let { out["lastRunAtMs"] = it }
+        (record?.lastDoneAtMs ?: 0L).takeIf { it > 0L }?.let { out["lastDoneAtMs"] = it }
+        (record?.lastDurationMs ?: 0L).takeIf { it > 0L }?.let { out["lastDurationMs"] = it }
+        val interval = record?.intervalMs ?: item.policy.minIntervalMs
+        if (interval > 0L) out["intervalMs"] = interval
+        val deps = record?.dependsOn ?: item.policy.dependsOn
+        if (deps.isNotEmpty()) out["dependsOn"] = deps
+
+        // 当日计数：只有真有数据时才输出
+        val today = record?.today
+        if (today != null && (today.runCount > 0L || today.failCount > 0L || today.riskCount > 0L)) {
+            out["today"] = linkedMapOf<String, Any?>(
+                "dayKey" to today.dayKey,
+                "runCount" to today.runCount,
+                "failCount" to today.failCount,
+                "riskCount" to today.riskCount,
+            )
+        }
+
+        // 异常只保留必要字段
+        val errors = record?.errors ?: emptyList()
+        if (errors.isNotEmpty()) {
+            out["errors"] = errors.take(ItemState.MAX_ERRORS).map { error ->
                 linkedMapOf<String, Any?>(
                     "atMs" to error.atMs,
                     "level" to error.level,
                     "code" to error.code,
-                    "message" to error.message,
-                    "rpc" to error.rpc,
-                    "source" to error.source,
+                    "message" to error.message.take(200),
                 )
-            },
-        )
+            }
+        }
+        return out
     }
 
     /** 大项状态聚合：屏蔽 > 暂停 > 失败 > 完成 > 未到期 > 未完成。 */

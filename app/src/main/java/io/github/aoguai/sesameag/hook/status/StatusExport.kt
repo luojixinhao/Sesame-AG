@@ -57,9 +57,13 @@ object StatusExport {
     // 旧字段（taskStats/riskSuspended/dailyActions/metrics）保留一个版本以兼容旧面板。
     private const val SCHEMA_VERSION = 2
     private const val WRITE_INTERVAL_MS = 15_000L
-    // [LOCAL FEATURE] 运行期刷新间隔 60 秒：任务进行中由 task 结果变化即时触发写入，
-    // 这个定时刷新只保证 dashboard 的粒度；真正影响 Syncthing 上传的是写入方式（原地覆盖，
-    // 见 CommandService.copyInPlace），与刷新频率无关。
+    // [LOCAL FEATURE] 运行期刷新间隔 60 秒。
+    //
+    // 注意：这里**不是** Syncthing 冲突的原因。实测（10.31.30.80）证明根因是写入方式——
+    // 「写 .tmp + mv 覆盖」在 Android 16+/FUSE 上会换掉 inode，Syncthing 扫描时
+    // 路径 stat 与句柄 stat 拿到不同元数据，报 `hashing: file changed during hashing`，
+    // 文件永远传不上去；改成原地 `cp -f` 覆盖（保持 inode）后，10 秒/60 秒间隔都 0 失败。
+    // 见 CommandService.copyInPlace。
     private const val RUN_TICK_MS = 60_000L
     private const val HEARTBEAT_INTERVAL_MS = 5 * 60_000L
     // [LOCAL FEATURE] 状态导出文件名前缀与老版本隔离。
@@ -84,6 +88,8 @@ object StatusExport {
     // [LOCAL FEATURE] 风控屏蔽列表与 record.log 尾部
     private const val MAX_SUSPENDED_ITEMS = 40
     private const val RECORD_LOG_LINES = 100
+    // 单行截断：个别行带完整 RPC 响应，单行可达数 KB；截断只影响展示，不丢关键信息。
+    private const val RECORD_LOG_LINE_MAX = 400
     private const val RECORD_LOG_CACHE_MS = 60_000L
     // [LOCAL FEATURE] 存储服务断连后的重连间隔，避免心跳期间反复绑定。
     private const val STORAGE_RECONNECT_INTERVAL_MS = 5 * 60_000L
@@ -173,6 +179,8 @@ object StatusExport {
             tasks[name] = TaskResult(outcome.name, durationMs, now)
             current.copy(tasks = tasks)
         }
+        // [LOCAL FEATURE] 失败/中断/待续接即时落盘，便于 dashboard 及时反映问题；
+        // 成功沿用 15 秒节流。写入方式已改为原地覆盖（保持 inode），频率不影响同步。
         requestWrite("task_${outcome.name}", immediate = outcome != TaskExecutionOutcome.SUCCESS)
     }
 
@@ -506,7 +514,12 @@ object StatusExport {
         val now = System.currentTimeMillis()
         if (now - recordLogTailAt.get() < RECORD_LOG_CACHE_MS) return recordLogTailCache
         val text = CommandUtil.readLogTail("record", RECORD_LOG_LINES) ?: return recordLogTailCache
-        recordLogTailCache = text.lineSequence().filter { it.isNotBlank() }.toList().takeLast(RECORD_LOG_LINES)
+        recordLogTailCache = text.lineSequence()
+            .filter { it.isNotBlank() }
+            // [LOCAL FEATURE] 单行截断：部分行带完整 RPC 响应，单行可达数 KB。
+            .map { if (it.length > RECORD_LOG_LINE_MAX) it.take(RECORD_LOG_LINE_MAX) + "…" else it }
+            .toList()
+            .takeLast(RECORD_LOG_LINES)
         recordLogTailAt.set(now)
         return recordLogTailCache
     }
