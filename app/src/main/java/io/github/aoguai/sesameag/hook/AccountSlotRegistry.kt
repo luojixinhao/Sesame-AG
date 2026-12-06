@@ -372,9 +372,13 @@ object AccountSlotRegistry {
 
     private fun verifiedDirectoryUserId(directory: File): String? {
         val directoryUserId = normalizeUserId(directory.name) ?: return null
-        val configFile = Files.child(directory, "config_v2.json")
+        // [LOCAL FEATURE] 新老配置文件名都认，避免升级后已有账号被判为未配置。
+        val configFile = Files.child(directory, Files.CONFIG_FILE_NAME)
+        val legacyConfigFile = Files.child(directory, Files.LEGACY_CONFIG_FILE_NAME)
         val selfFile = Files.child(directory, "self.json")
-        if (!configFile.isFile || configFile.length() == 0L || !selfFile.isFile || selfFile.length() == 0L) {
+        val hasConfig = (configFile.isFile && configFile.length() > 0L) ||
+            (legacyConfigFile.isFile && legacyConfigFile.length() > 0L)
+        if (!hasConfig || !selfFile.isFile || selfFile.length() == 0L) {
             return null
         }
         val snapshotUserId = runCatching {

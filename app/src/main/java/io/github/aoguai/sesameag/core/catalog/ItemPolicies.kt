@@ -71,11 +71,13 @@ object ItemPolicies {
         major("AntStall", "蚂蚁新村", ItemTier.REWARD, wave = 3, dependsOn = listOf("AntForest"), group = "tail", parallel = true),
         major("GreenFinance", "绿色经营", ItemTier.REWARD, wave = 3, group = "tail", parallel = true),
         major("MyBankWelfare", "网商福利金", ItemTier.REWARD, wave = 3, group = "tail", parallel = true),
-        major("AntCooperate", "合种", ItemTier.CONSUME, wave = 1, dependsOn = listOf("AntForest"), group = "forest"),
-        major("EcoProtection", "古树保护", ItemTier.LOW, wave = 1, dependsOn = listOf("AntForest"), group = "forest"),
-        major("Reserve", "保护地", ItemTier.LOW, wave = 1, dependsOn = listOf("AntForest"), group = "forest"),
-        major("ManualTaskModel", "手动任务", ItemTier.LOW, wave = 4, group = "manual"),
-        major("AnswerAI", "AI 答题", ItemTier.LOW, wave = 4, group = "manual"),
+        // 合种 / 古树 / 保护地共用森林能量，必须排在所有森林能量消费者的最后一批，
+        // 否则会抢在农场/会员之前把能量花掉（旧实现即放在末批）。这里给它们独立的末波。
+        major("AntCooperate", "合种", ItemTier.CONSUME, wave = 4, dependsOn = listOf("AntForest"), group = "forest-tail"),
+        major("EcoProtection", "古树保护", ItemTier.LOW, wave = 4, dependsOn = listOf("AntForest"), group = "forest-tail"),
+        major("Reserve", "保护地", ItemTier.LOW, wave = 4, dependsOn = listOf("AntForest"), group = "forest-tail"),
+        major("ManualTaskModel", "手动任务", ItemTier.LOW, wave = 5, group = "manual"),
+        major("AnswerAI", "AI 答题", ItemTier.LOW, wave = 5, group = "manual"),
     ).sortedWith(compareBy({ it.wave }, { it.code }))
 
     private fun onceDaily(model: String, vararg fields: String) =

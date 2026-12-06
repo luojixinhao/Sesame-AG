@@ -58,6 +58,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         private const val TASK_STOP_TIMEOUT_MS = 5_000L
 
         private const val DEFAULT_MAX_CONCURRENCY = 1
+
+        /** [LOCAL FEATURE] 未在 ItemPolicies 登记的大项统一放到最后一波，保证不被漏跑。 */
+        private const val FALLBACK_WAVE = 9
     }
 
     private val taskList: List<ModelTask> = allModels.filterIsInstance<ModelTask>()
@@ -332,81 +335,18 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             return emptyList()
         }
 
-        val remainingTasks = tasks.toMutableList()
-        fun takeBatch(predicate: (ModelTask) -> Boolean): List<ModelTask> {
-            val matched = remainingTasks.filter(predicate)
-            if (matched.isNotEmpty()) {
-                remainingTasks.removeAll(matched)
-            }
-            return matched
-        }
+        // [LOCAL FEATURE] 批次改由大项目录驱动（ItemPolicies.majors 的 wave）。
+        //
+        // 旧实现是 12 段 if/else 硬编码，与目录里的波次一一对应，但任何新增模块都要改两处。
+        // 现在统一读目录：wave 小的先跑；未登记的模块归入最后一波（兜底，不丢任务）。
+        val byWave = tasks.groupBy { task ->
+            io.github.aoguai.sesameag.core.catalog.ItemPolicies
+                .major(task.javaClass.simpleName)?.wave ?: FALLBACK_WAVE
+        }.toSortedMap()
 
-        // 默认依赖批次；手动模式据此重排并拆分，不扩大并发许可，也不清除每日标识或补跑模块。
-        val batches = buildList<List<ModelTask>> {
-            // 1) 固定：运动优先更新步数，并处理森林可用道具兑换；不能随机到消费者之后。
-            takeBatch { it is AntSports }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 2) 固定：青春特权先领取森林可用道具，森林再检查库存并使用。
-            takeBatch { it is YouthPrivilege }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 3) 固定：森林消费前置道具并收能量，优先于巡护和末批森林能量消费模块。
-            takeBatch { it is AntForest }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 4) 固定：巡护使用步数、森林能量和动物状态，但不依赖森林模块必须启用。
-            takeBatch { it is AntForestPatrol }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 5) 固定：海洋保留联动行为之后的查询/领奖位置，避免随机提前后漏领本轮碎片。
-            takeBatch { it is AntOcean }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 6) 固定：农场施肥需先为金豆留出配置额度，信用联动施肥复用相同资源约束。
-            takeBatch { it is AntOrchard }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 7) 固定：庄园保留联动行为之后的位置，信用的大表鸽链路也会使用庄园状态。
-            takeBatch { it is AntFarm }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 8) 固定且单独等待：会员领取积分和兑换道具后，再执行信用的农场施肥。
-            // 信用施肥缺肥时会经 ExchangeReplenisher 使用会员积分补兑，二者不能同批随机/并发。
-            takeBatch { it is AntMember }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 9) 固定：物种缺货补兑来自森林和会员，须在两者本轮主流程结束后执行。
-            takeBatch { it is AntDodo }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 10) 固定：信用在会员之后、金豆之前，保留联动施肥及芝麻炼金的余额产出顺序。
-            takeBatch { it is AntSesameCredit }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 11) 固定：金豆使用农场肥料和信用炼金已确认的余额，不能移到这两个来源之前。
-            takeBatch { it is GoldenBeanTreasure }
-                .takeIf { it.isNotEmpty() }
-                ?.let(::add)
-
-            // 12) 默认末批仅新村、绿色经营、网商福利金允许随机交换位置及跨批补位：
-            // 新村金币/肥料、经营金币、网商福利金分别独立；
-            // 合种、古树、保护地共用森林能量，不纳入候选，保持原槽位和相对入队顺序；
-            // 同批仍受原并发控制，这不代表三者严格串行，也不改变它们已有的消费额度。
-            // 默认模式不移动未列入 taskOrderModelClasses 的模块；手动排序也不将其视为独立补位任务。
-            if (remainingTasks.isNotEmpty()) {
-                add(remainingTasks.toList())
-            }
+        val batches = byWave.values.map { it.toList() }
+        if (batches.isEmpty()) {
+            return emptyList()
         }
 
         if (BaseModel.taskOrderMode.value == BaseModel.TaskOrderMode.MANUAL) {

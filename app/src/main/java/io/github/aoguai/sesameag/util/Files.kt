@@ -130,6 +130,17 @@ object Files {
 
     const val CONFIG_DIR_NAME = "sesame-AG"
 
+    /**
+     * [LOCAL FEATURE] 配置文件名与老版本隔离。
+     *
+     * 本分支改用独立文件名，避免与上游 `Sesame-AG` 共用同一份配置：
+     * - 新版本只读写 [CONFIG_FILE_NAME]；
+     * - 老版本继续使用 [LEGACY_CONFIG_FILE_NAME]，两者互不覆盖；
+     * - 首次加载时若只有老文件，自动复制一份到新文件（老文件保留，可随时回退）。
+     */
+    const val CONFIG_FILE_NAME = "lxself-config.json"
+    const val LEGACY_CONFIG_FILE_NAME = "config_v2.json"
+
     @JvmField val MAIN_DIR: File = StoreFile.root
     @JvmField val CONFIG_DIR: File = StoreFile(StoreFile.root, "config")
     val LOG_DIR: File get() { PrivateStorage.requireReady(); return File(PrivateStorage.root, "log").apply { mkdirs() } }
@@ -196,7 +207,10 @@ object Files {
         } else null)
             ?.asSequence()
             ?.filter { directory ->
-                directory.isDirectory && child(directory, "config_v2.json").isFile
+                // [LOCAL FEATURE] 新老配置文件名都算已配置账号，保证升级后账号不丢。
+                directory.isDirectory &&
+                    (child(directory, CONFIG_FILE_NAME).isFile ||
+                        child(directory, LEGACY_CONFIG_FILE_NAME).isFile)
             }
             ?.map { directory -> directory.name }
             ?.toList()
@@ -204,33 +218,55 @@ object Files {
 
     @JvmStatic
     fun getDefaultConfigV2File(): File {
-        return child(CONFIG_DIR, "config_v2.json")
+        return child(CONFIG_DIR, CONFIG_FILE_NAME)
     }
 
     @JvmStatic
     fun setDefaultConfigV2File(json: String): Boolean {
-        return write2File(json, child(CONFIG_DIR, "config_v2.json"))
+        return write2File(json, child(CONFIG_DIR, CONFIG_FILE_NAME))
     }
 
     @JvmStatic
     fun getConfigV2File(userId: String): File {
-        var confV2File = child(child(CONFIG_DIR, userId), "config_v2.json")
-        // 如果新配置文件不存在，则尝试从旧配置文件迁移
-        if (!confV2File.exists()) {
-            val oldFile = child(CONFIG_DIR, "config_v2-$userId.json")
-            if (oldFile.exists()) {
-                val content = readFromFile(oldFile)
-                if (write2File(content, confV2File)) {
-                    if (!oldFile.delete()) {
-                        Log.error(TAG, "Failed to delete old config file: ${oldFile.absolutePath}")
+        val userDir = child(CONFIG_DIR, userId)
+        val target = child(userDir, CONFIG_FILE_NAME)
+
+        // [LOCAL FEATURE] 首次升级：只有老文件时复制一份到新文件名，老文件保留不动，
+        // 这样新版本读写独立文件，回退旧版本仍能读到原配置。
+        if (!target.exists()) {
+            val legacy = child(userDir, LEGACY_CONFIG_FILE_NAME)
+            if (legacy.exists() && legacy.length() > 0L) {
+                runCatching {
+                    ensureDir(userDir)
+                    val content = readFromFile(legacy)
+                    if (content.isNotBlank()) {
+                        if (write2File(content, target)) {
+                            Log.record(TAG, "已从旧配置迁移: $CONFIG_FILE_NAME（旧文件保留）")
+                        } else {
+                            Log.error(TAG, "旧配置迁移失败，继续使用旧文件: ${legacy.name}")
+                            return legacy
+                        }
+                    }
+                }.onFailure { Log.printStackTrace(TAG, "旧配置迁移异常", it) }
+            }
+        }
+
+        // 兼容更早的扁平命名 `config_v2-<userId>.json`。
+        if (!target.exists()) {
+            val flatLegacy = child(CONFIG_DIR, "config_v2-$userId.json")
+            if (flatLegacy.exists()) {
+                val content = readFromFile(flatLegacy)
+                if (write2File(content, target)) {
+                    if (!flatLegacy.delete()) {
+                        Log.error(TAG, "Failed to delete old config file: ${flatLegacy.absolutePath}")
                     }
                 } else {
-                    confV2File = oldFile
                     Log.error(TAG, "Failed to migrate config file for user: $userId")
+                    return flatLegacy
                 }
             }
         }
-        return confV2File
+        return target
     }
 
     /** 删除时不调用迁移入口，防止残留旧配置再次恢复账号。 */
@@ -246,7 +282,7 @@ object Files {
 
     @JvmStatic
     fun setConfigV2File(userId: String, json: String): Boolean {
-        return write2File(json, child(child(CONFIG_DIR, userId), "config_v2.json"))
+        return write2File(json, child(child(CONFIG_DIR, userId), CONFIG_FILE_NAME))
     }
 
     @JvmStatic

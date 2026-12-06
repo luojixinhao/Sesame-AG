@@ -177,7 +177,9 @@ object StorageBackup {
             }
             check(!journal.exists() || journal.delete()); check(!committed.exists() || committed.delete())
         }
-        val objectFiles = setOf("config_v2.json", "DataStore.json", "UserDataStore.json", "self.json",
+        // [LOCAL FEATURE] 新老配置文件名都纳入备份集合，升级前后都能完整恢复。
+        val objectFiles = setOf("lxself-config.json", "config_v2.json", "lxself-state.json", "lxself-metrics.json",
+            "DataStore.json", "UserDataStore.json", "self.json",
             "account-slots.json", "status.json", "statistics.json", "runtime.json", "customset.json", "friendCenter.json")
         config.walkTopDown().filter { it.isFile && (it.name in objectFiles ||
             (it.name.startsWith("config_v2-") && it.name.endsWith(".json"))) }.forEach {

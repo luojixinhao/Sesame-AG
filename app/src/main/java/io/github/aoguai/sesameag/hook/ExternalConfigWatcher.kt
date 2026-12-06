@@ -32,7 +32,8 @@ internal object ExternalConfigWatcher {
     private const val TAG = ApplicationHook.TAG
     private const val POLL_INTERVAL_MS = 15_000L
     private const val BASELINE_KEY_PREFIX = "externalConfigMirrorBaseline:"
-    private const val CONFIG_FILE_NAME = "config_v2.json"
+    // [LOCAL FEATURE] 跟随 Files 的新配置文件名，保证内部变更观察与读写在同一个文件上。
+    private val CONFIG_FILE_NAME = io.github.aoguai.sesameag.util.Files.CONFIG_FILE_NAME
 
     @Volatile
     private var job: Job? = null
@@ -68,7 +69,7 @@ internal object ExternalConfigWatcher {
             observeInternalWrites(target)
             job =
                 GlobalThreadPools.execute(Dispatchers.IO + CoroutineName("ExternalConfigMirror")) {
-                    record(TAG, "外部配置镜像已启动: config-$target.json")
+                    record(TAG, "外部配置镜像已启动: lxself-config-$target.json")
                     while (isActive) {
                         delay(POLL_INTERVAL_MS)
                         runCatching { syncOnce(target) }.onFailure {
@@ -170,7 +171,7 @@ internal object ExternalConfigWatcher {
         }
         val written = CommandUtil.writeStatusConfig(userId, internalText)
         if (!written) {
-            record(TAG, "外部配置镜像写入失败，稍后重试: config-$userId.json")
+            record(TAG, "外部配置镜像写入失败，稍后重试: lxself-config-$userId.json")
             return
         }
         lastMirroredHash = internalHash
@@ -186,7 +187,7 @@ internal object ExternalConfigWatcher {
         if (!JsonUtil.toNode(externalText)?.isObject.orFalse()) {
             // 内容不合法时只记录一次，且不更新基线，避免反复重试刷日志。
             setBaseline(userId, externalHash)
-            record(TAG, "外部配置不是有效 JSON 对象，已忽略: config-$userId.json")
+            record(TAG, "外部配置不是有效 JSON 对象，已忽略: lxself-config-$userId.json")
             return
         }
         // 写入内部配置会触发存储通知，期间必须抑制观察器，否则会把它当成“内部变更”再次回灌。
@@ -209,12 +210,12 @@ internal object ExternalConfigWatcher {
                         false
                     }
                 if (!applied) {
-                    record(TAG, "外部配置写入内部失败，稍后重试: config-$userId.json")
+                    record(TAG, "外部配置写入内部失败，稍后重试: lxself-config-$userId.json")
                     return@submitEntry
                 }
                 lastMirroredHash = externalHash
                 setBaseline(userId, externalHash)
-                record(TAG, "外部配置已同步到内部，重载工作流: config-$userId.json")
+                record(TAG, "外部配置已同步到内部，重载工作流: lxself-config-$userId.json")
                 ApplicationHook.restartWorkflow("external_config_reload") { completed ->
                     record(TAG, "外部配置重载完成 completed=$completed")
                 }

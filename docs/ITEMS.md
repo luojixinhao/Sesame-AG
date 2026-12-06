@@ -15,9 +15,6 @@
 | 1 | `AntForest` | 蚂蚁森林 | YouthPrivilege | `forest` | 否 |
 | 1 | `AntForestPatrol` | 保护地巡护 | AntSports, AntForest | `forest` | 否 |
 | 1 | `AntOcean` | 神奇海洋 | AntForestPatrol | `forest` | 否 |
-| 1 | `AntCooperate` | 合种 | AntForest | `forest` | 否 |
-| 1 | `EcoProtection` | 古树保护 | AntForest | `forest` | 否 |
-| 1 | `Reserve` | 保护地 | AntForest | `forest` | 否 |
 | 2 | `AntOrchard` | 农场 | AntForest | `consume` | 否 |
 | 2 | `AntFarm` | 蚂蚁庄园 | AntOrchard | `consume` | 否 |
 | 2 | `AntMember` | 会员 | AntFarm | `consume` | 否 |
@@ -27,8 +24,14 @@
 | 3 | `AntStall` | 蚂蚁新村 | AntForest | `tail` | **是** |
 | 3 | `GreenFinance` | 绿色经营 | — | `tail` | **是** |
 | 3 | `MyBankWelfare` | 网商福利金 | — | `tail` | **是** |
-| 4 | `ManualTaskModel` | 手动任务 | — | `manual` | 否 |
-| 4 | `AnswerAI` | AI 答题 | — | `manual` | 否 |
+| 4 | `AntCooperate` | 合种 | AntForest | `forest-tail` | 否 |
+| 4 | `EcoProtection` | 古树保护 | AntForest | `forest-tail` | 否 |
+| 4 | `Reserve` | 保护地 | AntForest | `forest-tail` | 否 |
+| 5 | `ManualTaskModel` | 手动任务 | — | `manual` | 否 |
+| 5 | `AnswerAI` | AI 答题 | — | `manual` | 否 |
+
+> 波次 4 的合种/古树/保护地**必须**在所有森林能量消费者之后执行，否则会抢先把能量花掉。
+> 该顺序由 `dashboard/verify-batch-order.py` 对照旧 12 段批次自动校验。
 
 ## 二、小项清单
 
@@ -434,6 +437,19 @@
 | `aiApiFormat` | API 格式 | P |
 
 ## 三、状态字段（`lxself-state.json`）
+
+### 3.0 文件路径（与老版本隔离）
+
+| 用途 | 老版本（保留、不删） | 本分支（唯一写入） |
+| --- | --- | --- |
+| 内部配置 | `config/<账号>/config_v2.json` | `config/<账号>/lxself-config.json` |
+| 内部状态 | `config/<账号>/status.json` | `config/<账号>/lxself-state.json` |
+| 业务指标 | `config/runtime-metrics.json` | `config/<账号>/lxself-metrics.json` |
+| 外部配置镜像 | `Download/sesame-AG/status/config-<账号>.json` | `Download/sesame-AG/status/lxself-config-<账号>.json` |
+| 状态导出 | `Download/sesame-AG/status/status-<账号>.json` | `Download/sesame-AG/status/lxself-status-<账号>.json` |
+
+首次升级时：如果只有老配置文件，会自动复制一份到 `lxself-config.json`，**老文件保留不动**，可以随时回退旧版本。
+外部配置与状态导出也都做了「读新名、缺失回退老名」，旧文件会在下次写入后自动清理。
 
 每个小项记录：
 

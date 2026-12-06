@@ -1701,9 +1701,13 @@ class ApplicationHook {
             }
             runCatching {
                 val userDirectory = Files.child(Files.CONFIG_DIR, userId)
-                val configProbe = Files.child(userDirectory, "config_v2.json")
+                // [LOCAL FEATURE] 新老配置文件都算已就绪，避免升级后重复初始化账号。
+                val configProbe = Files.getConfigV2File(userId)
+                val legacyProbe = Files.child(userDirectory, Files.LEGACY_CONFIG_FILE_NAME)
                 val selfProbe = Files.child(userDirectory, "self.json")
-                if (configProbe.isFile && configProbe.length() > 0L && selfProbe.isFile && selfProbe.length() > 0L) {
+                val hasConfig = (configProbe.isFile && configProbe.length() > 0L) ||
+                    (legacyProbe.isFile && legacyProbe.length() > 0L)
+                if (hasConfig && selfProbe.isFile && selfProbe.length() > 0L) {
                     return
                 }
                 Files.withAccountLock(userId) {
