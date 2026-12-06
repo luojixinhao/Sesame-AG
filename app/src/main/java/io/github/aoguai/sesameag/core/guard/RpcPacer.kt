@@ -35,21 +35,18 @@ object RpcPacer {
     private const val BUDGET_WARN_RATIO = 0.9
 
     /**
-     * [LOCAL FEATURE] 连续跳过容忍次数。
+     * [LOCAL FEATURE] 单次最多等待时长。
      *
-     * 极短间隔的调用（例如好友循环里的连续查询）如果一直返回“跳过”，
-     * 业务层会当成失败并提前结束整轮。连续跳过达到该次数后强制放行一次，
-     * 保证流程能推进，同时整体频率仍被压低。
+     * 限速采用“等够了再发”而不是“跳过”，正常情况下等待不超过 2.2 秒；
+     * 这里再兜一层上限，避免异常状态下把任务卡死。
      */
-    private const val MAX_CONSECUTIVE_SKIPS = 2
+    private const val MAX_WAIT_MS = 3_000L
 
     @Volatile
     private var lastRequestAtMs = 0L
 
     @Volatile
     private var lastModel: String? = null
-
-    private val consecutiveSkips = AtomicLong(0)
 
     /** 已提示过“预算超限”的大项，避免每轮刷屏。 */
     private val budgetExceededLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -88,15 +85,18 @@ object RpcPacer {
             dayKey = today
             dailyCount.clear()
             budgetExceededLogged.clear()
-            consecutiveSkips.set(0)
         }
     }
 
     /**
-     * 请求前调用。
+     * 请求前调用：必要时**阻塞等待**到最小间隔，然后放行。
+     *
+     * [LOCAL FEATURE] 真机验证结论：早先「不足间隔就返回 false」的设计会让业务层
+     * 把本地节流当成真实失败（日志里大量 `LXSELF_PACER_SKIPPED`，7 个模块整轮失败）。
+     * 改为“等够了再发”：请求数不变，只把节奏拉平，业务语义完全不受影响。
      *
      * @param modelCode 当前大项代码（可为空，为空时只做全局间隔）
-     * @return true 允许发送；false 表示本次应跳过（预算耗尽/仍在间隔内时不会阻塞等待）
+     * @return 恒为 true；保留布尔返回值以便调用方写法不变
      */
     @JvmStatic
     fun beforeRequest(modelCode: String? = ItemContext.currentModel()): Boolean {
@@ -105,11 +105,7 @@ object RpcPacer {
 
         val model = modelCode?.takeIf { it.isNotBlank() }
 
-        // 1. 预算检查：超 100% 只降频告警，不再硬性拒绝。
-        //
-        // [LOCAL FEATURE] 真机验证发现：硬拒绝会让业务层把“本地节流”当成失败并提前结束整轮，
-        // 反而漏跑后续任务。这里改为软限制——继续放行，但把间隔拉长到 2.5 倍，
-        // 既压低频率又不改变业务语义。
+        // 1. 预算超限：只降频（间隔放大），不再拒绝，避免漏跑。
         var budgetThrottled = false
         if (model != null) {
             val counter = dailyCount.getOrPut(model) { AtomicLong(0) }
@@ -123,27 +119,27 @@ object RpcPacer {
             }
         }
 
-        // 2. 间隔检查：不足则跳过，不做阻塞等待（避免拖住任务协程）。
-        val now = System.currentTimeMillis()
+        // 2. 等待到最小间隔。
         val baseGap = if (model != null && model == lastModel) {
             SAME_MODEL_GAP_MS + randomGap()
         } else {
             randomGap()
         }
         val required = if (budgetThrottled) baseGap * 5 / 2 else baseGap
-        val elapsed = now - lastRequestAtMs
+        val elapsed = System.currentTimeMillis() - lastRequestAtMs
         if (lastRequestAtMs > 0L && elapsed < required) {
-            // 连续跳过过多时放行一次，避免业务层把“本地节流”当成真实失败并提前结束整轮。
-            val skips = consecutiveSkips.incrementAndGet()
-            if (skips <= MAX_CONSECUTIVE_SKIPS) {
-                return false
+            val waitMs = required - elapsed
+            // 单次最多等 3 秒：避免异常情况下把任务长时间卡住。
+            val capped = waitMs.coerceAtMost(MAX_WAIT_MS)
+            try {
+                Thread.sleep(capped)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return true
             }
-            consecutiveSkips.set(0)
-        } else {
-            consecutiveSkips.set(0)
         }
 
-        lastRequestAtMs = now
+        lastRequestAtMs = System.currentTimeMillis()
         lastModel = model
         if (model != null) {
             dailyCount.getOrPut(model) { AtomicLong(0) }.incrementAndGet()
