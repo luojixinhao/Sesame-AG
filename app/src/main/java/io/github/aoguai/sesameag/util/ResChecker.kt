@@ -84,6 +84,10 @@ object ResChecker {
     }
 
     private fun isSilentFailure(info: FailureInfo): Boolean {
+        // [LOCAL FEATURE] 本地限速跳过不是业务失败，静默处理，避免刷屏与误判风控。
+        if (info.resultCode == io.github.aoguai.sesameag.hook.RpcFallbackJsonFactory.PACER_SKIPPED_CODE) {
+            return true
+        }
         if (silentFailureCodes.contains(info.code) || silentFailureKeywords.any { keyword ->
                 info.desc.contains(keyword)
             }) {

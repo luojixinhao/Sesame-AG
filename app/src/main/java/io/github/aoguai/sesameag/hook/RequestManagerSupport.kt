@@ -55,6 +55,26 @@ internal class RpcLogLimiter(private val intervalMs: Long) {
 }
 
 internal object RpcFallbackJsonFactory {
+    /**
+     * [LOCAL FEATURE] 节流软失败的专用返回码。
+     *
+     * 不能用 [build] 的 `I07`：`I07` 被 [io.github.aoguai.sesameag.core.guard.RiskSignal]
+     * 判定为「会话离线」，会让“本地限速跳过”被误当成“服务端风控”，进而触发全局离线。
+     * 这里用一个明确表示“本地未发送”的码，业务层按普通失败处理即可。
+     */
+    const val PACER_SKIPPED_CODE = "LXSELF_PACER_SKIPPED"
+
+    /** 节流跳过：明确告知调用方“本轮没有发请求”，不含任何风控语义。 */
+    fun buildPacerSkipped(method: String?): String = JSONObject().apply {
+        put("success", false)
+        put("memo", "本地限速跳过，本轮未发送请求")
+        put("resultDesc", "本地限速跳过，本轮未发送请求")
+        put("desc", "本地限速跳过，本轮未发送请求")
+        put("resultCode", PACER_SKIPPED_CODE)
+        put("pacerSkipped", true)
+        if (!method.isNullOrBlank()) put("rpcMethod", method)
+    }.toString()
+
     fun buildDailyRiskStop(method: String?): String = JSONObject().apply {
         put("success", false)
         put("resultCode", "I07")
