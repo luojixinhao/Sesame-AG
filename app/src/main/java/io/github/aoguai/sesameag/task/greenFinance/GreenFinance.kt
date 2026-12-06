@@ -8,6 +8,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TreeMap
+import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.model.ModelFields
 import io.github.aoguai.sesameag.model.ModelGroup
@@ -24,6 +25,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.FriendGuard
 import io.github.aoguai.sesameag.util.GlobalThreadPools
 import io.github.aoguai.sesameag.util.JsonUtil
@@ -176,6 +178,8 @@ class GreenFinance : ModelTask() {
     @Suppress("ReturnCount")
     private suspend fun signIn(sceneId: String) {
         try {
+            // [LOCAL FEATURE] 签到每天只有一次，按 sceneId 记录当日完成，完成后不再查询。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)) return
             var s = GreenFinanceRpcCall.signInQuery(sceneId)
             var jo = JsonUtil.parseJSONObject(s)
             if (!jo.optBoolean("success")) {
@@ -184,11 +188,14 @@ class GreenFinance : ModelTask() {
             }
             val result = jo.optJSONObject("result") ?: return
             if (result.optBoolean("isTodaySignin")) {
+                // [LOCAL FEATURE] 服务端已确认今日已签，写入当日标记避免后续轮次重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)
                 return
             }
             s = GreenFinanceRpcCall.signInTrigger(sceneId)
             jo = JsonUtil.parseJSONObject(s)
             if (jo.optBoolean("success")) {
+                DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)
                 Log.greenFinance("绿色经营📊签到成功")
             } else {
                 Log.runtime("$TAG.signIn.signInTrigger", jo.optString("resultDesc"))
@@ -209,6 +216,8 @@ class GreenFinance : ModelTask() {
 
     private suspend fun doTick(type: String) {
         try {
+            // [LOCAL FEATURE] 每类打卡每天只有一次，完成后当天不再查询打卡列表。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_GREEN_FINANCE_TICK_DONE_PREFIX, type)) return
             var str = GreenFinanceRpcCall.queryUserTickItem(type)
             var jsonObject = JsonUtil.parseJSONObject(str)
             if (!jsonObject.optBoolean("success")) {
@@ -216,6 +225,11 @@ class GreenFinance : ModelTask() {
                 return
             }
             val jsonArray = jsonObject.optJSONArray("result") ?: return
+            if (jsonArray.length() == 0) {
+                DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_TICK_DONE_PREFIX, type)
+                return
+            }
+            var allDone = true
             for (i in 0 until jsonArray.length()) {
                 jsonObject = jsonArray.optJSONObject(i) ?: continue
                 if ("Y" == jsonObject.optString("status")) {
@@ -228,10 +242,13 @@ class GreenFinance : ModelTask() {
                 if (!obj.optBoolean("success") || 
                     JsonUtil.getValueByPath(obj, "result.result") != "true") {
                     Log.greenFinance("绿色经营📊[${jsonObject.optString("title")}]打卡失败")
+                    allDone = false
                     break
                 }
                 Log.greenFinance("绿色经营📊[${jsonObject.optString("title")}]打卡成功")
             }
+            // [LOCAL FEATURE] 全部项已确认完成时写入当日标记，当天不再重复查询该类打卡。
+            if (allDone) DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_TICK_DONE_PREFIX, type)
         } catch (th: Throwable) {
             Log.runtime(TAG, "doTick err:")
             Log.printStackTrace(TAG, th)

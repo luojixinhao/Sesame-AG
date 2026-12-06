@@ -24,6 +24,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.util.GameTask
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.util.TimeUtil
@@ -613,12 +614,19 @@ internal object GoldenBeanTreasureSupport {
         indexResponse: JSONObject,
         entry: GoldenBeanEntry = GoldenBeanRpcCall.MASTER_ENTRY,
     ): JSONObject? {
+        // [LOCAL FEATURE] 签到每天只有一次，确认完成后当天不再解析签到列表。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)) return indexResponse
         val signList = indexResponse.optJSONObject("signInfo")?.optJSONArray("signList") ?: return indexResponse
+        var allSigned = true
         for (index in 0 until signList.length()) {
             val sign = signList.optJSONObject(index) ?: continue
-            if (!sign.optBoolean("today", false) || sign.optBoolean("signed", false)) {
+            if (!sign.optBoolean("today", false)) {
                 continue
             }
+            if (sign.optBoolean("signed", false)) {
+                continue
+            }
+            allSigned = false
             val signKey = sign.optString("signKey").trim()
             if (signKey.isBlank()) {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到缺少服务端signKey")
@@ -638,10 +646,16 @@ internal object GoldenBeanTreasureSupport {
             )
             if (isTodaySigned(syncResponse)) {
                 Log.goldenBean("金豆夺宝签到成功 signKey=$signKey")
+                // [LOCAL FEATURE] 服务端已确认今日签到，写入当日标记，当天不再重复签到。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
             } else {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到未通过服务端状态确认 raw=${syncResponse ?: "EMPTY"}")
             }
             return syncResponse
+        }
+        if (allSigned) {
+            // [LOCAL FEATURE] 服务端列表已无今日待签项，写入当日标记避免后续轮次重复解析。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
         }
         return indexResponse
     }

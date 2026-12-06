@@ -51,6 +51,7 @@ class BaseModel : Model() {
         modelFields.addField(wakenAtTimeList) // 定时唤醒的时间点列表
         modelFields.addField(allowPersistentForegroundLaunch) // 是否允许持久调度前台拉起目标应用
         modelFields.addField(bootLaunchTargetApp) // [LOCAL FEATURE] 开机自动拉起目标应用
+        modelFields.addField(onceDailyActionShortCircuit) // [LOCAL FEATURE] 每日单次动作当天跳过
         modelFields.addField(energyTime) // 能量收集的时间范围
         modelFields.addField(timedTaskModel) // 辅助等待模式选择
         modelFields.addField(timeoutRestart) // 超时是否重启
@@ -250,6 +251,17 @@ class BaseModel : Model() {
                 true,
             ).withDesc(
                 "设备重启后自动打开目标应用并恢复任务；需要 Root 或 Shizuku 执行器在重启后可用。",
+            )
+
+        /**
+         * [LOCAL FEATURE] 每日单次动作当天跳过。
+         *
+         * 签到、打卡、求签、七日礼包等每天只产出一次结果的动作，在确认完成后写当日标记，
+         * 当天后续轮次直接跳过，不再重复发查询/提交 RPC。
+         */
+        val onceDailyActionShortCircuit: BooleanModelField =
+            BooleanModelField("onceDailyActionShortCircuit", "每日单次动作当天跳过", true).withDesc(
+                "签到/打卡/求签/七日礼包等每天只有一次的动作，完成后当天不再重复执行；关闭后恢复逐轮检查。",
             )
 
         /**

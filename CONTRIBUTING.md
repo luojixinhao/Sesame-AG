@@ -97,6 +97,13 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 
 新增小项若来源字符串无法自动归因，可在 `RiskItemSuspender.explicitTargets` 中补充“来源前缀 → 模块.字段”映射，并在上表对应行同步更新。
 
+以下是“每日单次动作当天跳过”的登记：
+
+| 功能 | 说明 | 主要文件 / 入口 |
+| --- | --- | --- |
+| 每日单次动作当天跳过 | 每天只产出一次结果的动作（签到、打卡、求签、七日礼包、瓜分报名、合种浇水）在确认完成后写入当日标记，当天后续轮次不再发查询/提交 RPC；未完成或失败时不写标记，保持原有重试。开关「基础 → 每日单次动作当天跳过」默认开启，关闭后恢复逐轮检查。已覆盖：森林签到/七日礼包/集市打卡/集市浏览/装扮/拼手速/光盘/阅读/绿植浏览、保护地巡护、青春特权签到/道具/任务/体验金、会员会员签到/游戏中心签到/赚现金签到/安心豆/蚂蚁保/商家/开门打卡/黄金票/贴纸、网商福利金签到、芝麻信用芝麻粒签到/炼金签到/次日奖励/芝麻粒领取/芝麻树/芝麻粒兑换/瓜分报名、运动签到/步数同步/问答/健康岛签到/文体中心签到组与任务组/金币气泡/人人3小时、庄园签到/家庭各子项/七日礼包/小游戏/答题、农场签到/七日礼包/每日肥料/回访奖励/摇钱树/营地接管、新村签到/村庄升级、金豆签到/求签、物种每日抽卡、真爱合种浇水。设置页“今日状态”同步展示，重置今日状态会一并清除。 | `util/DailyActionGuard.kt`、`data/DailyActionCatalog.kt`、`model/BaseModel.kt`（`onceDailyActionShortCircuit`）、`data/StatusFlags.kt`、`data/TodayFlagRegistry.kt`、`ui/dto/ModelFieldTodayStateResolver.kt`、`task/antForest/AntForest.kt`（`handleGift7thSign`）、`task/antForest/GreenLife.kt`（`checkIn`）、`task/antOrchard/AntOrchard.kt`（`orchardSign`、`drawLotteryPlus`、`extraInfoGet`）、`task/antOrchard/AntOrchardWorkflow.kt`（营地接管）、`task/antFarm/AntFarm.kt`（`drawLotteryPlus`）、`task/antFarm/AntFarmFamily.kt`（`familyDonateStep`）、`task/antStall/AntStall.kt`（`signToday`、`roadmap`）、`task/goldenBean/GoldenBeanTreasureSupport.kt`（`handleDailySign`）、`task/antSesameCredit/AntSesameCredit.kt`（`doSesameAlchemy`、`handleSplitActivity`）、`task/greenFinance/GreenFinance.kt`（`signIn`、`doTick`）、`task/antMember/AntMember.kt`（`enableGameCenter`、`doGameCenterP2eSignIn`）、`task/myBankWelfare/MyBankWelfare.kt`（`handleSign`）、`task/antCooperate/AntCooperate.kt`（`loveCooperateWater`）、`task/antSports/AntSports.kt`（`motionDailyQuiz`、`userTaskGroupQuery`、`userTaskRightsReceive`、`receiveCoinAsset`）、`task/antForestPatrol/LegacyPatrolWorkflow.kt`（`queryUserPatrol`）、`task/youthPrivilege/YouthPrivilege.kt`（`claimTrialPrize`） |
+| 今日已完成一次性任务（dashboard） | 状态文件新增 `dailyActions` 段：按 `DailyActionCatalog` 把当日标记映射为「模块 / 动作 / 明细」，只列出今日已确认完成的一次性动作；`tools/sesame-status-dashboard.html` 新增“今日已完成的一次性任务”折叠区块，按模块分组展示。未完成项不出现，避免把次数型进度误报为完成。 | `data/DailyActionCatalog.kt`、`hook/status/StatusExport.kt`（`buildDailyActions`）、`tools/sesame-status-dashboard.html`（`buildDailyActions`） |
+
 ---
 
 ## 🌟 欢迎的贡献类型

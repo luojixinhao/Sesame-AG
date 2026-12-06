@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.task.antOrchard
 
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.GameTask
 import io.github.aoguai.sesameag.task.common.NonDurationGameTask
 import io.github.aoguai.sesameag.util.Log
@@ -117,7 +118,10 @@ internal suspend fun AntOrchard.runOrchardRewardWorkflow(indexJson: JSONObject, 
         doOrchardGameCenterTasks()
         doOrchardHomeGameTasks()
         receiveLeyuanDailyTaskAwards()
-        runCampTakeover()
+        // [LOCAL FEATURE] 营地接管每天只处理一次，完成当天不再查询子活动。
+        if (!DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_CAMP_TAKEOVER_DONE)) {
+            runCampTakeover()
+        }
     }
 
     if (orchardChouChouLe.value == true) {

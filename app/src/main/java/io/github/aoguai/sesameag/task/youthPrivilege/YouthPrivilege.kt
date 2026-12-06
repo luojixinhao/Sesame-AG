@@ -17,6 +17,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -540,6 +541,11 @@ class YouthPrivilege : ModelTask() {
     private fun claimTrialPrize() {
         try {
             val store = io.github.aoguai.sesameag.util.UserDataStoreManager.getCurrentInstance() ?: return
+            // [LOCAL FEATURE] 青春体验金按日发放，当天确认到账后不再查询。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)) {
+                Log.youthPrivilege("青春体验金今日已确认到账，跳过重复查询")
+                return
+            }
             val pending = store.getOrCreate<MutableMap<String, String>>("youthTrialPrizePending")
             val period = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
             fun queryAwards(month: Boolean): List<JSONObject>? {
@@ -580,6 +586,8 @@ class YouthPrivilege : ModelTask() {
             if (received.isNotEmpty()) {
                 pending.remove(period)
                 store.put("youthTrialPrizePending", pending)
+                // [LOCAL FEATURE] 当日发放已确认，写当日标记，当天不再重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)
                 Log.youthPrivilege("青春体验金当日发放已确认#${received.joinToString { "订单=${it.optString("sendOrderId")} 券状态=${it.optString("finEquityStatus")}" }}")
                 return
             }
@@ -622,6 +630,8 @@ class YouthPrivilege : ModelTask() {
                 Log.youthPrivilege("青春体验金绑定订单尚未全部确认#${unresolvedIds.joinToString()}")
             }
             if (confirmedDaily.isNotEmpty()) {
+                // [LOCAL FEATURE] 触发后确认到账，写当日标记，当天不再重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)
                 Log.youthPrivilege("青春体验金当日发放确认#${confirmedDaily.joinToString { "订单=${it.optString("sendOrderId")} 金额=${it.optString("amount")} 券状态=${it.optString("finEquityStatus")}" }}")
             } else {
                 Log.youthPrivilege("青春体验金当日到账未确认，月奖励不代替日奖励，保留后续查询")

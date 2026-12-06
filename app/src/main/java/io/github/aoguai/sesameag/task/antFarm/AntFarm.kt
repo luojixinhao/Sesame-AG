@@ -71,6 +71,7 @@ import io.github.aoguai.sesameag.task.exchange.ExchangeReplenisher
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafetyRules
 import io.github.aoguai.sesameag.util.CoroutineUtils
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.FriendGuard
 import io.github.aoguai.sesameag.util.GameTask
 import io.github.aoguai.sesameag.util.GlobalThreadPools
@@ -7369,6 +7370,8 @@ modelFields.addField(
 
     private fun drawLotteryPlus(lotteryPlusInfo: JSONObject) {
         try {
+            // [LOCAL FEATURE] 七日礼包每天只有一次，完成当天不再解析活动数据。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_FARM_LOTTERY_PLUS_RECEIVED)) return
             if (!lotteryPlusInfo.has("userSevenDaysGiftsItem")) return
             val itemId = lotteryPlusInfo.getString("itemId")
             var userSevenDaysGiftsItem = lotteryPlusInfo.getJSONObject("userSevenDaysGiftsItem")
@@ -7386,8 +7389,13 @@ modelFields.addField(
                         }
                         userSevenDaysGiftsItem = JSONObject(AntFarmRpcCall.drawLotteryPlus())
                         if ("SUCCESS" == userSevenDaysGiftsItem.getString("memo")) {
+                            // [LOCAL FEATURE] 领取成功写入当日标记，当天不再重复解析七日礼包。
+                            DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_LOTTERY_PLUS_RECEIVED)
                             Log.farm("惊喜礼包🎁[$singleDesc*$awardCount]")
                         }
+                    } else {
+                        // [LOCAL FEATURE] 服务端已确认今日领取，写入当日标记避免后续轮次重复解析。
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_LOTTERY_PLUS_RECEIVED)
                     }
                     break
                 }

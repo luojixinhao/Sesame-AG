@@ -130,6 +130,10 @@ object ModelFieldTodayStateResolver {
                 flag(StatusFlags.FLAG_ANTFOREST_PATROL_CHANCE_EXCHANGE_LIMIT, "今日保护地巡护机会兑换已达上限")
             }
 
+            "AntForest.forestMarket" -> {
+                flag(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE, "今日森林集市打卡已处理")
+            }
+
             "AntMember.memberSign" -> {
                 flag(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_DONE, "今日会员签到已处理")
             }
@@ -202,8 +206,21 @@ object ModelFieldTodayStateResolver {
             }
 
             "AntMember.enableGameCenter" -> {
-                flag(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE, "今日游戏中心已处理")
+                allFlags(
+                    StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE,
+                    reason = "今日游戏中心已处理",
+                )
             }
+
+            "AntSesameCredit.sesameAlchemy" -> {
+                flag(StatusFlags.FLAG_SESAME_ALCHEMY_CHECKIN_DONE, "今日炼金签到已处理")
+            }
+
+            "GreenFinance.greenFinanceLsxd" -> greenFinanceTickState("lsxd")
+            "GreenFinance.greenFinanceLscg" -> greenFinanceTickState("lscg")
+            "GreenFinance.greenFinanceLswl" -> greenFinanceTickState("lswl")
+            "GreenFinance.greenFinanceLsbg" -> greenFinanceTickState("lsbg")
+            "GreenFinance.greenFinanceWdxd" -> greenFinanceTickState("wdxd")
 
             "AntMember.beanSignIn" -> {
                 flag(StatusFlags.FLAG_ANTMEMBER_BEAN_SIGN_DONE, "今日安心豆签到已处理")
@@ -632,6 +649,13 @@ object ModelFieldTodayStateResolver {
         return Status.INSTANCE.moduleFlags[module]
             ?.keys
             ?.any { it.startsWith(namePrefix) } == true
+    }
+
+    private fun greenFinanceTickState(type: String): ModelFieldTodayState {
+        if (!Status.hasFlagToday(StatusFlags.FLAG_GREEN_FINANCE_TICK_DONE_PREFIX + type)) {
+            return ModelFieldTodayState()
+        }
+        return inactive("今日该分类打卡已处理")
     }
 
     private fun whackMoleState(modelFields: ModelFields): ModelFieldTodayState {

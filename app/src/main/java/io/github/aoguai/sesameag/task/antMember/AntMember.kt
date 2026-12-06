@@ -67,6 +67,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
 import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.util.CoroutineUtils
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.Log.record
 import io.github.aoguai.sesameag.util.ResChecker
@@ -6015,73 +6016,82 @@ class AntMember : ModelTask() {
 
             // 1. 查询签到状态并尝试签到
             try {
-                val resp = AntMemberRpcCall.querySignInBall()
-                val root = JSONObject(resp)
-                if (!ResChecker.checkRes(TAG, root)) {
-                    val msg = root.optString("errorMsg", root.optString("resultView", resp))
-                    Log.error("$TAG.enableGameCenter.signIn", "游戏中心🎮[签到查询失败]#$msg")
+                // [LOCAL FEATURE] 签到每天只有一次，完成当天不再查询签到状态。
+                if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE)) {
+                    signInResult = DailyTaskProcessResult.HANDLED
                 } else {
-                    val data = root.optJSONObject("data")
-
-                    if (data == null || data.length() == 0) {
-                        Log.member("游戏中心🎮[签到状态为空，跳过签到]")
-                        signInResult = DailyTaskProcessResult.HANDLED
+                    val resp = AntMemberRpcCall.querySignInBall()
+                    val root = JSONObject(resp)
+                    if (!ResChecker.checkRes(TAG, root)) {
+                        val msg = root.optString("errorMsg", root.optString("resultView", resp))
+                        Log.error("$TAG.enableGameCenter.signIn", "游戏中心🎮[签到查询失败]#$msg")
                     } else {
-                        val signModule = data.optJSONObject("signInBallModule")
-                        if (signModule == null) {
-                            Log.member("游戏中心🎮[暂无签到模块]")
-                            signInResult = DailyTaskProcessResult.HANDLED
-                        } else if (signModule.optBoolean("signInStatus", false)) {
-                            Log.member("游戏中心🎮[今日已签到]")
+                        val data = root.optJSONObject("data")
+
+                        if (data == null || data.length() == 0) {
+                            Log.member("游戏中心🎮[签到状态为空，跳过签到]")
                             signInResult = DailyTaskProcessResult.HANDLED
                         } else {
-                            val signResp = AntMemberRpcCall.continueSignIn()
-                            val signJo = JSONObject(signResp)
-                            if (!ResChecker.checkRes(TAG, signJo)) {
-                                val msg = signJo.optString(
-                                    "errorMsg", signJo.optString("resultView", signResp)
-                                )
-                                Log.error("$TAG.enableGameCenter.signIn", "游戏中心🎮[签到失败]#$msg")
+                            val signModule = data.optJSONObject("signInBallModule")
+                            if (signModule == null) {
+                                Log.member("游戏中心🎮[暂无签到模块]")
+                                signInResult = DailyTaskProcessResult.HANDLED
+                            } else if (signModule.optBoolean("signInStatus", false)) {
+                                Log.member("游戏中心🎮[今日已签到]")
+                                signInResult = DailyTaskProcessResult.HANDLED
                             } else {
-                                val signData = signJo.optJSONObject("data")
-                                var title = ""
-                                var desc = ""
-                                var type = ""
-                                if (signData != null) {
-                                    val toast = signData.optJSONObject("autoSignInToastModule")
-                                    if (toast != null) {
-                                        title = toast.optString("title", "")
-                                        desc = toast.optString("desc", "")
-                                        type = toast.optString("type", "")
-                                    }
-                                }
-                                val toastSuccess = "SUCCESS".equals(type, ignoreCase = true) && !title.contains("失败") && !desc.contains("失败")
-                                if (toastSuccess) {
-                                    val sb = StringBuilder()
-                                    sb.append("游戏中心🎮[每日签到成功]")
-                                    if (!title.isEmpty()) {
-                                        sb.append("#").append(title)
-                                    }
-                                    if (!desc.isEmpty()) {
-                                        sb.append("#").append(desc)
-                                    }
-                                    Log.member(sb.toString())
-                                    signInResult = DailyTaskProcessResult.HANDLED
-                                } else {
-                                    val sb = StringBuilder()
-                                    if (!title.isEmpty()) {
-                                        sb.append(title)
-                                    }
-                                    if (!desc.isEmpty()) {
-                                        if (sb.isNotEmpty()) sb.append(" ")
-                                        sb.append(desc)
-                                    }
-                                    Log.error(
-                                        "$TAG.enableGameCenter.signIn", "游戏中心🎮[签到失败]#" + (if (sb.isNotEmpty()) sb.toString() else signResp)
+                                val signResp = AntMemberRpcCall.continueSignIn()
+                                val signJo = JSONObject(signResp)
+                                if (!ResChecker.checkRes(TAG, signJo)) {
+                                    val msg = signJo.optString(
+                                        "errorMsg", signJo.optString("resultView", signResp)
                                     )
+                                    Log.error("$TAG.enableGameCenter.signIn", "游戏中心🎮[签到失败]#$msg")
+                                } else {
+                                    val signData = signJo.optJSONObject("data")
+                                    var title = ""
+                                    var desc = ""
+                                    var type = ""
+                                    if (signData != null) {
+                                        val toast = signData.optJSONObject("autoSignInToastModule")
+                                        if (toast != null) {
+                                            title = toast.optString("title", "")
+                                            desc = toast.optString("desc", "")
+                                            type = toast.optString("type", "")
+                                        }
+                                    }
+                                    val toastSuccess = "SUCCESS".equals(type, ignoreCase = true) && !title.contains("失败") && !desc.contains("失败")
+                                    if (toastSuccess) {
+                                        val sb = StringBuilder()
+                                        sb.append("游戏中心🎮[每日签到成功]")
+                                        if (!title.isEmpty()) {
+                                            sb.append("#").append(title)
+                                        }
+                                        if (!desc.isEmpty()) {
+                                            sb.append("#").append(desc)
+                                        }
+                                        Log.member(sb.toString())
+                                        signInResult = DailyTaskProcessResult.HANDLED
+                                    } else {
+                                        val sb = StringBuilder()
+                                        if (!title.isEmpty()) {
+                                            sb.append(title)
+                                        }
+                                        if (!desc.isEmpty()) {
+                                            if (sb.isNotEmpty()) sb.append(" ")
+                                            sb.append(desc)
+                                        }
+                                        Log.error(
+                                            "$TAG.enableGameCenter.signIn", "游戏中心🎮[签到失败]#" + (if (sb.isNotEmpty()) sb.toString() else signResp)
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+                    // [LOCAL FEATURE] 签到已闭环时写入当日标记，当天不再重复查询签到状态。
+                    if (signInResult == DailyTaskProcessResult.HANDLED) {
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE)
                     }
                 }
             } catch (th: Throwable) {
@@ -7394,6 +7404,10 @@ class AntMember : ModelTask() {
     }
 
     private suspend fun doGameCenterP2eSignIn(): DailyTaskProcessResult {
+        // [LOCAL FEATURE] 赚现金签到每天只有一次，完成当天不再查询首页。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)) {
+            return DailyTaskProcessResult.HANDLED
+        }
         val resp = AntMemberRpcCall.queryGameCenterP2eHomePage(AntMemberRpcCall.GAME_CENTER_SOURCE)
         val root = JSONObject(resp)
         if (!ResChecker.checkRes(TAG, root)) {
@@ -7409,6 +7423,7 @@ class AntMember : ModelTask() {
             } else {
                 Log.member("游戏中心🎮[赚现金暂无签到模块]")
             }
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
             return DailyTaskProcessResult.HANDLED
         }
 
@@ -7417,6 +7432,7 @@ class AntMember : ModelTask() {
         if ("SIGNED".equals(todayStatus, ignoreCase = true)) {
             val amount = todayRecord?.optString("todayGoldCoinAmount").orEmpty()
             Log.member("游戏中心🎮[赚现金今日已签到]" + if (amount.isNotBlank()) "#金币+$amount" else "")
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
             return DailyTaskProcessResult.HANDLED
         }
 
@@ -7449,6 +7465,8 @@ class AntMember : ModelTask() {
         val amount = signedRecord?.optString("todayGoldCoinAmount").orEmpty()
         if ("SIGNED".equals(signedStatus, ignoreCase = true) || signObject.optBoolean("success", false)) {
             Log.member("游戏中心🎮[赚现金签到成功]" + if (amount.isNotBlank()) "#金币+$amount" else "")
+            // [LOCAL FEATURE] 签到成功写入当日标记，当天不再重复查询。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
             return DailyTaskProcessResult.HANDLED
         } else {
             Log.error(

@@ -8,6 +8,7 @@ import android.annotation.SuppressLint
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.data.Statistics
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.entity.CollectEnergyEntity
 import io.github.aoguai.sesameag.entity.MapperEntity
 import io.github.aoguai.sesameag.entity.friend.FriendCapabilityState
@@ -4350,6 +4351,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         source: String = GIFT7TH_SIGN_SOURCE
     ) {
         try {
+            // [LOCAL FEATURE] 七日礼包每天只有一次，完成当天不再查询入口与签到记录。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTFOREST_GIFT7TH_SIGN_DONE)) {
+                return
+            }
             if (!hasGift7thActivity(homePage)) {
                 return
             }
@@ -4413,6 +4418,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
 
             if (todaySignRecord.optBoolean("signed", false)) {
+                // [LOCAL FEATURE] 服务端已确认今日已签，写入当日标记避免后续轮次重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_GIFT7TH_SIGN_DONE)
                 return
             }
 
@@ -4426,6 +4433,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             )
             if (isForestSignAlreadyHandled(signResponse)) {
                 Log.forest("森林七日礼包已完成，跳过重复领取")
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_GIFT7TH_SIGN_DONE)
                 return
             }
             if (!isAntiepSuccess(signResponse)) {
@@ -4437,6 +4445,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val awardSuffix = if (awardName.isNotBlank()) "[$awardName]" else ""
             val continuousCount = signResponse.optInt("continuousCount", 0)
             val continuousSuffix = if (continuousCount > 0) "#连签${continuousCount}天" else ""
+            // [LOCAL FEATURE] 领取成功后写入当日标记，当天不再重复查询七日礼包。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_GIFT7TH_SIGN_DONE)
             Log.forest("森林七日礼包🎁$awardSuffix$continuousSuffix")
         } catch (t: Throwable) {
             handleException("handleGift7thSign", t)

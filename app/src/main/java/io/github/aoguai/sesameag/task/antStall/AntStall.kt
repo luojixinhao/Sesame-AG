@@ -25,6 +25,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.FriendSelectionModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.task.TaskStatus
 import io.github.aoguai.sesameag.task.antOrchard.UrlUtil
@@ -2073,6 +2074,10 @@ class AntStall : ModelTask() {
      * @brief 今日签到
      */
     private fun signToday(): TaskFlowActionResult {
+        // [LOCAL FEATURE] 签到每天只有一次，完成当天不再提交签到请求。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSTALL_SIGN_DONE)) {
+            return TaskFlowActionResult.success(progressChanged = false)
+        }
         val response = AntStallRpcCall.signToday()
         val json =
             JsonUtil.parseJSONObjectOrNull(response) ?: return TaskFlowActionResult.failure(
@@ -2084,6 +2089,8 @@ class AntStall : ModelTask() {
             )
 
         return if (isStallTaskRpcSuccess(json)) {
+            // [LOCAL FEATURE] 签到成功写入当日标记，当天不再重复提交。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_SIGN_DONE)
             Log.stall("蚂蚁新村⛪[签到成功]")
             TaskFlowActionResult.success()
         } else {
@@ -2994,8 +3001,14 @@ class AntStall : ModelTask() {
      */
     private fun roadmap(): Boolean {
         try {
+            // [LOCAL FEATURE] 进村每天最多一次：当天已确认无升级需求或已成功进村后不再查首页。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
+                return false
+            }
             val latestHome = queryStallHomeOrNull("roadmap refreshHome") ?: return false
             if (!latestHome.optBoolean("needUpgradeVillage", false)) {
+                // 服务端已确认今天不需要升级，写当日标记避免逐轮重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
                 return false
             }
 
@@ -3044,6 +3057,8 @@ class AntStall : ModelTask() {
             val flagKey = StatusFlags.FLAG_ANTSTALL_ROADMAP_VISITED_PREFIX + actualVillage
             Log.stall("蚂蚁新村⛪[进入:$actualVillage]成功")
             Status.setFlagToday(flagKey)
+            // [LOCAL FEATURE] 进村成功，当天不再重复查询与升级。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
             return true
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "roadmap err:", t)
