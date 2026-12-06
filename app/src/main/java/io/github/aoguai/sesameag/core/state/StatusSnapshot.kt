@@ -72,6 +72,9 @@ object StatusSnapshot {
             "schemaVersion" to 2,
             "generatedAtMs" to nowMs,
             "dayKey" to dayKey,
+            // [LOCAL FEATURE] 是否已有执行数据。任务从未跑过时面板应显示“等待首次执行”，
+            // 而不是把一堆“未完成”当成真实状态（真机验证时发现过这个误导）。
+            "hasRunData" to hasAnyRunData(records, nowMs, dayKey),
             "majors" to majors,
             "metrics" to MetricStore.exportGroups(activeUserId),
             "risk" to linkedMapOf<String, Any?>(
@@ -81,6 +84,19 @@ object StatusSnapshot {
                 "rpcBudget" to RpcPacer.usageSnapshot(),
             ),
         )
+    }
+
+    /** 是否存在任何小项执行记录（用于面板区分“没跑过”与“跑了但都未完成”）。 */
+    private fun hasAnyRunData(
+        records: Map<String, ItemStateStore.ItemStateRecord>,
+        nowMs: Long,
+        dayKey: String,
+    ): Boolean = records.values.any { record ->
+        record.runCount > 0L ||
+            record.lastRunAtMs > 0L ||
+            record.blockedUntilMs > nowMs ||
+            record.pausedUntilMs > nowMs ||
+            (record.today.dayKey == dayKey && record.today.runCount > 0L)
     }
 
     private fun renderItem(

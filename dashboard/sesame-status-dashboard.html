@@ -218,7 +218,7 @@ function tierClass(tier) {
 /* ---------- 解析入口 ---------- */
 
 function normalize(data) {
-  // 新版：data.lxself.{majors,metrics,risk}
+  // 新版：data.lxself.{majors,metrics,risk,hasRunData}
   // 旧版：无 lxself，只有 taskStats/riskSuspended
   const core = data.lxself || null;
   if (core && Array.isArray(core.majors)) return core;
@@ -432,7 +432,23 @@ function render(data) {
     return;
   }
 
+  // 任务从未跑过时，状态字段全是“未完成”，不能当成真实结果展示。
+  const neverRan = core.hasRunData === false;
+  const notice = neverRan
+    ? `<div class="alert suggest">
+         <div class="icon">i</div>
+         <div class="body">
+           <div class="title">等待首次执行</div>
+           <div class="meta">
+             当前状态文件还没有任何执行记录（可能是刚安装/刚重启）。
+             大项与小项结构已就绪，执行一次后这里会显示真实的次数、耗时与风控数据。
+           </div>
+         </div>
+       </div>`
+    : "";
+
   root.innerHTML = [
+    notice,
     renderAlerts(core.risk),
     renderMetrics(core.metrics),
     majors.map(renderMajor).join("") || `<div class="empty">暂无大项数据</div>`,
