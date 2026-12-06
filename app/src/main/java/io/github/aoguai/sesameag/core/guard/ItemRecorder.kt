@@ -36,8 +36,18 @@ object ItemRecorder {
 
         major.items.forEach { item ->
             if (!item.isSwitch) return@forEach
-            val field = config.fields[item.key.field] as? BooleanModelField ?: return@forEach
-            if (field.value != true) return@forEach
+            // [LOCAL FEATURE] 布尔开关按开关值判断；业务型（列表/枚举等非布尔字段）
+            // 没有「开/关」语义，只要字段存在就说明该业务在本轮会尝试执行。
+            val enabled = when (item.policy.kind) {
+                io.github.aoguai.sesameag.core.catalog.ItemKind.SWITCH -> {
+                    val field = config.fields[item.key.field] as? BooleanModelField
+                    field?.value == true
+                }
+                io.github.aoguai.sesameag.core.catalog.ItemKind.BUSINESS ->
+                    config.fields.containsKey(item.key.field)
+                else -> false
+            }
+            if (!enabled) return@forEach
             // 屏蔽/暂停中的小项不计入“本次执行”，但状态保持。
             if (ItemStateStore.recordOf(item.key)?.let { state ->
                     state.blockedUntilMs > System.currentTimeMillis() ||

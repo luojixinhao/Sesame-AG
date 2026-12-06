@@ -128,22 +128,52 @@
 
   .empty { padding: 40px; text-align: center; color: var(--muted); }
   .hint { color: var(--muted); font-size: 12px; margin: 8px 0 16px; }
+
+  /* 设备切换 */
+  .devices { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+  .devices:empty { display: none; }
+  .device-tab {
+    display: flex; flex-direction: column; gap: 2px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px 14px; cursor: pointer; min-width: 150px;
+  }
+  .device-tab:hover { border-color: var(--blue); }
+  .device-tab.active { border-color: var(--blue); background: var(--panel-2); }
+  .device-tab.stale { opacity: .65; }
+  .device-tab .dt-name { font-weight: 600; font-size: 13px; }
+  .device-tab .dt-meta { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; }
+  .device-tab .dt-badges { display: flex; gap: 4px; margin-top: 2px; }
+  .device-panel { margin-bottom: 28px; }
+  .device-panel > .device-head {
+    display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+    color: var(--muted); font-size: 12px; margin: 0 0 10px;
+    padding-bottom: 6px; border-bottom: 1px solid var(--line);
+  }
+  .device-panel > .device-head b { color: var(--text); font-size: 14px; }
+  .empty-device { color: var(--muted); padding: 16px; text-align: center; }
 </style>
 </head>
 <body>
   <h1>Sesame-AG · lxSelf 运行面板</h1>
-  <div class="sub">读取 <code>Download/sesame-AG/status/lxself-status-&lt;账号&gt;.json</code>（也兼容旧版 status 文件）</div>
+  <div class="sub">
+    读取 <code>Download/sesame-AG/status/</code> 目录下的 <code>lxself-status-*.json</code>（也兼容旧版 status 文件）。
+    支持一次选中整个目录，多台设备/多个账号会同时展示。
+  </div>
 
   <div class="toolbar">
-    <input type="file" id="fileInput" accept=".json" />
+    <input type="file" id="dirInput" webkitdirectory directory multiple hidden />
+    <input type="file" id="fileInput" accept=".json" multiple hidden />
+    <button class="btn" id="btnDir">选择目录</button>
+    <button class="btn" id="btnFiles">选择文件</button>
     <button class="btn" id="btnReload">重新解析</button>
     <button class="btn" id="btnExpand">展开全部</button>
     <button class="btn" id="btnCollapse">收起全部</button>
     <span class="hint" id="fileInfo"></span>
   </div>
 
-  <div id="drop" class="drop">把状态 JSON 文件拖到这里，或使用上面的选择按钮</div>
+  <div id="drop" class="drop">把 <code>status</code> 目录（或多份状态 JSON）拖到这里</div>
 
+  <div id="deviceNav" class="devices"></div>
   <div id="root"></div>
 
 <script>
@@ -182,8 +212,24 @@ const PRIMARY_METRICS = [
   "sesame.grain", "goldenBean.balance", "farm.fertilizerBalance", "sports.todaySteps",
 ];
 
-let currentData = null;
+/**
+ * 多设备状态。
+ * records: 每个状态文件一条 { path, data, error, fileTime, deviceName, accountName }
+ */
+const state = {
+  records: [],
+  activeDevice: null,   // null = 全部设备一起展示
+};
+
+// 展开状态按「设备|大项」记录，避免不同设备互相影响
 const openMajors = new Set();
+
+function deviceKey(record) {
+  const d = record.data || {};
+  const dev = d.deviceName || d.model || record.deviceName || "未知设备";
+  const acc = (d.account && (d.account.maskName || d.account.id)) || "";
+  return acc ? `${dev} · ${acc}` : dev;
+}
 
 function fmtTime(ms) {
   if (!ms || ms <= 0) return "—";
@@ -297,10 +343,13 @@ function renderAlerts(risk) {
     const isPause = b.state === "暂停";
     const days = Number(b.blockDays) || 0;
     const scope = days > 0 ? `${days} 天` : (b.remainingText || "退避");
+    const title = b.modelLevel
+      ? `${esc(b.name || b.model)} · 整个模块${isPause ? "已暂停" : "被限制"} ${esc(scope)}`
+      : `${esc(b.name || b.item)} · ${isPause ? "已暂停" : "被服务端限制"} ${esc(scope)}`;
     out.push(`<div class="alert">
       <div class="icon">⚠</div>
       <div class="body">
-        <div class="title">${esc(b.name || b.item)} · ${isPause ? "已暂停" : "被服务端限制"} ${esc(scope)}</div>
+        <div class="title">${title}</div>
         <div class="meta">
           ${esc(b.item)} ｜ 到期 ${fmtTime(b.blockedUntilMs)}
           ${b.blockReason ? ` ｜ ${esc(b.blockReason)}` : ""}
@@ -348,13 +397,15 @@ function renderBudget(risk) {
   </details>`;
 }
 
-function renderMajor(major) {
-  const open = openMajors.has(major.code);
+function renderMajor(major, deviceId) {
+  const scope = `${deviceId || ""}|${major.code}`;
+  const open = openMajors.has(scope);
   const items = Array.isArray(major.items) ? major.items : [];
-  const switchItems = items.filter(i => i.kind === "SWITCH");
-  const paramItems = items.filter(i => i.kind !== "SWITCH");
+  // SWITCH 与 BUSINESS 都参与统计，PARAM 只做参考展示。
+  const statItems = items.filter(i => i.kind === "SWITCH" || i.kind === "BUSINESS");
+  const paramItems = items.filter(i => i.kind !== "SWITCH" && i.kind !== "BUSINESS");
 
-  const head = `<div class="major-head" data-major="${esc(major.code)}">
+  const head = `<div class="major-head" data-major="${esc(major.code)}" data-scope="${esc(scope)}">
     <span class="caret">▶</span>
     <div class="major-title">
       <span class="major-name">${esc(major.name || major.code)}</span>
@@ -368,7 +419,7 @@ function renderMajor(major) {
     </div>
   </div>`;
 
-  const rows = switchItems.map(renderItemRow).join("");
+  const rows = statItems.map(renderItemRow).join("");
   const paramRows = paramItems.map(renderItemRow).join("");
 
   const body = `<div class="items">
@@ -379,7 +430,7 @@ function renderMajor(major) {
       </tr></thead>
       <tbody>
         ${rows}
-        ${paramRows ? `<tr><td colspan="8" style="color:var(--muted);font-size:11px;padding-top:12px">参数项（不参与统计）</td></tr>${paramRows}` : ""}
+        ${paramRows ? `<tr><td colspan="8" style="color:var(--muted);font-size:11px;padding-top:12px">纯参数项（不参与统计）</td></tr>${paramRows}` : ""}
       </tbody>
     </table>
   </div>`;
@@ -422,14 +473,16 @@ function renderItemRow(item) {
   </tr>`;
 }
 
-function render(data) {
-  const core = normalize(data);
+/**
+ * 渲染单台设备的完整内容（告警 / 指标 / 大项 / 预算）。
+ *
+ * @param core    normalize() 后的核心数据
+ * @param deviceId 设备标识，用于隔离展开状态
+ */
+function renderDeviceBody(core, deviceId) {
   const majors = Array.isArray(core.majors) ? core.majors : [];
-  const root = document.getElementById("root");
-
   if (!majors.length && !core.metrics) {
-    root.innerHTML = `<div class="empty">文件里没有可展示的大项数据。请确认选择的是 status 导出文件。</div>`;
-    return;
+    return `<div class="empty-device">该文件没有可展示的大项数据</div>`;
   }
 
   // 任务从未跑过时，状态字段全是“未完成”，不能当成真实结果展示。
@@ -447,74 +500,287 @@ function render(data) {
        </div>`
     : "";
 
-  root.innerHTML = [
+  return [
     notice,
     renderAlerts(core.risk),
     renderMetrics(core.metrics),
-    majors.map(renderMajor).join("") || `<div class="empty">暂无大项数据</div>`,
+    majors.map(m => renderMajor(m, deviceId)).join("") || `<div class="empty-device">暂无大项数据</div>`,
     renderBudget(core.risk),
   ].join("");
 }
+
+/** 渲染设备切换标签。 */
+function renderDeviceNav() {
+  const nav = document.getElementById("deviceNav");
+  const valid = state.records.filter(r => r.data);
+
+  if (valid.length <= 1) {
+    nav.innerHTML = "";
+    state.activeDevice = null;
+    return;
+  }
+
+  const tabs = [];
+  // “全部”标签
+  tabs.push(`<div class="device-tab ${state.activeDevice === null ? "active" : ""}" data-device="__all__">
+    <span class="dt-name">全部设备</span>
+    <span class="dt-meta">${valid.length} 个状态文件</span>
+  </div>`);
+
+  const grouped = new Map();
+  valid.forEach(r => {
+    const key = deviceKey(r);
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(r);
+  });
+
+  const now = Date.now();
+  for (const [key, recs] of grouped) {
+    const newest = Math.max(...recs.map(r => r.data.updatedAt || r.fileTime || 0));
+    const stale = now - newest > 30 * 60 * 1000;
+    let riskCount = 0;
+    recs.forEach(r => {
+      const risk = (r.data.lxself || {}).risk || {};
+      riskCount += risk.blockedCount || 0;
+    });
+    const badges = [];
+    if (riskCount) badges.push(`<span class="badge 屏蔽">限${riskCount}</span>`);
+    if (stale) badges.push(`<span class="badge 未到期">离线</span>`);
+
+    tabs.push(`<div class="device-tab ${state.activeDevice === key ? "active" : ""} ${stale ? "stale" : ""}" data-device="${esc(key)}">
+      <span class="dt-name">${esc(key)}</span>
+      <span class="dt-meta">更新 ${fmtTime(newest)}</span>
+      ${badges.length ? `<span class="dt-badges">${badges.join("")}</span>` : ""}
+    </div>`);
+  }
+
+  nav.innerHTML = tabs.join("");
+}
+
+function render() {
+  const root = document.getElementById("root");
+  renderDeviceNav();
+
+  const valid = state.records.filter(r => r.data);
+  const broken = state.records.filter(r => !r.data);
+
+  if (!valid.length) {
+    const detail = broken.length
+      ? broken.map(r => `<div class="empty">${esc(r.path)}：${esc(r.error || "无法解析")}</div>`).join("")
+      : "";
+    root.innerHTML = `<div class="empty">还没有可展示的数据。请选择 <code>Download/sesame-AG/status</code> 目录或其中若干 JSON。</div>${detail}`;
+    return;
+  }
+
+  // 单设备模式 / 全部设备模式
+  if (state.activeDevice === null && valid.length === 1) {
+    const core = normalize(valid[0].data);
+    root.innerHTML = `<div class="device-panel">${renderDeviceBody(core, deviceKey(valid[0]))}</div>`;
+    return;
+  }
+
+  if (state.activeDevice !== null) {
+    const recs = valid.filter(r => deviceKey(r) === state.activeDevice);
+    if (!recs.length) {
+      root.innerHTML = `<div class="empty">该设备没有可展示的数据。</div>`;
+      return;
+    }
+    root.innerHTML = recs.map(r => {
+      const core = normalize(r.data);
+      const key = deviceKey(r);
+      return `<div class="device-panel">
+        <div class="device-head"><b>${esc(key)}</b> 更新 ${fmtTime(r.data.updatedAt || r.fileTime)} ｜ 版本 ${esc(r.data.appVersion || "?")}</div>
+        ${renderDeviceBody(core, key)}
+      </div>`;
+    }).join("");
+    return;
+  }
+
+  // 全部设备
+  const grouped = new Map();
+  valid.forEach(r => {
+    const key = deviceKey(r);
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(r);
+  });
+
+  root.innerHTML = Array.from(grouped.entries()).map(([key, recs]) => {
+    const body = recs.map(r => {
+      const core = normalize(r.data);
+      const accId = (r.data.account && r.data.account.id) || "";
+      const head = recs.length > 1
+        ? `<div class="device-head">账号 ${esc(accId)} ｜ 更新 ${fmtTime(r.data.updatedAt || r.fileTime)}</div>`
+        : "";
+      return head + renderDeviceBody(core, accId ? `${key}|${accId}` : key);
+    }).join("");
+    const newest = Math.max(...recs.map(r => r.data.updatedAt || r.fileTime || 0));
+    return `<div class="device-panel">
+      <div class="device-head">
+        <b>${esc(key)}</b>
+        ${recs.length > 1 ? `${recs.length} 个账号 ｜ ` : ""}更新 ${fmtTime(newest)} ｜ 版本 ${esc(recs[0].data.appVersion || "?")}
+      </div>
+      ${body}
+    </div>`;
+  }).join("");
+
+  if (broken.length) {
+    root.innerHTML += broken
+      .map(r => `<div class="empty">${esc(r.path)}：${esc(r.error || "无法解析")}</div>`)
+      .join("");
+  }
+}
+
 
 /* ---------- 事件 ---------- */
 
 document.getElementById("root").addEventListener("click", ev => {
   const head = ev.target.closest(".major-head");
   if (!head) return;
-  const code = head.getAttribute("data-major");
+  const scope = head.getAttribute("data-scope");
   const box = head.parentElement;
-  if (!code) return;
-  if (openMajors.has(code)) { openMajors.delete(code); box.classList.remove("open"); }
-  else { openMajors.add(code); box.classList.add("open"); }
+  if (!scope) return;
+  if (openMajors.has(scope)) { openMajors.delete(scope); box.classList.remove("open"); }
+  else { openMajors.add(scope); box.classList.add("open"); }
+});
+
+document.getElementById("deviceNav").addEventListener("click", ev => {
+  const tab = ev.target.closest(".device-tab");
+  if (!tab) return;
+  const key = tab.getAttribute("data-device");
+  state.activeDevice = key === "__all__" ? null : key;
+  render();
 });
 
 document.getElementById("btnExpand").addEventListener("click", () => {
-  document.querySelectorAll(".major[data-code]").forEach(el => {
-    openMajors.add(el.getAttribute("data-code"));
-    el.classList.add("open");
+  document.querySelectorAll(".major-head").forEach(head => {
+    const scope = head.getAttribute("data-scope");
+    if (scope) {
+      openMajors.add(scope);
+      head.parentElement.classList.add("open");
+    }
   });
 });
 
 document.getElementById("btnCollapse").addEventListener("click", () => {
-  document.querySelectorAll(".major[data-code]").forEach(el => {
-    openMajors.delete(el.getAttribute("data-code"));
-    el.classList.remove("open");
+  document.querySelectorAll(".major-head").forEach(head => {
+    const scope = head.getAttribute("data-scope");
+    if (scope) {
+      openMajors.delete(scope);
+      head.parentElement.classList.remove("open");
+    }
   });
 });
 
 document.getElementById("btnReload").addEventListener("click", () => {
-  if (currentData) render(currentData);
+  if (state.records.length) render();
 });
 
-function loadText(text, name) {
-  try {
-    const data = JSON.parse(text);
-    currentData = data;
-    document.getElementById("fileInfo").textContent =
-      `${name} ｜ 更新 ${data.updatedAtText || fmtTime(data.updatedAt)} ｜ 版本 ${data.appVersion || "?"}`;
-    render(data);
-  } catch (e) {
-    document.getElementById("root").innerHTML =
-      `<div class="empty">解析失败：${esc(e.message)}</div>`;
-  }
+/* ---------- 数据加载 ---------- */
+
+/** 只认状态文件，忽略目录里的日志/配置。 */
+function isStatusFile(name) {
+  const lower = String(name).toLowerCase();
+  if (!lower.endsWith(".json")) return false;
+  return lower.startsWith("status-") || lower.startsWith("lxself-status-");
 }
 
-document.getElementById("fileInput").addEventListener("change", ev => {
-  const f = ev.target.files && ev.target.files[0];
-  if (!f) return;
-  f.text().then(t => loadText(t, f.name));
+/** 依次读取 File 列表，构建 records。 */
+async function loadFiles(fileList) {
+  const files = Array.from(fileList || []).filter(f => isStatusFile(f.name));
+  if (!files.length) {
+    document.getElementById("root").innerHTML =
+      `<div class="empty">选中的目录/文件里没有 <code>lxself-status-*.json</code>。请选择 <code>Download/sesame-AG/status</code> 目录。</div>`;
+    return;
+  }
+
+  const records = [];
+  for (const file of files) {
+    const rec = {
+      path: file.webkitRelativePath || file.name,
+      data: null,
+      error: null,
+      fileTime: file.lastModified,
+      deviceName: "",
+    };
+    try {
+      rec.data = JSON.parse(await file.text());
+    } catch (e) {
+      rec.error = String(e && e.message ? e.message : e);
+    }
+    records.push(rec);
+  }
+
+  state.records = records;
+  state.activeDevice = null;
+  openMajors.clear();
+
+  const ok = records.filter(r => r.data).length;
+  const failed = records.length - ok;
+  document.getElementById("fileInfo").textContent =
+    `已加载 ${ok} 个状态文件${failed ? `（${failed} 个解析失败）` : ""}`;
+  render();
+}
+
+document.getElementById("btnDir").addEventListener("click", () => {
+  document.getElementById("dirInput").click();
 });
+document.getElementById("btnFiles").addEventListener("click", () => {
+  document.getElementById("fileInput").click();
+});
+
+document.getElementById("dirInput").addEventListener("change", ev => {
+  loadFiles(ev.target.files);
+});
+document.getElementById("fileInput").addEventListener("change", ev => {
+  loadFiles(ev.target.files);
+});
+
+/* ---------- 拖拽 ---------- */
 
 const drop = document.getElementById("drop");
 ["dragenter", "dragover"].forEach(t =>
   drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
 ["dragleave", "drop"].forEach(t =>
   drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
-drop.addEventListener("drop", e => {
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (!f) return;
-  f.text().then(t => loadText(t, f.name));
+
+drop.addEventListener("drop", async e => {
+  const items = e.dataTransfer && e.dataTransfer.items;
+  if (!items || !items.length) return;
+
+  // 目录拖入：递归收集其中的状态文件
+  const collected = [];
+  const walkers = [];
+  for (const item of items) {
+    const entry = item.webkitGetAsEntry && item.webkitGetAsEntry();
+    if (entry) walkers.push(walkEntry(entry, collected));
+    else if (item.getAsFile) {
+      const f = item.getAsFile();
+      if (f) collected.push(f);
+    }
+  }
+  await Promise.all(walkers);
+  await loadFiles(collected);
 });
+
+/** 递归遍历拖入的目录条目。 */
+function walkEntry(entry, out) {
+  return new Promise(resolve => {
+    if (entry.isFile) {
+      entry.file(f => { if (isStatusFile(f.name)) out.push(f); resolve(); }, resolve);
+      return;
+    }
+    if (!entry.isDirectory) return resolve();
+    const reader = entry.createReader();
+    const readBatch = () => {
+      reader.readEntries(async entries => {
+        if (!entries.length) return resolve();
+        await Promise.all(entries.map(en => walkEntry(en, out)));
+        readBatch();
+      }, resolve);
+    };
+    readBatch();
+  });
+}
 </script>
 </body>
 </html>

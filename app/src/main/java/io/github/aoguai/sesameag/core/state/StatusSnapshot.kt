@@ -55,9 +55,17 @@ object StatusSnapshot {
             .flatMap { major -> (major["items"] as List<*>).mapNotNull { it as? Map<*, *> } }
             .filter { it["state"] == ItemRunState.BLOCKED.label || it["state"] == ItemRunState.PAUSED.label }
             .map { item ->
+                val itemKey = item["item"] as? String ?: ""
+                val isModelLevel = itemKey.endsWith("/${ItemKey.MODEL_LEVEL_FIELD}")
+                // 大项级占位记录用大项名展示，避免出现「AntSports/*」这种看不清含义的行
+                val displayName = when {
+                    isModelLevel -> ItemCatalog.major(item["model"] as? String ?: "")
+                        ?.name ?: (item["model"] as? String ?: itemKey)
+                    else -> item["name"] as? String ?: itemKey
+                }
                 linkedMapOf<String, Any?>(
-                    "item" to item["item"],
-                    "name" to item["name"],
+                    "item" to itemKey,
+                    "name" to displayName,
                     "model" to item["model"],
                     "state" to item["state"],
                     "blockedUntilMs" to item["blockedUntilMs"],
@@ -65,6 +73,7 @@ object StatusSnapshot {
                     "blockDays" to item["blockDays"],
                     "blockedSource" to item["blockedSource"],
                     "remainingText" to item["remainingText"],
+                    "modelLevel" to isModelLevel,
                 )
             }
 
