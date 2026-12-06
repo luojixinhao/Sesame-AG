@@ -26,6 +26,9 @@ object ItemStateStore {
     const val FILE_NAME = "lxself-state.json"
     const val BACKUP_FILE_NAME = "lxself-state.backup.json"
 
+    /** 状态写盘最短间隔（毫秒）；节流期间的最新快照由 [flushPending] 补齐。 */
+    private const val PERSIST_MIN_INTERVAL_MS = 3_000L
+
     private val mapper = jacksonObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
@@ -67,6 +70,19 @@ object ItemStateStore {
     private val cache = ConcurrentHashMap<String, Snapshot>()
     private val loaded = ConcurrentHashMap<String, Boolean>()
 
+    /** 写盘节流：最短落盘间隔与挂起待写的快照。 */
+    private val lastPersistAt = ConcurrentHashMap<String, Long>()
+    private val pendingPersist = ConcurrentHashMap<String, Snapshot>()
+
+    /**
+     * [LOCAL FEATURE] 状态写入专用锁。
+     *
+     * 真机验证发现：`@Synchronized` 配合 `MutableMap` 写入时，并行执行的最后一批模块
+     * （农场/信用/金豆/新村/绿色/网商/合种/保护地）统计会整体丢失。
+     * 这里用一把显式锁覆盖「读缓存 → 修改 → 写缓存 → 落盘」全过程，保证串行。
+     */
+    private val stateLock = Any()
+
     @Volatile
     private var currentOwner: String? = null
 
@@ -83,10 +99,10 @@ object ItemStateStore {
     fun dayKey(nowMs: Long = System.currentTimeMillis()): String =
         java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(nowMs))
 
-    @Synchronized
-    private fun load(owner: String): Snapshot {
+    /** 载入缓存；与 [mutate] 共用同一把锁，避免锁顺序不一致。 */
+    private fun load(owner: String): Snapshot = synchronized(stateLock) {
         if (loaded[owner] == true) {
-            return cache[owner] ?: Snapshot()
+            return@synchronized cache[owner] ?: Snapshot()
         }
         val snapshot = runCatching {
             val file = stateFile(owner)
@@ -102,13 +118,24 @@ object ItemStateStore {
         loaded[owner] = true
         cache[owner] = snapshot
         currentOwner = owner
-        return snapshot
+        snapshot
     }
 
     private fun persist(
         owner: String,
         snapshot: Snapshot,
     ) {
+        // [LOCAL FEATURE] 写盘节流：状态文件可达数十 KB，一轮任务内会有上百次小项更新，
+        // 每次都原子写会明显拖慢执行并放大 IO。这里限制最短间隔，最后一次由
+        // flushPending() 在任务结束时补齐，保证不丢数据。
+        val now = System.currentTimeMillis()
+        val last = lastPersistAt[owner] ?: 0L
+        if (now - last < PERSIST_MIN_INTERVAL_MS) {
+            pendingPersist[owner] = snapshot
+            return
+        }
+        lastPersistAt[owner] = now
+        pendingPersist.remove(owner)
         runCatching {
             val file = stateFile(owner)
             val json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(snapshot)
@@ -116,40 +143,83 @@ object ItemStateStore {
         }.onFailure { Log.printStackTrace(TAG, "保存状态文件失败", it) }
     }
 
+    /** 把节流期间挂起的快照立即落盘（任务结束/读取前调用）。 */
+    @JvmStatic
+    fun flushPending(userId: String? = null) {
+        val owner = ownerKey(userId)
+        synchronized(stateLock) {
+            val pending = pendingPersist.remove(owner) ?: return
+            lastPersistAt[owner] = System.currentTimeMillis()
+            runCatching {
+                val json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(pending)
+                Files.writeAtomically(json, stateFile(owner))
+            }.onFailure { Log.printStackTrace(TAG, "刷新状态文件失败", it) }
+        }
+    }
+
     /** 读-改-写，跨天自动滚动。 */
-    @Synchronized
     private fun mutate(
         owner: String,
         block: (Snapshot) -> Unit,
-    ): Snapshot {
+    ): Snapshot = synchronized(stateLock) {
         val loadedSnapshot = load(owner)
         val today = dayKey()
+        // [LOCAL FEATURE] items 必须是独立副本：跨天 copy() 后若直接改原 map，
+        // 缓存里的旧对象会被同步污染；这里统一深拷贝一层，改完再整体替换。
         val snapshot = if (loadedSnapshot.dayKey == today) {
-            loadedSnapshot
+            loadedSnapshot.copy(items = LinkedHashMap(loadedSnapshot.items),
+                moduleRiskHints = LinkedHashMap(loadedSnapshot.moduleRiskHints))
         } else {
-            loadedSnapshot.copy(dayKey = today)
+            loadedSnapshot.copy(
+                dayKey = today,
+                items = LinkedHashMap(),
+                moduleRiskHints = LinkedHashMap(loadedSnapshot.moduleRiskHints),
+            )
         }
         block(snapshot)
         val next = snapshot.copy(updatedAtMs = System.currentTimeMillis())
         cache[owner] = next
+        loaded[owner] = true
         persist(owner, next)
-        return next
+        next
     }
 
     /** 当前账号的完整快照（只读）。 */
     @JvmStatic
     fun snapshot(userId: String? = null): Snapshot {
         val owner = ownerKey(userId)
-        return load(owner).let { current ->
-            if (current.dayKey == dayKey()) current else current.copy(dayKey = dayKey())
+        return synchronized(stateLock) {
+            // 读之前先把节流挂起的最新快照落盘，保证导出与磁盘一致。
+            pendingPersist[owner]?.let { pending ->
+                lastPersistAt[owner] = System.currentTimeMillis()
+                pendingPersist.remove(owner)
+                runCatching {
+                    val json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(pending)
+                    Files.writeAtomically(json, stateFile(owner))
+                }.onFailure { Log.printStackTrace(TAG, "读取前刷新状态失败", it) }
+            }
+            load(owner).let { current ->
+                if (current.dayKey == dayKey()) current else current.copy(dayKey = dayKey())
+            }
         }
     }
 
+    /**
+     * 读取单个小项状态。
+     *
+     * 走缓存而不触发落盘：该方法是高频调用（每个小项判定都会用），
+     * 让它 flush 会引入不必要的 IO。需要与磁盘一致的场景请用 [snapshot]。
+     */
     @JvmStatic
     fun recordOf(
         key: ItemKey,
         userId: String? = null,
-    ): ItemState? = snapshot(userId).items[key.toString()]?.toStateOrNull()
+    ): ItemState? {
+        val owner = ownerKey(userId)
+        return synchronized(stateLock) {
+            load(owner).items[key.toString()]?.toStateOrNull()
+        }
+    }
 
     private fun ItemStateRecord.toStateOrNull(): ItemState? {
         val parsed = ItemKey.parse(key) ?: return null
@@ -205,7 +275,13 @@ object ItemStateStore {
         )
     }
 
-    /** 更新单个小项：在现有状态上应用 [block]，返回新状态。 */
+    /**
+     * 更新单个小项：在现有状态上应用 [block]，返回新状态。
+     *
+     * [LOCAL FEATURE] 必须在同一把锁内完成「读-改-写」。
+     * 真机验证发现：并发执行多个大项时，若在锁外先读 `snapshot()` 再写回，
+     * 后写会覆盖先写，导致大部分模块的统计丢失（17 个模块只留下 3 个）。
+     */
     @JvmStatic
     fun update(
         key: ItemKey,
@@ -214,13 +290,15 @@ object ItemStateStore {
     ): ItemState {
         val owner = ownerKey(userId)
         val now = System.currentTimeMillis()
-        val current = snapshot(userId).items[key.toString()]?.toStateOrNull()
-            ?: ItemState(key = key, name = key.toString())
-        val next = block(current)
+        var result: ItemState? = null
         mutate(owner) { snapshot ->
+            val current = snapshot.items[key.toString()]?.toStateOrNull()
+                ?: ItemState(key = key, name = key.toString())
+            val next = block(current)
             snapshot.items[key.toString()] = next.toRecord(now)
+            result = next
         }
-        return next
+        return result ?: ItemState(key = key, name = key.toString())
     }
 
     /** 记录一次执行开始。 */

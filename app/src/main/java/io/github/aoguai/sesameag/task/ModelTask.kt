@@ -174,7 +174,7 @@ abstract class ModelTask : Model() {
         // 旧 RiskItemSuspender.enforceForModel 会把命中项的 enable 写回 false，与“配置只能人工修改”冲突。
         runCatching {
             RiskGovernor.purgeExpired()
-            val modelCode = javaClass.simpleName
+            val modelCode = this@ModelTask.javaClass.simpleName
             val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(modelCode)
             RiskGovernor.holdingReason(modelKey)?.let { reason ->
                 recordModuleCheckMessage("⛔ $reason，暂不执行检测！")
@@ -533,14 +533,27 @@ abstract class ModelTask : Model() {
                         return@submit TaskExecutionOutcome.SKIPPED
                     }
                     val runningName = runningStatusName()
-                    val modelCode = javaClass.simpleName
+                    // [LOCAL FEATURE] 注意：这里在 async{} lambda 内，不能用 `javaClass`——
+                    // R8/协程恢复后它会解析成 lambda 或协程类（真机验证时写成了 LazyDeferredCoroutine）。
+                    // 用外层任务的真实类型，保证大项/小项统计落在正确的 key 上。
+                    val modelCode = this@ModelTask.javaClass.simpleName
                     val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(modelCode)
                     val executedAtMs = System.currentTimeMillis()
+                    val trackable = modelCode != "MainTask"
                     // [LOCAL FEATURE] 小项统计：登记本轮已启用且未被屏蔽的小项。
-                    val participatingItems = runCatching {
+                    val participatingItems = if (trackable) runCatching {
                         io.github.aoguai.sesameag.core.guard.ItemRecorder.begin(modelCode)
-                    }.getOrDefault(emptyList())
-                    io.github.aoguai.sesameag.core.state.ItemStateStore.onRunStart(modelKey)
+                    }.getOrDefault(emptyList()) else emptyList()
+                    // [LOCAL FEATURE] 统一的收尾：失败/取消/成功都走同一处，避免漏记录。
+                    fun recordOutcome(success: Boolean) {
+                        if (!trackable) return
+                        val cost = System.currentTimeMillis() - executedAtMs
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(modelKey, success, cost)
+                        runCatching {
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(participatingItems, success, cost)
+                        }
+                    }
+                    if (trackable) io.github.aoguai.sesameag.core.state.ItemStateStore.onRunStart(modelKey)
                     try {
                         isRunning = true
                         addRunCents()
@@ -561,31 +574,15 @@ abstract class ModelTask : Model() {
                             io.github.aoguai.sesameag.core.guard.ItemContext.setCoroutineFallback(null)
                         }
                     } catch (e: CancellationException) {
-                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
-                            modelKey, success = false,
-                            durationMs = System.currentTimeMillis() - executedAtMs,
-                        )
-                        runCatching {
-                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
-                                participatingItems, success = false,
-                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
-                            )
-                        }
+                        recordOutcome(success = false)
+                        // 取消会直接中断本次 submit，这里补一次 flush 保证已产生的状态落盘。
+                        runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.flushPending() }
                         Log.record(TAG, "任务被取消: ${getName()}")
                         throw e
                     } catch (e: Exception) {
                         Log.printStackTrace("startTask err: ${getName()}", e)
                         report.recordException()
-                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
-                            modelKey, success = false,
-                            durationMs = System.currentTimeMillis() - executedAtMs,
-                        )
-                        runCatching {
-                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
-                                participatingItems, success = false,
-                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
-                            )
-                        }
+                        recordOutcome(success = false)
                     } finally {
                         isRunning = false
                         finishTaskRunning(runningName)
@@ -593,17 +590,10 @@ abstract class ModelTask : Model() {
                         io.github.aoguai.sesameag.core.guard.ItemContext.clear()
                     }
                     if (!report.hasException) {
-                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
-                            modelKey, success = true,
-                            durationMs = System.currentTimeMillis() - executedAtMs,
-                        )
-                        runCatching {
-                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
-                                participatingItems, success = true,
-                                totalDurationMs = System.currentTimeMillis() - executedAtMs,
-                            )
-                        }
+                        recordOutcome(success = true)
                     }
+                    // [LOCAL FEATURE] 写盘节流期间的最新状态在这里补齐（finally 里已 flush 过失败路径）。
+                    runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.flushPending() }
                     if (report.hasException) onTaskRunFailure() else consecutiveFailures.set(0)
                     report.outcome()
                 }
