@@ -151,19 +151,41 @@
   }
   .device-panel > .device-head b { color: var(--text); font-size: 14px; }
   .empty-device { color: var(--muted); padding: 16px; text-align: center; }
+
+  /* 主按钮 */
+  .btn.btn-primary { border-color: var(--blue); color: var(--blue); }
+  .btn.btn-primary:hover { background: rgba(88,166,255,.12); }
+
+  /* 缺失设备提示 */
+  .missing { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .missing:empty { display: none; }
+  .missing .miss-label { color: var(--muted); font-size: 12px; align-self: center; }
+  .missing .miss {
+    font-size: 11px; padding: 2px 8px; border-radius: 20px;
+    background: rgba(110,118,129,.12); color: var(--gray); border: 1px solid var(--line);
+  }
+
+  /* 拖拽高亮 */
+  body.dragging::after {
+    content: "松开以读取同步根目录";
+    position: fixed; inset: 0; z-index: 99;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(15,17,21,.82); color: var(--blue);
+    font-size: 18px; border: 2px dashed var(--blue); pointer-events: none;
+  }
 </style>
 </head>
 <body>
   <h1>Sesame-AG · lxSelf 运行面板</h1>
   <div class="sub">
-    读取 <code>Download/sesame-AG/status/</code> 目录下的 <code>lxself-status-*.json</code>（也兼容旧版 status 文件）。
-    支持一次选中整个目录，多台设备/多个账号会同时展示。
+    只选一次 Syncthing 同步根目录（<code>E:\__SyncTmp</code>），面板按固定的 6 台设备目录
+    自动读取 <code>&lt;设备&gt;/sesame-AG/status/lxself-status-*.json</code>，全部设备同屏展示。
   </div>
 
   <div class="toolbar">
     <input type="file" id="dirInput" webkitdirectory directory multiple hidden />
     <input type="file" id="fileInput" accept=".json" multiple hidden />
-    <button class="btn" id="btnDir">选择目录</button>
+    <button class="btn btn-primary" id="btnRoot">选择同步根目录</button>
     <button class="btn" id="btnFiles">选择文件</button>
     <button class="btn" id="btnReload">重新解析</button>
     <button class="btn" id="btnExpand">展开全部</button>
@@ -171,13 +193,47 @@
     <span class="hint" id="fileInfo"></span>
   </div>
 
-  <div id="drop" class="drop">把 <code>status</code> 目录（或多份状态 JSON）拖到这里</div>
-
+  <div id="missingDevices" class="missing"></div>
   <div id="deviceNav" class="devices"></div>
   <div id="root"></div>
 
 <script>
 "use strict";
+
+/**
+ * 固定的 6 台设备目录（与老版本面板保持一致）。
+ *
+ * 结构：<同步根目录>/<设备目录>/sesame-AG/status/lxself-status-*.json
+ * 面板只扫这几个目录，不做全盘搜索，避免把日志导出等无关文件读进来。
+ */
+const DEVICE_DIRS = [
+  "DownloadAndroid_mpRedmiK80Pro_dOIrTr40",
+  "DownloadAndroid_mpXiaomi6_dOIrTr40",
+  "DownloadAndroid_mpXiaomi8_dOIrTr40",
+  "DownloadAndroid_mpRedmiNote11_dOIrTr40",
+  "DownloadAndroid_mpRedmiK60_dOIrTr40",
+  "DownloadAndroid_mpRedmiNote5A_dOIrTr40",
+];
+
+/** 设备目录 → 展示名。 */
+const DEVICE_LABELS = {
+  "DownloadAndroid_mpRedmiK80Pro_dOIrTr40": "Redmi K80 Pro",
+  "DownloadAndroid_mpXiaomi6_dOIrTr40": "Xiaomi 6",
+  "DownloadAndroid_mpXiaomi8_dOIrTr40": "Xiaomi 8",
+  "DownloadAndroid_mpRedmiNote11_dOIrTr40": "Redmi Note 11",
+  "DownloadAndroid_mpRedmiK60_dOIrTr40": "Redmi K60",
+  "DownloadAndroid_mpRedmiNote5A_dOIrTr40": "Redmi Note 5A",
+};
+
+/** 设备目录固定顺序，用于排序；未知来源排后面。 */
+function deviceOrder(folder) {
+  const i = DEVICE_DIRS.indexOf(folder || "");
+  return i >= 0 ? i : DEVICE_DIRS.length;
+}
+
+function deviceLabel(folder) {
+  return DEVICE_LABELS[folder] || folder || "";
+}
 
 const STATE_LABELS = new Set(["完成", "未完成", "未到期", "屏蔽", "暂停", "失败", "跳过"]);
 
@@ -224,9 +280,16 @@ const state = {
 // 展开状态按「设备|大项」记录，避免不同设备互相影响
 const openMajors = new Set();
 
+/**
+ * 设备标识：优先用固定设备目录的中文名（与老版本一致），
+ * 再拼上账号，便于同设备多账号区分。
+ */
 function deviceKey(record) {
   const d = record.data || {};
-  const dev = d.deviceName || d.model || record.deviceName || "未知设备";
+  // 固定设备目录 → 中文名；未知来源退回文件里的设备名
+  const dev = record.deviceDir
+    ? deviceLabel(record.deviceDir)
+    : (d.deviceName || d.model || "未知设备");
   const acc = (d.account && (d.account.maskName || d.account.id)) || "";
   return acc ? `${dev} · ${acc}` : dev;
 }
@@ -684,23 +747,24 @@ function isStatusFile(name) {
   return lower.startsWith("status-") || lower.startsWith("lxself-status-");
 }
 
-/** 依次读取 File 列表，构建 records。 */
-async function loadFiles(fileList) {
-  const files = Array.from(fileList || []).filter(f => isStatusFile(f.name));
-  if (!files.length) {
-    document.getElementById("root").innerHTML =
-      `<div class="empty">选中的目录/文件里没有 <code>lxself-status-*.json</code>。请选择 <code>Download/sesame-AG/status</code> 目录。</div>`;
-    return;
-  }
+/** 从 webkitRelativePath 反推它属于哪台设备（用于固定目录扫描时的归组）。 */
+function deviceFolderOf(path) {
+  const p = String(path).replace(/\\/g, "/");
+  return DEVICE_DIRS.find(d => p === d || p.startsWith(d + "/")) || null;
+}
 
+/** 把一批 File 读成 records。 */
+async function readFiles(files, deviceFolderHint) {
   const records = [];
   for (const file of files) {
+    const relPath = file.webkitRelativePath || file.name;
     const rec = {
-      path: file.webkitRelativePath || file.name,
+      path: relPath,
       data: null,
       error: null,
       fileTime: file.lastModified,
-      deviceName: "",
+      // 固定目录扫描时按当前设备归组；手动选文件时按路径推断
+      deviceDir: deviceFolderHint !== undefined ? deviceFolderHint : deviceFolderOf(relPath),
     };
     try {
       rec.data = JSON.parse(await file.text());
@@ -709,7 +773,11 @@ async function loadFiles(fileList) {
     }
     records.push(rec);
   }
+  return records;
+}
 
+/** 应用加载结果并渲染。 */
+function applyRecords(records, infoSuffix) {
   state.records = records;
   state.activeDevice = null;
   openMajors.clear();
@@ -717,37 +785,124 @@ async function loadFiles(fileList) {
   const ok = records.filter(r => r.data).length;
   const failed = records.length - ok;
   document.getElementById("fileInfo").textContent =
-    `已加载 ${ok} 个状态文件${failed ? `（${failed} 个解析失败）` : ""}`;
+    `已加载 ${ok} 个状态文件${failed ? `（${failed} 个解析失败）` : ""}${infoSuffix || ""}`;
   render();
 }
 
-document.getElementById("btnDir").addEventListener("click", () => {
+/**
+ * 按固定的 6 个设备目录扫描状态文件。
+ *
+ * 逻辑与老版本一致：只读 <根>/<设备>/sesame-AG/status/，不递归全盘，
+ * 避免把日志导出、配置镜像等无关文件读进来。
+ */
+function loadFromRoot(fileList) {
+  const all = Array.from(fileList || []);
+  // webkitRelativePath 形如 DownloadAndroid_xxx/sesame-AG/status/lxself-status-yyy.json
+  const byDevice = new Map();
+  const orphans = [];
+
+  for (const f of all) {
+    const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
+    if (!isStatusFile(f.name)) continue;
+    // 必须位于 <设备>/sesame-AG/status/ 下
+    const m = rel.match(/^([^/]+)\/sesame-AG\/status\/([^/]+)$/);
+    if (!m) { orphans.push(f); continue; }
+    const device = m[1];
+    if (!byDevice.has(device)) byDevice.set(device, []);
+    byDevice.get(device).push(f);
+  }
+
+  return (async () => {
+    const records = [];
+    const found = [];
+    for (const device of DEVICE_DIRS) {
+      const files = byDevice.get(device);
+      if (!files || !files.length) continue;
+      found.push(device);
+      records.push(...await readFiles(files, device));
+    }
+    // 固定目录之外的（比如直接选了 status 目录），按路径归组兜底
+    for (const [device, files] of byDevice) {
+      if (DEVICE_DIRS.includes(device)) continue;
+      found.push(device);
+      records.push(...await readFiles(files, device));
+    }
+    if (orphans.length) {
+      records.push(...await readFiles(orphans, null));
+    }
+
+    // 按固定设备顺序排序
+    records.sort((a, b) => {
+      const d = deviceOrder(a.deviceDir) - deviceOrder(b.deviceDir);
+      return d !== 0 ? d : String(a.path).localeCompare(String(b.path), "zh-CN");
+    });
+
+    renderMissingDevices(found);
+    applyRecords(records, "");
+    if (!records.length) {
+      document.getElementById("root").innerHTML =
+        `<div class="empty">在根目录下没有找到 <code>&lt;设备&gt;/sesame-AG/status/lxself-status-*.json</code>。<br>
+         请确认选择的是 Syncthing 同步根目录（如 <code>E:\\__SyncTmp</code>）。</div>`;
+    }
+  })();
+}
+
+/** 提示哪些固定设备这次没扫到。 */
+function renderMissingDevices(found) {
+  const box = document.getElementById("missingDevices");
+  if (!found.length) { box.innerHTML = ""; return; }
+  const missing = DEVICE_DIRS.filter(d => !found.includes(d));
+  if (!missing.length) { box.innerHTML = ""; return; }
+  box.innerHTML =
+    `<span class="miss-label">未找到：</span>` +
+    missing.map(d => `<span class="miss">${esc(deviceLabel(d))}</span>`).join("");
+}
+
+document.getElementById("btnFiles").addEventListener("click", () => {
+  document.getElementById("fileInput").click();
+});
+
+document.getElementById("btnRoot").addEventListener("click", () => {
   document.getElementById("dirInput").click();
 });
 document.getElementById("btnFiles").addEventListener("click", () => {
   document.getElementById("fileInput").click();
 });
 
+// 选同步根目录 → 按固定 6 个设备目录扫描
 document.getElementById("dirInput").addEventListener("change", ev => {
-  loadFiles(ev.target.files);
+  loadFromRoot(ev.target.files);
 });
-document.getElementById("fileInput").addEventListener("change", ev => {
-  loadFiles(ev.target.files);
+// 手动选若干文件 → 直接解析（兜底）
+document.getElementById("fileInput").addEventListener("change", async ev => {
+  const files = Array.from(ev.target.files || []).filter(f => isStatusFile(f.name));
+  if (!files.length) {
+    document.getElementById("root").innerHTML =
+      `<div class="empty">选中的文件里没有 <code>lxself-status-*.json</code>。</div>`;
+    return;
+  }
+  renderMissingDevices([]);
+  applyRecords(await readFiles(files, undefined), "（手动选择）");
 });
 
-/* ---------- 拖拽 ---------- */
+/* ---------- 拖拽同步根目录 ---------- */
 
-const drop = document.getElementById("drop");
-["dragenter", "dragover"].forEach(t =>
-  drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
-["dragleave", "drop"].forEach(t =>
-  drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+// 拖入时同样走「固定设备目录」扫描，行为与点按钮一致。
+document.body.addEventListener("dragover", e => {
+  e.preventDefault();
+  document.body.classList.add("dragging");
+});
+document.body.addEventListener("dragleave", e => {
+  if (e.relatedTarget === null) document.body.classList.remove("dragging");
+});
+document.body.addEventListener("drop", async e => {
+  e.preventDefault();
+  document.body.classList.remove("dragging");
 
-drop.addEventListener("drop", async e => {
   const items = e.dataTransfer && e.dataTransfer.items;
   if (!items || !items.length) return;
 
-  // 目录拖入：递归收集其中的状态文件
+  // 递归收集，保留 webkitRelativePath 语义（用 entry.fullPath 重建）
   const collected = [];
   const walkers = [];
   for (const item of items) {
@@ -759,14 +914,37 @@ drop.addEventListener("drop", async e => {
     }
   }
   await Promise.all(walkers);
-  await loadFiles(collected);
+
+  if (!collected.length) {
+    document.getElementById("root").innerHTML =
+      `<div class="empty">拖入的内容里没有状态 JSON。</div>`;
+    return;
+  }
+  // 拖拽的文件没有 webkitRelativePath，用 entry.fullPath 兜底归组
+  loadFromRoot(collected);
 });
 
-/** 递归遍历拖入的目录条目。 */
+/**
+ * 递归遍历拖入的目录条目。
+ *
+ * 会把 entry.fullPath 写进 file.pathHint，供 loadFromRoot 归组使用。
+ */
 function walkEntry(entry, out) {
   return new Promise(resolve => {
     if (entry.isFile) {
-      entry.file(f => { if (isStatusFile(f.name)) out.push(f); resolve(); }, resolve);
+      entry.file(f => {
+        if (isStatusFile(f.name)) {
+          // 拖拽无法拿到 webkitRelativePath，这里补一个
+          try {
+            Object.defineProperty(f, "webkitRelativePath", {
+              value: String(entry.fullPath || "").replace(/^\//, ""),
+              configurable: true,
+            });
+          } catch (_) { /* 只读属性时忽略 */ }
+          out.push(f);
+        }
+        resolve();
+      }, resolve);
       return;
     }
     if (!entry.isDirectory) return resolve();
