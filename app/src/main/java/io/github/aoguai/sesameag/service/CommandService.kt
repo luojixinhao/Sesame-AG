@@ -389,7 +389,14 @@ class CommandService : Service() {
         val staging = File(cacheDir, "status-export.json")
         try {
             staging.writeText(body, Charsets.UTF_8)
-            if (copyInPlace(staging.absolutePath, target)) return true
+            if (copyInPlace(staging.absolutePath, target)) {
+                // [LOCAL FEATURE] 写成功后清理 Syncthing 冲突副本
+                // （`lxself-status-<账号> (N).json`）。
+                // 这些副本是“写入过快导致哈希中断”的产物；即使已降低写入频率，
+                // 历史上残留的副本仍会一直显示在电脑端，所以每次成功写入顺手清理。
+                cleanupConflictCopies(target)
+                return true
+            }
             Log.w(TAG, "状态导出写入失败: target=$target")
             false
         } catch (e: Exception) {
@@ -399,6 +406,53 @@ class CommandService : Service() {
             false
         } finally {
             staging.delete()
+        }
+    }
+
+    /**
+     * [LOCAL FEATURE] 删除同名文件的 Syncthing 冲突副本。
+     *
+     * 形如 `lxself-status-2088xxx (3).json`；只删带 ` (数字)` 后缀的，不碰主文件。
+     *
+     * 为什么需要它：写入过快时 Syncthing 哈希会被打断，不断生成 `(N)` 副本。
+     * 已经降低了写入频率，但历史残留仍会让电脑端一直显示重复卡片，
+     * 所以每次成功写入后顺手清理，做到自愈。
+     *
+     * 实现走 [runPrivilegedCommand]（同时支持 su / Shizuku），
+     * 只用 `ls` + `rm` 两个简单命令，不依赖引号解析。
+     */
+    private fun cleanupConflictCopies(target: String) {
+        val slash = target.lastIndexOf('/')
+        if (slash <= 0) return
+        val dir = target.substring(0, slash)
+        val name = target.substring(slash + 1)
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0) return
+        val base = name.substring(0, dot)
+        val ext = name.substring(dot)
+
+        // 先用 ls 列出目录，找出冲突副本
+        ensureShellManager()
+        val manager = shellManager ?: return
+        val listing = runCatching {
+            kotlinx.coroutines.runBlocking { manager.exec("ls $dir", true) }
+        }.getOrNull()?.stdout.orEmpty()
+        if (listing.isBlank()) return
+
+        val conflicts = listing.lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                if (!line.startsWith("$base (") || !line.endsWith(ext)) return@filter false
+                val middle = line.removePrefix("$base (").removeSuffix(ext).removeSuffix(")")
+                middle.isNotEmpty() && middle.all { it.isDigit() }
+            }
+            .toList()
+        if (conflicts.isEmpty()) return
+
+        // 一次命令删掉所有副本（多行由 ShellManager 顺序执行）
+        val command = conflicts.joinToString("\n") { "rm -f $dir/$it" }
+        if (runPrivilegedCommand(command)) {
+            Log.record(TAG, "已清理状态冲突副本 ${conflicts.size} 个: ${conflicts.joinToString()}")
         }
     }
 
