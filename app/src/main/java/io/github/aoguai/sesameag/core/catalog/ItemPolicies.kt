@@ -89,6 +89,15 @@ object ItemPolicies {
     private fun params(model: String, vararg fields: String) =
         fields.associate { "$model/$it" to ItemPolicy.PARAM }
 
+    /**
+     * [LOCAL FEATURE] 非布尔但承载真实业务的小项。
+     *
+     * 它们不是开关，却对应独立动作（好友列表驱动浇水/摆摊/助力、兑换列表驱动领奖等），
+     * 必须参与统计与风控屏蔽，否则这些业务在面板上完全不可见。
+     */
+    private fun business(model: String, vararg fields: String) =
+        fields.associate { "$model/$it" to ItemPolicy(kind = ItemKind.BUSINESS, tier = ItemTier.CONSUME) }
+
     private fun switch(
         model: String,
         field: String,
@@ -100,8 +109,13 @@ object ItemPolicies {
      *
      * 说明：只登记「非默认」的小项，其余由 ItemCatalog 根据字段类型自动判定：
      * BooleanModelField → SWITCH(REWARD)，其他 → PARAM。
+     *
+     * [LOCAL FEATURE] 构造分两阶段：先登记开关/参数，最后统一覆盖业务型，
+     * 保证 `business()` 永远优先——否则同名字段被 `params()` 后写覆盖后，
+     * 该业务会在面板上凭空消失（真机验证踩过）。
      */
-    val items: Map<String, ItemPolicy> = buildMap {
+    val items: Map<String, ItemPolicy> = run {
+        val switchAndParam = buildMap {
         // ---------- 基础 ----------
         putAll(params("BaseModel",
             "checkInterval", "offlineCooldown", "riskItemSuspendHours", "taskExecutionRounds",
@@ -120,17 +134,18 @@ object ItemPolicies {
             "ecoLife", "ecoLifeOpen", "collectGiftBox", "continuousCarbonOffset",
         ))
         putAll(consume("AntForest", "vitalityExchange", "forestChouChouLe", "forestCharityWater", "wateringEnabled"))
+        // 只保留真正的数值/时间参数；承载业务的字段统一在下方 business() 登记，
+        // 否则这里的 PARAM 会覆盖掉 BUSINESS（真机验证发现 doubleCard 等未被统计）。
         putAll(params("AntForest",
-            "whackMoleMode", "whackMoleTime", "energyRainTime", "CollectSelfEnergyType",
+            "whackMoleTime", "energyRainTime", "ecoLifeTime",
             "CollectSelfEnergyThreshold", "robExpandCardLimt", "CollectBombEnergyLimit",
-            "dontCollectList", "giveEnergyRainList", "doubleCard", "doubleCountLimit",
-            "doubleCardTime", "bubbleBoostCard", "bubbleBoostTime", "shieldCard",
-            "shieldRenewThresholdHours", "robExpandCard", "robExpandCardGoal",
-            "robExpandCardDowngrade", "robExpandCardTime", "stealthCard", "waterFriendList",
+            "doubleCountLimit", "doubleCardTime", "bubbleBoostTime",
+            "shieldRenewThresholdHours", "robExpandCardTime",
+            "robExpandCardReplaceRemainDays", "robExpandCardForceReplaceExpireDays",
             "waterFriendCount", "friendProcessConcurrency", "tryCount", "retryInterval",
-            "whoYouWantToGiveTo", "helpFriendCollectType", "helpFriendCollectList",
-            "helpFriendCollectListLimit", "returnWater10", "returnWater18", "returnWater33",
-            "waterFriendGramList",
+            "helpFriendCollectType", "helpFriendCollectListLimit",
+            "returnWater10", "returnWater18", "returnWater33",
+            "queryInterval", "collectInterval", "doubleCollectInterval",
         ))
         put(
             "AntForest/energyRain",
@@ -266,6 +281,56 @@ object ItemPolicies {
 
         // ---------- AI 答题 ----------
         putAll(params("AnswerAI", "aiApiKey", "aiBaseUrl", "aiModel", "aiMaxTokens", "aiProvider", "aiApiFormat"))
+        }
+        switchAndParam + buildMap {
+        // ---------- 非布尔但承载真实业务的小项（第二阶段，强制覆盖上面的参数登记）----------
+        //
+        // 依据：真机日志里这些业务各自有独立动作量（forest.log 中保护罩 603 次、
+        // 炸弹卡 318 次、浇水 220 次、双击卡 141 次…），但对应字段不是布尔开关，
+        // 之前被当成纯参数，导致面板完全看不到它们。
+        putAll(business("AntForest",
+            // 道具消耗类：每个都有独立的查询/使用 RPC
+            "doubleCard", "bubbleBoostCard", "shieldCard", "energyBombCardType",
+            "robExpandCard", "robExpandCardGoal", "robExpandCardDowngrade", "stealthCard",
+            // 好友列表驱动的动作
+            "waterFriendList", "waterFriendGramList", "dontCollectList",
+            "giveEnergyRainList", "whoYouWantToGiveTo", "helpFriendCollectList",
+            // 兑换与项目选择
+            "vitalityExchangeList", "vitalityExchangeStockLimits", "medicalHealthOption",
+            "ecoLifeOption",
+            // 手速/能量雨的可执行模式（非纯数值）
+            "whackMoleMode", "CollectSelfEnergyType",
+        ))
+        putAll(business("AntSports",
+            "sportsEnergyExchangeList", "originBossIdList", "battleForFriendType",
+            "walkPathTheme", "threeHoursDonateTier", "threeHoursVoteStrategy",
+        ))
+        putAll(business("AntFarm",
+            "aiKitchenStrategy", "aiKitchenShareFriendList",
+            "getFeedlList", "visitFriendList", "notifyFriendList", "familyShareList",
+            "autoExchangeList", "autoExchangeOrnamentLevel", "paradiseCoinExchangeBenefitList",
+        ))
+        putAll(business("AntOrchard", "assistFriendList"))
+        putAll(business("AntStall",
+            "stallOpenList", "stallOpenType",
+            "stallTicketList", "stallTicketType",
+            "stallThrowManureList", "stallThrowManureType",
+            "stallInviteShopList", "stallInviteShopType",
+            "stallWhiteList", "stallBlackList", "stallInviteRegisterList",
+            "assistFriendList",
+        ))
+        putAll(business("AntOcean", "cleanOceanList", "cleanOceanType", "protectOceanList", "userprotectType"))
+        putAll(business("AntDodo", "collectToFriendList", "collectToFriendType", "sendFriendCard"))
+        putAll(business("AntMember",
+            "memberPointExchangeBenefitList", "beanExchangeRightList", "billCoinExchangeList",
+        ))
+        putAll(business("AntSesameCredit", "sesameGrainExchangeList"))
+        putAll(business("GoldenBeanTreasure", "goldenBeanMallExchangeList"))
+        putAll(business("MyBankWelfare", "myBankWelfareExchangeList"))
+        putAll(business("EcoProtection", "ancientTreeCityCodeList"))
+        putAll(business("Reserve", "reserveList", "certificateTargets"))
+        putAll(business("AntCooperate", "cooperateWaterList", "cooperateWaterTotalLimitList"))
+        }
     }
 
     /** 大项代码 → 策略。 */

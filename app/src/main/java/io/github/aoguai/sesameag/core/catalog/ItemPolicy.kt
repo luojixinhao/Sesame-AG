@@ -3,21 +3,30 @@ package io.github.aoguai.sesameag.core.catalog
 /**
  * [LOCAL FEATURE] 小项类型。
  *
- * 只有 [SWITCH] 参与执行统计、间隔判定与风控屏蔽；[PARAM] 只是配置参数，
- * [GROUP] 是大项总开关。
+ * 只有 [SWITCH] 与 [BUSINESS] 参与执行统计、间隔判定与风控屏蔽；
+ * [PARAM] 只是纯配置参数，[GROUP] 是大项总开关。
  */
 enum class ItemKind {
-    /** 功能开关，可被统计/屏蔽。 */
+    /** 布尔开关型功能，可被统计/屏蔽。 */
     SWITCH,
 
-    /** 参数（次数、阈值、时间窗、好友列表等），不参与统计。 */
+    /**
+     * [LOCAL FEATURE] 非布尔但承载真实业务的小项。
+     *
+     * 例如「合种浇水列表」「摆摊好友列表」「商城兑换列表」——它们不是开关，
+     * 但确实对应独立的 RPC 动作，应当参与统计与风控屏蔽。
+     */
+    BUSINESS,
+
+    /** 纯参数（次数、阈值、时间窗、策略选择等），不参与统计。 */
     PARAM,
 
     /** 大项总开关。 */
     GROUP,
     ;
 
-    val isSwitch: Boolean get() = this == SWITCH
+    /** 是否参与统计 / 屏蔽。 */
+    val isSwitch: Boolean get() = this == SWITCH || this == BUSINESS
 }
 
 /**
