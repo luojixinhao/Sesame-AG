@@ -266,12 +266,10 @@ object RequestManager {
             return RpcFallbackJsonFactory.build(blocked.reason, method)
         }
 
-        // [LOCAL FEATURE] 全局限速与每日预算：超限时按“本轮跳过”处理，
-        // 返回专用软失败码（不是 I07，避免被当成服务端风控而进入全局离线）。
-        if (!RpcPacer.beforeRequest(ItemContext.currentModel())) {
-            refresh?.failed = true
-            return RpcFallbackJsonFactory.buildPacerSkipped(method)
-        }
+        // [LOCAL FEATURE] 全局限速与每日预算。
+        // 采用“等够了再发”：必要时在此阻塞到最小间隔，不会跳过请求，
+        // 因此业务层永远看不到节流造成的失败（真机验证确认过旧方案会让整轮失败）。
+        RpcPacer.beforeRequest(ItemContext.currentModel())
 
         val outcome = executeRpcOnce(method, identity) { bridge ->
             bridge.requestString(rpcEntity, normalizeTryCount(tryCount), retryInterval)
