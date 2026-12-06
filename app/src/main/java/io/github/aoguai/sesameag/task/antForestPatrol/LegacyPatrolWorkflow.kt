@@ -6,6 +6,7 @@ import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.task.exchange.ExchangeEffectNeed
 import io.github.aoguai.sesameag.task.exchange.ExchangeReplenishResult
 import io.github.aoguai.sesameag.task.exchange.ExchangeReplenisher
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
 import kotlinx.coroutines.CancellationException
@@ -342,6 +343,11 @@ internal object LegacyPatrolWorkflow {
      */
     internal fun queryUserPatrol() {
         val patrolChanceLimitFlag = StatusFlags.FLAG_ANTFOREST_PATROL_CHANCE_EXCHANGE_LIMIT
+        // [LOCAL FEATURE] 巡护每天只有固定次数：当日已确认无可巡护/无可兑换步数后，不再查询巡护任务。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTFOREST_PATROL_DONE_TODAY)) {
+            Log.forestPatrol("今日巡护已无可执行次数，跳过重复查询")
+            return
+        }
         var patrolChanceReplenishTried = false
         fun replenishPatrolChanceIfNeeded(reason: String): Boolean {
             if (patrolChanceReplenishTried) {
@@ -444,6 +450,13 @@ internal object LegacyPatrolWorkflow {
                         replenishPatrolChanceIfNeeded("森林保护地巡护机会不足")
                     ) {
                         continue
+                    }
+                    // [LOCAL FEATURE] 站定且无剩余次数、步数也不足兑换时，今日巡护已闭环，写当日标记。
+                    if ("STANDING" == currentStatus && leftChance <= 0 &&
+                        (Status.hasFlagToday(patrolChanceLimitFlag) || leftStep < chanceStepUnit || usedStep >= maxExchangeStep)
+                    ) {
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_PATROL_DONE_TODAY)
+                        Log.forestPatrol("今日巡护次数与可兑换步数均已用尽，当日不再查询")
                     }
                 } else {
                     Log.forestPatrol(jo.optString("resultDesc", jo.optString("desc", "查询巡护任务失败")))

@@ -1,14 +1,17 @@
 package io.github.aoguai.sesameag.task.antForest
 
 
+import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.task.common.DeferredReason
+import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.util.Log
 import kotlinx.coroutines.CancellationException
@@ -90,6 +93,8 @@ object GreenLife {
     }
 
     fun checkIn() {
+        // [LOCAL FEATURE] 集市打卡每天只有一次，完成后当天不再查询活动与任务。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)) return
         TaskFlowEngine(object : TaskFlowAdapter {
             override val moduleName = "AntForest"
             override val flowName = "森林集市打卡"
@@ -113,6 +118,10 @@ object GreenLife {
                     task.has("checkInCompleted") && taskId.isNotBlank() -> "TODO"
                     else -> "UNKNOWN"
                 }
+                if (status == "DONE") {
+                    // [LOCAL FEATURE] 服务端已确认今日打卡完成，写入当日标记，当天不再重复查询。
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)
+                }
                 return listOf(TaskFlowItem(taskId, "绿色知识打卡", status, raw = task))
             }
 
@@ -120,6 +129,15 @@ object GreenLife {
                 "DONE" -> TaskFlowPhase.TERMINAL
                 "TODO" -> TaskFlowPhase.READY_TO_COMPLETE
                 else -> TaskFlowPhase.UNKNOWN
+            }
+
+            override fun afterSuccess(
+                item: TaskFlowItem,
+                action: TaskFlowAction,
+                result: TaskFlowActionResult,
+            ) {
+                // [LOCAL FEATURE] 打卡提交被接受后写入当日标记，当天不再重复查询集市活动。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)
             }
 
             override fun complete(item: TaskFlowItem): TaskFlowActionResult {

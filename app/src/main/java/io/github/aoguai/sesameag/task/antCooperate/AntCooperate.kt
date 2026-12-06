@@ -15,6 +15,7 @@ import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.withPortScope
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.util.TimeUtil
@@ -245,6 +246,11 @@ class AntCooperate : ModelTask() {
                 Log.forest("真爱合种目标不足单次最小浇水量20g，不执行")
                 return
             }
+            // [LOCAL FEATURE] 真爱合种每天只浇一次，达标后当天不再查询队伍信息。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)) {
+                Log.forest("真爱合种今日已达标，跳过重复查询")
+                return
+            }
 
             // 每次以服务端记录为准，允许修改目标后继续，也不依赖本地状态是否被清空。
             // 2. 查询首页数据
@@ -289,7 +295,7 @@ class AntCooperate : ModelTask() {
             val waterAmount = target - myWateredAmount
             if (waterAmount < 20) {
                 Log.forest("真爱合种今日已浇${myWateredAmount}g / 目标${target}g，剩余额度不足20g")
-                if (myWateredAmount >= target) Status.setFlagToday(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                if (myWateredAmount >= target) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
                 return
             }
 
@@ -320,7 +326,7 @@ class AntCooperate : ModelTask() {
                     ?.let(::loveTeamWateredAmount) ?: 0
             if (confirmedWateredAmount > myWateredAmount) {
                 Log.forest("真爱合种💖今日已浇${confirmedWateredAmount}g / 目标${target}g，本轮增加${confirmedWateredAmount - myWateredAmount}g")
-                if (confirmedWateredAmount >= target) Status.setFlagToday(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                if (confirmedWateredAmount >= target) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
             } else {
                 Log.error(
                     TAG,

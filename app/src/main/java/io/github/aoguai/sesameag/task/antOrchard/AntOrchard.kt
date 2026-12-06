@@ -25,6 +25,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.withPortScope
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.task.TaskExecutionReport
 import kotlin.coroutines.EmptyCoroutineContext
@@ -801,6 +802,9 @@ class AntOrchard : ModelTask() {
      */
     internal fun extraInfoGet(from: String = "entry") {
         try {
+            // [LOCAL FEATURE] 每日肥料礼盒每天只能领一次，入口来源完成当天不再查询。
+            val fertilizerFlag = StatusFlags.FLAG_ANTORCHARD_DAILY_FERTILIZER_DONE + "::" + from
+            if (DailyActionGuard.handledToday(fertilizerFlag)) return
             val source = if (from == "entry") ENTRY_SOURCE else ACTION_SOURCE
             val response = AntOrchardRpcCall.extraInfoGet(from, source)
             val jo = JSONObject(response)
@@ -818,7 +822,11 @@ class AntOrchard : ModelTask() {
                         val typeName = if (from == "water") "礼盒" else "每日"
                         Log.orchard("领取${typeName}肥料💩[${num}g]")
                         RuntimeMetrics.addFertilizerGained(num.toLong())
+                        DailyActionGuard.markHandled(fertilizerFlag)
                     }
+                } else {
+                    // [LOCAL FEATURE] 服务端已确认当前不是今日待领状态，写入当日标记避免逐轮查询。
+                    DailyActionGuard.markHandled(fertilizerFlag)
                 }
             }
         } catch (t: Throwable) {
@@ -852,6 +860,8 @@ class AntOrchard : ModelTask() {
 
     internal fun drawLotteryPlus(lotteryPlusInfo: JSONObject) {
         try {
+            // [LOCAL FEATURE] 七日礼包每天只有一次，完成当天不再解析活动数据。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)) return
             if (!lotteryPlusInfo.has("userSevenDaysGiftsItem")) return
 
             val itemId = lotteryPlusInfo.getString("itemId")
@@ -865,6 +875,8 @@ class AntOrchard : ModelTask() {
                         Log.orchard("七日礼包: 发现未领取奖励 (itemId=$itemId)")
                         val jo3 = JSONObject(AntOrchardRpcCall.drawLottery())
                         if (jo3.getString("resultCode") == "100") {
+                            // [LOCAL FEATURE] 领取成功写入当日标记，当天不再重复解析七日礼包。
+                            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)
                             val userEverydayGiftItems =
                                 jo3
                                     .getJSONObject("lotteryPlusInfo")
@@ -885,6 +897,8 @@ class AntOrchard : ModelTask() {
                         }
                     } else {
                         Log.orchard("七日礼包: 今日已领取")
+                        // [LOCAL FEATURE] 服务端已确认今日领取，写入当日标记避免后续轮次重复解析。
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)
                     }
                     break
                 }
@@ -2592,6 +2606,8 @@ class AntOrchard : ModelTask() {
 
     private fun orchardSign(signTaskInfo: JSONObject): Boolean {
         try {
+            // [LOCAL FEATURE] 农场签到每天只有一次，完成后当天不再检查签到状态。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_SIGN_DONE)) return true
             val currentSignItem = signTaskInfo.getJSONObject("currentSignItem")
             if (!currentSignItem.getBoolean("signed")) {
                 val joSign = JSONObject(AntOrchardRpcCall.orchardSign())
@@ -2603,12 +2619,16 @@ class AntOrchard : ModelTask() {
                             .getInt("awardCount")
                     Log.orchard("农场签到📅[获得肥料]#${awardCount}g")
                     RuntimeMetrics.addFertilizerGained(awardCount.toLong())
-                    return joSign.optJSONObject("signTaskInfo")?.optJSONObject("currentSignItem")?.optBoolean("signed") == true
+                    val signed = joSign.optJSONObject("signTaskInfo")?.optJSONObject("currentSignItem")?.optBoolean("signed") == true
+                    if (signed) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTORCHARD_SIGN_DONE)
+                    return signed
                 } else {
                     Log.error(TAG, "农场签到失败 raw=$joSign")
                 }
             } else {
                 Log.orchard("农场今日已签到")
+                // [LOCAL FEATURE] 服务端已确认今日签到，写入当日标记，当天不再重复检查。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTORCHARD_SIGN_DONE)
                 return true
             }
         } catch (t: Throwable) {

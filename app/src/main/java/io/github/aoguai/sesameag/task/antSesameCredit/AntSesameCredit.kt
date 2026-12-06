@@ -56,6 +56,7 @@ import io.github.aoguai.sesameag.task.exchange.ExchangeReplenisher
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafetyRules
 import io.github.aoguai.sesameag.util.CoroutineUtils
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
@@ -431,7 +432,14 @@ class AntSesameCredit : ModelTask() {
             check(round.isNotBlank()) { "瓜分活动缺少轮次" }
             taskKey = "芝麻粒瓜分报名:$round"
             if (TaskBlacklist.isTaskInBlacklist(sesameCreditTaskBlacklistModule, taskKey)) return
+            // [LOCAL FEATURE] 本轮报名已确认，当天不再重复查询与报名。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_SESAME_SPLIT_SIGNED_PREFIX, round)) {
+                Log.sesame("瓜分芝麻粒[本轮已报名] round=$round，跳过重复处理")
+                return
+            }
             data.optJSONObject("playVO")?.let { play ->
+                // [LOCAL FEATURE] 服务端已有本轮参与记录，写当日标记，当天不再重复查询。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_SESAME_SPLIT_SIGNED_PREFIX, round)
                 when (val status = play.optString("status")) {
                     "SIGNED" -> Log.sesame("瓜分芝麻粒[已报名，尚未确认达标] round=$round")
                     "UNFINISHED" -> {
@@ -462,6 +470,8 @@ class AntSesameCredit : ModelTask() {
                 after.optJSONObject("playVO")?.optString("status") == "SIGNED") {
                 "瓜分活动报名后未确认SIGNED: $raw"
             }
+            // [LOCAL FEATURE] 报名已确认，按轮次写当日标记，当天不再重复报名。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_SESAME_SPLIT_SIGNED_PREFIX, round)
             Log.sesame("瓜分芝麻粒[报名已确认] round=$round 成本${cost}粒，尚未确认达标")
         } catch (t: Exception) {
             if (t is CancellationException || t is InterruptedException) throw t
@@ -2324,11 +2334,17 @@ class AntSesameCredit : ModelTask() {
                 Log.sesame("开始执行芝麻炼金⚗️")
 
                 // ================= Step 1: 自动签到 & 时段奖励 =================
-                executeSesameCheckInScene(
-                    sceneCode = "alchemy",
-                    logPrefix = "芝麻炼金⚗️[每日签到]",
-                ) {
-                    AntSesameCreditRpcCall.Zmxy.Alchemy.alchemyQueryCheckIn("alchemy")
+                // [LOCAL FEATURE] 炼金签到每天只有一次，完成当天不再查询签到列表。
+                if (!DailyActionGuard.handledToday(StatusFlags.FLAG_SESAME_ALCHEMY_CHECKIN_DONE)) {
+                    val checkInResult = executeSesameCheckInScene(
+                        sceneCode = "alchemy",
+                        logPrefix = "芝麻炼金⚗️[每日签到]",
+                    ) {
+                        AntSesameCreditRpcCall.Zmxy.Alchemy.alchemyQueryCheckIn("alchemy")
+                    }
+                    if (checkInResult.status == SesameCheckInExecutionStatus.COMPLETE) {
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_SESAME_ALCHEMY_CHECKIN_DONE)
+                    }
                 }
 
                 // 1. 查询时段任务

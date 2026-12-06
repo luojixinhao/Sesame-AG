@@ -76,6 +76,12 @@ object StatusFlags {
     /** 森林：今日是否已签到 */
     const val FLAG_ANTFOREST_SIGN_DONE: String = "AntForest::signed"
 
+    /** 森林七日礼包：今日已领取（每天只需一次） */
+    const val FLAG_ANTFOREST_GIFT7TH_SIGN_DONE: String = "AntForest::gift7thSignDone"
+
+    /** 森林集市：今日绿色知识打卡已处理 */
+    const val FLAG_ANTFOREST_MARKET_CHECKIN_DONE: String = "AntForest::marketCheckInDone"
+
     /** 绿植浏览：服务端已确认当日任务完成 */
     const val FLAG_FOREST_PLANT_BROWSE_DONE = "AntForest::plantBrowseDone"
 
@@ -102,6 +108,9 @@ object StatusFlags {
 
     /** 森林：保护地巡护机会兑换今日已达上限 */
     const val FLAG_ANTFOREST_PATROL_CHANCE_EXCHANGE_LIMIT = "AntForest::exchangePatrolChanceLimit"
+
+    /** 保护地巡护：今日巡护已无剩余次数且无可兑换步数，当日不再查询巡护任务 */
+    const val FLAG_ANTFOREST_PATROL_DONE_TODAY: String = "AntForestPatrol::legacyPatrolDoneToday"
 
     /** 森林：双击卡时间槽已消费到的索引 */
     const val FLAG_ANTFOREST_DOUBLE_CARD_TRIGGER_INDEX = "antForest::doubleCard::triggerIndex"
@@ -147,6 +156,9 @@ object StatusFlags {
     /** 青春特权：今日任务列表已确认无可执行项。 */
     const val FLAG_YOUTH_PRIVILEGE_TASKS_DONE = "YouthPrivilege::tasksDone"
 
+    /** 青春特权：今日体验金发放已确认（每天只需一次） */
+    const val FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE = "YouthPrivilege::trialPrizeDone"
+
     // ============================================================
     // AntMember（会员频道 / 积分）
     // ============================================================
@@ -176,6 +188,12 @@ object StatusFlags {
 
     /** 今日游戏中心签到、平台任务、乐豆和赚现金签到是否已处理 */
     const val FLAG_ANTMEMBER_GAME_CENTER_DONE = "AntMember::gameCenterDone"
+
+    /** 游戏中心：今日签到已处理（每天只需一次，独立于聚合完成标记） */
+    const val FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE = "AntMember::gameCenterSignDone"
+
+    /** 游戏中心：今日赚现金签到已处理（每天只需一次，独立于聚合完成标记） */
+    const val FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE = "AntMember::gameCenterP2eSignDone"
 
     /** 今日安心豆签到与守护者奖励是否已处理 */
     const val FLAG_ANTMEMBER_BEAN_SIGN_DONE = "AntMember::beanSignInDone"
@@ -224,6 +242,9 @@ object StatusFlags {
     /** 芝麻信用：当日加入任务次数已达上限 */
     const val FLAG_SESAME_JOIN_LIMIT_REACHED: String = "AntSesameCredit::sesameJoinLimitReached"
 
+    /** 芝麻信用：瓜分报名已完成前缀（后缀为轮次，每天只需一次） */
+    const val FLAG_SESAME_SPLIT_SIGNED_PREFIX: String = "AntSesameCredit::splitSigned::"
+
     /** 芝麻信用：今日是否已处理芝麻粒福利签到 */
     const val FLAG_SESAME_ZML_CHECKIN_DONE: String = "AntSesameCredit::zmlCheckInDone"
 
@@ -232,6 +253,9 @@ object StatusFlags {
 
     /** 芝麻炼金：今天普通任务列表已确认无待处理项 */
     const val FLAG_SESAME_ALCHEMY_TASKS_DONE = "AntSesameCredit::alchemy::tasksDone"
+
+    /** 芝麻炼金：今日每日签到已处理（每天只需一次） */
+    const val FLAG_SESAME_ALCHEMY_CHECKIN_DONE = "AntSesameCredit::alchemy::checkInDone"
 
     /** 芝麻信用：芝麻粒炼金次日奖励是否已领取 */
     const val FLAG_SESAME_ALCHEMY_NEXT_DAY_AWARD: String = "AntSesameCredit::alchemy::nextDayAward"
@@ -284,8 +308,23 @@ object StatusFlags {
     /** 今日步数同步是否已完成 */
     const val FLAG_ANTSPORTS_SYNC_STEP_DONE: String = "FLAG_ANTSPORTS_syncStep_Done"
 
+    /** 绿色经营：签到完成前缀（后缀为 sceneId，每天只需一次） */
+    const val FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX: String = "GreenFinance::signDone::"
+
+    /** 绿色经营：分类打卡完成前缀（后缀为打卡类型，每天只需一次） */
+    const val FLAG_GREEN_FINANCE_TICK_DONE_PREFIX: String = "GreenFinance::tickDone::"
+
     /** 今日运动日常任务是否已完成 */
     const val FLAG_ANTSPORTS_DAILY_TASKS_DONE: String = "FLAG_ANTSPORTS_dailyTasks_Done"
+
+    /** 文体中心：今日每日签到任务组已处理 */
+    const val FLAG_ANTSPORTS_DAILY_SIGN_GROUP_DONE: String = "AntSports::sportsDailySignGroupDone"
+
+    /** 文体中心：今日每日任务组已处理 */
+    const val FLAG_ANTSPORTS_DAILY_GROUP_DONE: String = "AntSports::sportsDailyGroupDone"
+
+    /** 运动：今日金币气泡已全部收取 */
+    const val FLAG_ANTSPORTS_COIN_BUBBLE_DONE: String = "AntSports::coinBubbleReceivedToday"
 
     /** 今日运动问答是否已处理 */
     const val FLAG_ANTSPORTS_MOTION_DAILY_QUIZ_DONE: String = "AntSports::motionDailyQuizDone"
@@ -392,6 +431,21 @@ object StatusFlags {
     /** 农场组件：每日回访奖励 */
     const val FLAG_ANTORCHARD_WIDGET_DAILY_AWARD: String = "Flag_Antorchard_Widget_Daily_Award"
 
+    /** 农场：今日签到已处理（每天只需一次） */
+    const val FLAG_ANTORCHARD_SIGN_DONE: String = "AntOrchard::signDone"
+
+    /** 农场：今日每日肥料礼盒已处理 */
+    const val FLAG_ANTORCHARD_DAILY_FERTILIZER_DONE: String = "AntOrchard::dailyFertilizerDone"
+
+    /** 农场：今日营地接管已处理 */
+    const val FLAG_ANTORCHARD_CAMP_TAKEOVER_DONE: String = "AntOrchard::campTakeoverDone"
+
+    /** 农场七日礼包：今日已领取（每天只需一次） */
+    const val FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED: String = "AntOrchard::lotteryPlusReceived"
+
+    /** 庄园七日礼包：今日已领取（每天只需一次） */
+    const val FLAG_FARM_LOTTERY_PLUS_RECEIVED: String = "AntFarm::lotteryPlusReceived"
+
     /** 农场：今日施肥次数 */
     const val FLAG_ANTORCHARD_SPREAD_MANURE_COUNT: String = "FLAG_Antorchard_SpreadManure_Count"
 
@@ -416,6 +470,9 @@ object StatusFlags {
     /** 金豆夺宝：今日求签已确认完成 */
     const val FLAG_GOLDEN_BEAN_FORTUNE_DRAWN = "GoldenBeanTreasure::fortuneDrawn"
 
+    /** 金豆夺宝：今日签到已处理（每天只需一次） */
+    const val FLAG_GOLDEN_BEAN_SIGN_DONE = "GoldenBeanTreasure::signDone"
+
     /** 金豆商城：按商品规格记录今日已确认兑换次数 */
     const val FLAG_GOLDEN_BEAN_MALL_EXCHANGE_COUNT_PREFIX = "GoldenBeanTreasure::mallExchangeCount::"
 
@@ -433,6 +490,12 @@ object StatusFlags {
 
     /** 蚂蚁新村：今日任务列表已确认无可执行项 */
     const val FLAG_ANTSTALL_TASKS_DONE: String = "AntStall::tasksDone"
+
+    /** 蚂蚁新村：今日签到已处理（每天只需一次） */
+    const val FLAG_ANTSTALL_SIGN_DONE: String = "AntStall::signDone"
+
+    /** 蚂蚁新村：今日村庄升级检查已处理 */
+    const val FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY: String = "AntStall::roadmapCheckedToday"
 
     /** 蚂蚁新村：村庄路线图今日已进入前缀 */
     const val FLAG_ANTSTALL_ROADMAP_VISITED_PREFIX: String = "stall::roadmap::"
@@ -523,6 +586,9 @@ object StatusFlags {
 
     /** 庄园家庭：今日好友分享已处理 */
     const val FLAG_FARM_FAMILY_SHARE_TO_FRIENDS = "antFarm::familyShareToFriends"
+
+    /** 庄园家庭：今日家庭捐步已处理（每天只需一次） */
+    const val FLAG_FARM_FAMILY_DONATE_STEP_DONE = "AntFarm::familyDonateStepDone"
 
     /** 庄园家庭装扮：按活动 ID 标记今日已完成检查 */
     const val FLAG_FARM_FAMILY_DECORATION_CHECK_DONE_PREFIX = "antFarm::familyDecorationCheckDone::"

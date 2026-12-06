@@ -2123,6 +2123,8 @@ class AntSports : ModelTask() {
 
                 null -> {
                     Log.error(TAG, "运动问答答题响应缺少 useRecord.bizResult raw=$answerResponse")
+                    // [LOCAL FEATURE] 答案已提交但结果不可解析，写入当日标记避免下一轮重复提交同一题。
+                    markMotionDailyQuizDone("答题已提交但结果未解析")
                 }
             }
         } catch (t: Throwable) {
@@ -3678,14 +3680,20 @@ class AntSports : ModelTask() {
         if (receiveCoinAssetField.value != true) {
             return
         }
+        // [LOCAL FEATURE] 首页金币气泡只按当日发放，收完后当天不再查询。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSPORTS_COIN_BUBBLE_DONE)) return
         try {
             val s = AntSportsRpcCall.queryCoinBubbleModule()
             var jo = JSONObject(s)
             if (ResChecker.checkRes(TAG, jo)) {
                 val data = jo.getJSONObject("data")
-                if (!data.has("receiveCoinBubbleList")) return
+                if (!data.has("receiveCoinBubbleList")) {
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSPORTS_COIN_BUBBLE_DONE)
+                    return
+                }
 
                 val ja = data.getJSONArray("receiveCoinBubbleList")
+                var allReceived = true
                 for (i in 0 until ja.length()) {
                     jo = ja.getJSONObject(i)
                     val assetId = jo.getString("assetId")
@@ -3695,8 +3703,11 @@ class AntSports : ModelTask() {
                         Log.sports("收集金币💰[$coinAmount 个]")
                     } else {
                         Log.sports("首页收集金币 $res")
+                        allReceived = false
                     }
                 }
+                // [LOCAL FEATURE] 本批气泡全部收取成功时写当日标记，当天不再重复查询。
+                if (allReceived) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSPORTS_COIN_BUBBLE_DONE)
             } else {
                 Log.sports(s)
             }
@@ -5256,6 +5267,16 @@ class AntSports : ModelTask() {
      */
     internal fun userTaskGroupQuery(groupId: String) {
         try {
+            // [LOCAL FEATURE] 文体中心每日任务组每天处理一次，当日全部闭环后不再查询。
+            val doneFlag = if (groupId == "SPORTS_DAILY_SIGN_GROUP") {
+                StatusFlags.FLAG_ANTSPORTS_DAILY_SIGN_GROUP_DONE
+            } else {
+                StatusFlags.FLAG_ANTSPORTS_DAILY_GROUP_DONE
+            }
+            if (DailyActionGuard.handledToday(doneFlag)) {
+                Log.sports("文体每日任务[groupId=$groupId]今日已处理，跳过重复查询")
+                return
+            }
             val jo = JSONObject(AntSportsRpcCall.userTaskGroupQuery(groupId))
             if (!ResChecker.checkRes(TAG, jo)) {
                 Log.error(TAG, "文体每日任务查询失败[groupId=$groupId] raw=$jo")
@@ -5266,6 +5287,7 @@ class AntSports : ModelTask() {
                 Log.error(TAG, "文体每日任务缺少完整列表[groupId=$groupId] raw=$jo")
                 return
             }
+            var allSettled = true
             for (i in 0 until userTaskList.length()) {
                 try {
                     val task = userTaskList.optJSONObject(i)
@@ -5288,11 +5310,18 @@ class AntSports : ModelTask() {
                         Log.sports("完成任务🧾[$taskName]")
                     } else {
                         Log.error(TAG, "文体每日任务执行失败[taskId=$taskId] raw=$res")
+                        allSettled = false
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException || t is InterruptedException) throw t
+                    allSettled = false
                     Log.printStackTrace(TAG, "userTaskGroupQuery item err[index=$i]", t)
                 }
+            }
+            // [LOCAL FEATURE] 该组已无待办且无失败项时写当日标记，当天不再重复查询同一任务组。
+            // 任务组本身还要后续领奖，不在这里结束当天；领奖流程完成后统一写组标记。
+            if (allSettled && groupId != "SPORTS_DAILY_GROUP") {
+                DailyActionGuard.markHandled(doneFlag)
             }
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
@@ -6044,6 +6073,11 @@ class AntSports : ModelTask() {
      * @brief 文体中心奖励领取
      */
     internal fun userTaskRightsReceive() {
+        // [LOCAL FEATURE] 文体中心每日常规组：完成待办与领奖都走这里，闭环后写组标记。
+        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSPORTS_DAILY_GROUP_DONE)) {
+            Log.sports("文体中心领奖今日已处理，跳过重复查询")
+            return
+        }
         try {
             val jo = JSONObject(AntSportsRpcCall.userTaskGroupQuery("SPORTS_DAILY_GROUP"))
             if (!ResChecker.checkRes(TAG, jo)) {
@@ -6055,6 +6089,7 @@ class AntSports : ModelTask() {
                 Log.error(TAG, "文体中心领奖缺少完整列表 raw=$jo")
                 return
             }
+            var allSettled = true
             for (i in 0 until userTaskList.length()) {
                 try {
                     val task = userTaskList.optJSONObject(i)
@@ -6095,12 +6130,15 @@ class AntSports : ModelTask() {
                         Log.sports("领取奖励🎖️[$taskName]${if (award.isEmpty()) "" else "#$award"}")
                     } else {
                         Log.error(TAG, "文体中心领取奖励失败[taskId=$taskId] raw=$res")
+                        allSettled = false
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException || t is InterruptedException) throw t
                     Log.printStackTrace(TAG, "userTaskRightsReceive item err[index=$i]", t)
                 }
             }
+            // [LOCAL FEATURE] 待办与领奖均已闭环时写组标记，当天不再重复查询该组。
+            if (allSettled) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSPORTS_DAILY_GROUP_DONE)
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "userTaskRightsReceive err:", t)

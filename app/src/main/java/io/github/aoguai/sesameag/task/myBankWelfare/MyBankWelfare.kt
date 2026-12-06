@@ -34,6 +34,7 @@ import io.github.aoguai.sesameag.task.exchange.ExchangeOptionsSnapshot
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafetyRules
 import io.github.aoguai.sesameag.util.JsonUtil
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
@@ -770,7 +771,7 @@ class MyBankWelfare : ModelTask() {
             val canRetry = result?.optBoolean("canRetry", false) == true
             if (signNotAdmit && !canRetry) {
                 Log.mybank("${BUSINESS_NAME}📅今日签到已处理")
-                setFlagToday(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
+                DailyActionGuard.markHandled(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
             } else {
                 Log.mybank("${BUSINESS_NAME}📅签到咨询成功")
             }

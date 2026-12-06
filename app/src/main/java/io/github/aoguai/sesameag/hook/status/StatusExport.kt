@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.fasterxml.jackson.databind.JsonNode
 import io.github.aoguai.sesameag.BuildConfig
+import io.github.aoguai.sesameag.data.DailyActionCatalog
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ActiveAccountSession
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -366,9 +367,34 @@ object StatusExport {
             "metrics" to buildMetrics(activeUserId),
             // [LOCAL FEATURE] 每个功能的累计执行次数（含失败）
             "taskStats" to TaskExecutionStats.snapshot(activeUserId),
+            // [LOCAL FEATURE] 今日已完成的一次性任务（签到/打卡/礼包等）
+            "dailyActions" to buildDailyActions(activeUserId),
             "lastRun" to buildLastRun(run),
             "schedules" to buildSchedules(),
         )
+    }
+
+    /**
+     * [LOCAL FEATURE] 今日已完成的一次性任务（签到、打卡、礼包、求签等）。
+     *
+     * 直接读当日标记，用 [DailyActionCatalog] 映射成可读名称；dashboard 据此展示
+     * “今天还有哪些一次性动作没做完”，不需要再解析原始标记。
+     */
+    private fun buildDailyActions(activeUserId: String?): List<Map<String, Any?>> {
+        if (activeUserId.isNullOrBlank()) return emptyList()
+        val flags = runCatching {
+            val file = Files.child(Files.child(Files.CONFIG_DIR, activeUserId), "status.json")
+            if (!file.exists()) return@runCatching emptyMap<String, Map<String, Int>>()
+            val node = ServerCommon.jsonMapper.readTree(Files.readText(file))
+            readFlagMap(node.path("moduleFlags"))
+        }.getOrDefault(emptyMap())
+        return DailyActionCatalog.completed(flags).map { item ->
+            linkedMapOf<String, Any?>(
+                "module" to item.module,
+                "action" to item.action,
+                "detail" to item.detail.takeIf { it.isNotBlank() },
+            )
+        }
     }
 
     /** [LOCAL FEATURE] 汇总任务运行期指标、今日统计与当日次数标记。 */

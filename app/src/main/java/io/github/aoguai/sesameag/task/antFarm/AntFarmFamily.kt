@@ -17,6 +17,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.RandomUtil
 import io.github.aoguai.sesameag.util.ResChecker
@@ -884,6 +885,11 @@ data object AntFarmFamily {
             if (currentUid.isNullOrBlank()) {
                 return
             }
+            // [LOCAL FEATURE] 家庭捐步每天只能捐一次，当日已闭环后不再查任务与家庭步数。
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_FARM_FAMILY_DONATE_STEP_DONE)) {
+                Log.farm("家庭任务🏠捐步做公益#今日已处理，跳过重复查询")
+                return
+            }
 
             val taskJo = JSONObject(AntFarmRpcCall.listFamilyTask())
             if (!ResChecker.checkRes(TAG, taskJo)) {
@@ -904,6 +910,7 @@ data object AntFarmFamily {
                 when (task.optString("taskStatus")) {
                     "RECEIVED", "FINISHED" -> {
                         Status.exchangeToday(currentUid)
+                        DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_FAMILY_DONATE_STEP_DONE)
                         return
                     }
 
@@ -915,6 +922,7 @@ data object AntFarmFamily {
             }
 
             if (!needDonateStep) {
+                DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_FAMILY_DONATE_STEP_DONE)
                 return
             }
 
@@ -922,6 +930,7 @@ data object AntFarmFamily {
                 findCurrentFamilyMemberState(queryFamilyTreadMillState(), currentUid)
             if (currentMemberState?.optBoolean("alreadyDonate", false) == true) {
                 Status.exchangeToday(currentUid)
+                DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_FAMILY_DONATE_STEP_DONE)
                 Log.farm("家庭任务🏠捐步做公益#家庭页显示今日已捐步，跳过")
                 return
             }
@@ -994,6 +1003,8 @@ data object AntFarmFamily {
                     findCurrentFamilyMemberState(queryFamilyTreadMillState(), currentUid)
                 if (updatedMemberState?.optBoolean("alreadyDonate", false) == true) {
                     Status.exchangeToday(currentUid)
+                    // [LOCAL FEATURE] 服务端已确认今日捐步，写当日标记，当天不再查询。
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_FARM_FAMILY_DONATE_STEP_DONE)
                     syncFamilyStatusIntimacy(groupId)
                 } else {
                     Log.farm("家庭任务🏠捐步做公益#兑换已提交但家庭状态未确认")
