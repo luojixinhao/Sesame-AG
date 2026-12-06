@@ -23,8 +23,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -106,6 +108,9 @@ fun ModuleStatusCard(
                 "版本 ${BuildConfig.VERSION_NAME.removeSuffix("-debug")} (${BuildConfig.VERSION_CODE},${BuildConfig.BUILD_TAG})",
                 style = MaterialTheme.typography.bodyMedium,
             )
+            // [LOCAL FEATURE] 只读运行状态：当前被风控屏蔽/暂停的功能。
+            // 屏蔽只存在于状态文件，不会修改配置，因此这里只做展示，不提供任何开关。
+            RiskHoldingSummary()
             when (status) {
                 is MainViewModel.ModuleStatus.Activated -> {
                     Text("${status.frameworkName} ${status.frameworkVersion} · API ${status.apiVersion}", style = MaterialTheme.typography.bodySmall)
@@ -201,3 +206,67 @@ fun ModuleStatusCard(
         dismissText = "关闭",
     )
 }
+
+/**
+ * [LOCAL FEATURE] 只读风控状态摘要。
+ *
+ * 展示当前处于“屏蔽 / 暂停”的功能，让用户在模块首页就能看到：
+ * 哪些功能被服务端限制了、限制到什么时候、是什么原因。
+ *
+ * 注意：这只是展示。屏蔽只写 `lxself-state.json`，配置开关完全不动，
+ * 因此这里不提供恢复/解除按钮——到期会自动失效。
+ */
+@Composable
+private fun RiskHoldingSummary() {
+    val holdings = remember { mutableStateOf(loadHoldingItems()) }
+    LaunchedEffect(Unit) { holdings.value = loadHoldingItems() }
+    val items = holdings.value
+    if (items.isEmpty()) return
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "当前被限制的功能（只读，配置未修改）",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
+        items.take(MAX_DISPLAY_HOLDINGS).forEach { line ->
+            Text(
+                line,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (items.size > MAX_DISPLAY_HOLDINGS) {
+            Text(
+                "…另有 ${items.size - MAX_DISPLAY_HOLDINGS} 项",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private const val MAX_DISPLAY_HOLDINGS = 6
+
+/** 读取当前账号下处于屏蔽/暂停的小项，转成展示行；任何异常都返回空，不影响首页。 */
+private fun loadHoldingItems(): List<String> = runCatching {
+    val now = System.currentTimeMillis()
+    io.github.aoguai.sesameag.core.state.ItemStateStore.snapshot().items.values
+        .mapNotNull { record ->
+            val key = io.github.aoguai.sesameag.core.catalog.ItemKey.parse(record.key) ?: return@mapNotNull null
+            val label = io.github.aoguai.sesameag.core.catalog.ItemCatalog.item(key)?.name ?: key.toString()
+            when {
+                record.blockedUntilMs > now -> {
+                    val until = io.github.aoguai.sesameag.util.TimeUtil.getCommonDate(record.blockedUntilMs)
+                    val reason = record.blockReason.ifBlank { "风控" }
+                    "$label：屏蔽至 $until（$reason）"
+                }
+                record.pausedUntilMs > now -> {
+                    val until = io.github.aoguai.sesameag.util.TimeUtil.getCommonDate(record.pausedUntilMs)
+                    "$label：暂停至 $until"
+                }
+                else -> null
+            }
+        }
+        .sorted()
+}.getOrDefault(emptyList())
