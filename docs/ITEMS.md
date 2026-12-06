@@ -481,3 +481,33 @@
 | `OFFLINE` | `I07`/`2000`/登录超时 | 全局离线 | 离线冷却 | 否 |
 
 无“N 天后”文案的惩罚按退避阶梯：1h → 2h → 4h → 8h → 24h；时长夹在 1 分钟 ~ 30 天。
+
+## 五、实测结论（10.31.30.8 / MI 8 / Android 16 / 支付宝 12.12.60.8100）
+
+真机跑通后确认的行为与踩过的坑，供后续部署参考：
+
+| 项目 | 实测结果 |
+| --- | --- |
+| 配置迁移 | 首次启动从 `config_v2.json` 复制出 `lxself-config.json`，老文件保留可回退 |
+| 大项统计 | 16 个大项、208 条小项记录全部落盘，跨轮 `runCount` 正确累加 |
+| 状态导出 | `schemaVersion=2`，19 个大项、202 个开关小项、192 个有执行记录 |
+| 业务指标 | 森林能量 370765g、今日获得 2951g、会员积分 4731、芝麻粒 143927、肥料 540、网商福利金 12110 |
+| 单审批量限制 | 真实注入 `USER_HAS_BEEN_PUNISHED` 后：仅屏蔽 `AntCooperate/cooperateWater` 5 天，面板顶部出现红色告警条 + 整模块建议，配置零改动 |
+| 大项级屏蔽 | 注入 `AntOrchard/*` 后，该大项整轮不执行，其余 16 个模块照常 |
+| 限速 | 改为“等够了再发”，连续两轮全部模块「成功 1 / 失败 0」 |
+| 协议门禁 | debug 包的 `VERSION_NAME` 是 `0.2.8-debug`，配置里 `legalAcceptedAppVersion` 必须与之一致，否则任务完全不执行 |
+
+### 排查提示
+
+如果任务“装好了但完全不动”，按顺序检查：
+
+1. LSPosed 日志 `instance_accepted: process_role=main` —— 模块是否注入成功
+2. `Download/sesame-AG/status/lxself-status-*.json` 的 `account.legalAccepted` 与 `workflowAllowed` —— 协议是否已确认
+3. `config/<账号>/lxself-state.json` 的 `items` 是否为空 —— 是否真的跑过一轮
+4. `execAtTimeList` / `wakenAtTimeList` / `checkInterval` —— 当前是否在调度窗口内
+
+### 已知限制
+
+- `Status` / `RuntimeInfo` / `TaskExecutionStats` 仍写旧文件（`status.json` 等），公开 API 被 20 个模块调用，改动面过大；目前新旧并行，`lxself-state.json` 是新的单一事实来源。
+- `sports.todaySteps` 只在支付宝读取步数时才有值，未触及时为 0。
+- 局域网设备需单独部署；本分支只在 10.31.30.8 完成验收。

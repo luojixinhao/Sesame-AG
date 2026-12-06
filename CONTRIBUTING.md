@@ -87,7 +87,7 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 | 小项状态与统计 | 每个小项的当前状态、执行次数、失败次数、风控次数、最后执行/完成时间、耗时、间隔、依赖、最近 3 条异常，落盘 `config/<账号>/lxself-state.json`；当日计数跨天清零。 | `core/state/ItemState.kt`、`ItemStateStore.kt`、`core/guard/ItemRecorder.kt`、`task/ModelTask.kt` |
 | 配置只读 | 运行期自动化（风控屏蔽、额度耗尽、失败退避、统计）**不再写配置**；`Config.save` 增加调用来源白名单与拒绝名单。风控屏蔽从“关闭配置开关”改为“写状态文件”。 | `data/Config.kt`（`CONFIG_WRITE_ALLOWLIST`/`DENYLIST`）、`util/RiskItemSuspender.kt`、`core/guard/RiskGovernor.kt` |
 | 风控分级与惩罚识别 | 新增 `PUNISH`（`USER_HAS_BEEN_PUNISHED`、暂时无法使用等）/`VERIFY`/`HARD_BLOCK`/`FREQUENCY`/`DAILY_LIMIT`/`OFFLINE` 六级；惩罚从文案解析“N 天/小时/分钟后”（夹在 1 分钟~30 天），无天数走 1h→24h 退避；只屏蔽命中的小项，服务端暗示整模块受限时仅给面板建议。 | `core/guard/RiskSignal.kt`、`RiskVerdict.kt`、`RiskGovernor.kt`、`util/RpcOfflineRisk.kt`、`util/ResChecker.kt` |
-| RPC 节流 | 全局 1.0–2.2s 随机间隔、同大项额外间隔、每大项每日预算（默认 120，超 90% 告警、超 100% 当天暂停）；超限返回软失败不抛异常。挂载点是全部 RPC 的唯一出口。 | `core/guard/RpcPacer.kt`、`hook/RequestManager.kt` |
+| RPC 节流 | 全局 1.0–2.2s 随机间隔、同大项额外间隔、每大项每日预算（默认 120，超限只降频不冻结）。**采用「等够了再发」**：必要时阻塞到最小间隔（单次上限 3 秒），不跳过请求——真机验证确认「跳过并返回软失败」会让业务层误判为真实失败、单轮 7 个模块整轮失败。挂载点是全部 RPC 的唯一出口。 | `core/guard/RpcPacer.kt`、`hook/RequestManager.kt` |
 | 小项归因 | `ItemContext`（线程上下文 + 协程兜底）→ 调用栈 token → RPC 方法名 → 大项兜底，四级归因。 | `core/guard/ItemContext.kt`、`core/catalog/ItemCatalog.kt`（`matchByStack`） |
 | 默认全开 | 新配置首次生成时所有功能小项为开、间隔取最优基线；诊断项保持关闭；已存在的配置不覆盖。 | `core/config/DefaultConfigSeeder.kt`、`data/Config.kt`（`loadAccount`） |
 | 业务指标采集 | 按账号落盘 `config/<账号>/lxself-metrics.json`：森林能量/今日获得、肥料余额与今日获得、家庭亲密度、会员/商家积分、芝麻粒、金豆、网商福利金、今日步数等；余额类跨天保留、当日类清零。 | `core/state/MetricStore.kt`、`hook/status/RuntimeMetrics.kt`、`task/myBankWelfare/MyBankWelfare.kt`、`task/antSports/AntSports.kt` |
@@ -95,6 +95,7 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 | 新版面板 | 独立 HTML：顶部指标卡、红色惩罚告警条（含天数/到期/来源）、大项可展开小项表、行内状态徽章、最近 3 条异常、RPC 预算条、整模块受限建议。支持新版与旧版状态文件。 | `dashboard/sesame-status-dashboard.html`、`dashboard/verify-punish-parse.py` |
 | 文件命名隔离 | 配置 `lxself-config.json`、状态 `lxself-state.json`、指标 `lxself-metrics.json`、外部镜像 `lxself-config-<账号>.json`、状态导出 `lxself-status-<账号>.json`；与上游 `config_v2.json`/`status-<账号>.json` 互不覆盖。首次升级自动复制老配置，老文件保留可回退；外部文件读新名、缺失回退老名。 | `util/Files.kt`（`CONFIG_FILE_NAME`/`LEGACY_CONFIG_FILE_NAME`）、`service/CommandService.kt`、`hook/status/StatusExport.kt`、`hook/ExternalConfigWatcher.kt`、`hook/AccountSlotRegistry.kt`、`storage/StorageBackup.kt` |
 | 目录驱动执行波次 | `TaskRunner.buildExecutionBatches` 的 12 段硬编码改为读 `ItemPolicies.majors[].wave`；合种/古树/保护地独立末波（forest-tail），避免抢在农场/会员前消耗森林能量。顺序由脚本对照旧批次校验。 | `task/TaskRunner.kt`、`core/catalog/ItemPolicies.kt`、`dashboard/verify-batch-order.py` |
+| 真机验收（10.31.30.8） | MI 8 / Android 16 / 支付宝 12.12.60：16 大项 208 条小项记录落盘、跨轮累加正确；状态导出 v2（19 大项 / 202 开关 / 192 有记录）；真实注入 `USER_HAS_BEEN_PUNISHED` 后仅屏蔽单小项 5 天且面板告警正确；大项级屏蔽整轮跳过；限速改造后连续两轮零失败。踩坑与排查步骤见 `docs/ITEMS.md` 第五节。 | `docs/ITEMS.md`（五、实测结论）、`dashboard/sample-status.json`、`dashboard/verify-preview.html` |
 
 ### 历史功能
 
