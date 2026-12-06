@@ -79,6 +79,23 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 - 同步检查：从上游合并/拉取更新前后，用 `git grep -n '\[LOCAL FEATURE\]'` 核对下表所有条目，确认代码与文档都仍然存在；发现冲突时优先保留本地功能，再手动对齐上游改动。
 - 提交 PR 或合并上游前，必须确认新功能已登记、旧功能未被覆盖。
 
+### lxSelf 重构（框架层）
+
+| 功能 | 说明 | 主要文件 / 入口 |
+| --- | --- | --- |
+| 大项/小项目录 | 从 `Model.getModelConfigMap()` 自动派生 19 个任务大项与约 150 个小项，`ItemPolicies` 提供波次、依赖、并发组、每日一次性、RPC 归因提示等策略；完整清单见 `docs/ITEMS.md`。 | `core/catalog/ItemKey.kt`、`ItemPolicy.kt`、`ItemPolicies.kt`、`ItemCatalog.kt`、`docs/ITEMS.md` |
+| 小项状态与统计 | 每个小项的当前状态、执行次数、失败次数、风控次数、最后执行/完成时间、耗时、间隔、依赖、最近 3 条异常，落盘 `config/<账号>/lxself-state.json`；当日计数跨天清零。 | `core/state/ItemState.kt`、`ItemStateStore.kt`、`core/guard/ItemRecorder.kt`、`task/ModelTask.kt` |
+| 配置只读 | 运行期自动化（风控屏蔽、额度耗尽、失败退避、统计）**不再写配置**；`Config.save` 增加调用来源白名单与拒绝名单。风控屏蔽从“关闭配置开关”改为“写状态文件”。 | `data/Config.kt`（`CONFIG_WRITE_ALLOWLIST`/`DENYLIST`）、`util/RiskItemSuspender.kt`、`core/guard/RiskGovernor.kt` |
+| 风控分级与惩罚识别 | 新增 `PUNISH`（`USER_HAS_BEEN_PUNISHED`、暂时无法使用等）/`VERIFY`/`HARD_BLOCK`/`FREQUENCY`/`DAILY_LIMIT`/`OFFLINE` 六级；惩罚从文案解析“N 天/小时/分钟后”（夹在 1 分钟~30 天），无天数走 1h→24h 退避；只屏蔽命中的小项，服务端暗示整模块受限时仅给面板建议。 | `core/guard/RiskSignal.kt`、`RiskVerdict.kt`、`RiskGovernor.kt`、`util/RpcOfflineRisk.kt`、`util/ResChecker.kt` |
+| RPC 节流 | 全局 1.0–2.2s 随机间隔、同大项额外间隔、每大项每日预算（默认 120，超 90% 告警、超 100% 当天暂停）；超限返回软失败不抛异常。挂载点是全部 RPC 的唯一出口。 | `core/guard/RpcPacer.kt`、`hook/RequestManager.kt` |
+| 小项归因 | `ItemContext`（线程上下文 + 协程兜底）→ 调用栈 token → RPC 方法名 → 大项兜底，四级归因。 | `core/guard/ItemContext.kt`、`core/catalog/ItemCatalog.kt`（`matchByStack`） |
+| 默认全开 | 新配置首次生成时所有功能小项为开、间隔取最优基线；诊断项保持关闭；已存在的配置不覆盖。 | `core/config/DefaultConfigSeeder.kt`、`data/Config.kt`（`loadAccount`） |
+| 业务指标采集 | 按账号落盘 `config/<账号>/lxself-metrics.json`：森林能量/今日获得、肥料余额与今日获得、家庭亲密度、会员/商家积分、芝麻粒、金豆、网商福利金、今日步数等；余额类跨天保留、当日类清零。 | `core/state/MetricStore.kt`、`hook/status/RuntimeMetrics.kt`、`task/myBankWelfare/MyBankWelfare.kt`、`task/antSports/AntSports.kt` |
+| 状态导出 v2 | 状态文件新增 `lxself` 段（大项→小项全量状态 + 指标 + 风控屏蔽 + RPC 预算）；旧字段保留一个版本用于兼容。`schemaVersion=2`。 | `core/state/StatusSnapshot.kt`、`hook/status/StatusExport.kt` |
+| 新版面板 | 独立 HTML：顶部指标卡、红色惩罚告警条（含天数/到期/来源）、大项可展开小项表、行内状态徽章、最近 3 条异常、RPC 预算条、整模块受限建议。支持新版与旧版状态文件。 | `dashboard/sesame-status-dashboard.html`、`dashboard/verify-punish-parse.py` |
+
+### 历史功能
+
 | 功能 | 说明 | 主要文件 / 入口 |
 | --- | --- | --- |
 | 风控项自动屏蔽 | 命中风控/验证后自动关闭触发该风控的配置小项（默认 24 小时，可调）。支持 RPC 方法名/包名归因、来源字符串归因与调用栈兜底；无法定位具体小项时回退屏蔽该模块总开关，确保下次运行不再触发同一模块。 | `util/RiskItemSuspender.kt`、`util/RpcOfflineRisk.kt`（`enterOfflineIfNeeded`）、`hook/rpc/bridge/AriverRpcBridge.kt`（`handleAuthLikeError`）、`task/ModelTask.kt`（`check`）、`hook/ApplicationHook.kt`（`initHandler`）、`model/BaseModel.kt`（`riskItemSuspendEnabled`、`riskItemSuspendHours`） |

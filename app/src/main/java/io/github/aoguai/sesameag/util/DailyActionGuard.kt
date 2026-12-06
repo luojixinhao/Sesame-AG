@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.util
 
+import io.github.aoguai.sesameag.core.catalog.ItemCatalog
+import io.github.aoguai.sesameag.core.state.ItemStateStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.model.BaseModel
 
@@ -25,7 +27,31 @@ object DailyActionGuard {
     fun markHandled(flag: String) {
         if (!isEnabled()) return
         Status.setFlagToday(flag)
+        // [LOCAL FEATURE] 同步到小项状态：让面板能展示“今日已完成的一次性动作”，
+        // 也让间隔/状态判定读到同一份数据。配置不动。
+        runCatching { mirrorToItemState(flag) }
     }
 
     fun markHandled(flagPrefix: String, key: String) = markHandled(flagPrefix + key)
+
+    /**
+     * 把业务标记映射到小项状态。
+     *
+     * 标记形如 `AntForest::forestSignDone` 或纯名字；这里只做尽力映射，
+     * 找不到对应小项时静默跳过（不影响原有行为）。
+     */
+    private fun mirrorToItemState(flag: String) {
+        val registry = io.github.aoguai.sesameag.data.TodayFlagRegistry
+        val separator = flag.indexOf("::")
+        val module = if (separator > 0) flag.substring(0, separator) else "general"
+        val name = if (separator > 0) flag.substring(separator + 2) else flag
+        ItemCatalog.majors().forEach { major ->
+            val hit = major.items.firstOrNull { item ->
+                item.isSwitch && registry.fieldKeys(
+                    io.github.aoguai.sesameag.data.Status.INSTANCE, major.code, item.key.field,
+                ).any { it.module == module && (it.name == name || name.startsWith(it.name)) }
+            } ?: return@forEach
+            ItemStateStore.markDoneToday(hit.key)
+        }
+    }
 }

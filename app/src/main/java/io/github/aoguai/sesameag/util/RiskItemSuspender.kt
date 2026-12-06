@@ -165,14 +165,15 @@ object RiskItemSuspender {
             }
     }
 
-    /** 把当前屏蔽清单写入只读配置项，供设置页与日志查询。 */
+    /**
+     * 刷新当前屏蔽清单的展示文本。
+     *
+     * [LOCAL FEATURE] 不再写入配置字段 `BaseModel.riskSuspendedItems`，也不再持久化配置：
+     * 屏蔽清单是运行时状态，dashboard 直接从 `lxself-state.json` 读取；设置页通过
+     * [activeItems] 只读展示。这样避免状态污染配置，也避免触发外部镜像。
+     */
     fun refreshSuspendedItemsField(log: Boolean = false): String {
         val text = formatActive()
-        val field = BaseModel.riskSuspendedItems
-        if (field?.value != text) {
-            field?.value = text
-            persistConfig()
-        }
         if (log) Log.record(TAG, "当前风控屏蔽项[$text]")
         return text
     }
@@ -239,10 +240,8 @@ object RiskItemSuspender {
     }
 
     private fun persistConfig() {
-        val userId = currentUserId() ?: return
-        if (!Config.isLoadedFor(userId)) return
-        runCatching { Config.save(userId, true) }
-            .onFailure { Log.printStackTrace(TAG, "保存配置失败", it) }
+        // [LOCAL FEATURE] 已停用：风控屏蔽不再写配置（配置只允许人工修改）。
+        // 保留空实现以兼容可能存在的旧调用点。
     }
 
     /**
@@ -289,8 +288,16 @@ object RiskItemSuspender {
         val updated = records.toMutableMap().apply { put(key, record) }
         saveRecords(updated)
         records = updated
-        field.setConfigValue("false")
-        persistConfig()
+        // [LOCAL FEATURE] 不再写配置：屏蔽改为写入 lxself-state.json，
+        // 设置页的开关始终等于用户自己的选择。
+        runCatching {
+            io.github.aoguai.sesameag.core.state.ItemStateStore.block(
+                key = io.github.aoguai.sesameag.core.catalog.ItemKey(modelCode, fieldCode),
+                untilMs = record.untilMs,
+                reason = code.ifBlank { "suspend" },
+                source = source,
+            )
+        }.onFailure { Log.printStackTrace(TAG, "写入风控屏蔽状态失败", it) }
 
         Log.record(
             TAG,
@@ -298,8 +305,8 @@ object RiskItemSuspender {
         )
         runCatching {
             Notify.sendAlert(
-                "风控项已自动屏蔽",
-                "${field.name} 已关闭，${durationMs / 3_600_000L} 小时后自动恢复",
+                "功能被服务端限制",
+                "${field.name} 已暂停，${durationMs / 3_600_000L} 小时后自动恢复（配置未修改）",
             )
         }
         refreshSuspendedItemsField()
@@ -308,20 +315,19 @@ object RiskItemSuspender {
     }
 
     /**
-     * 运行时二次拦截：即使配置文件被外部改写，屏蔽期内也强制关闭命中的字段。
+     * 旧实现的字段强制关闭逻辑已彻底移除：配置只读，屏蔽只写状态。
      */
     fun enforceForModel(modelCode: String) {
+        // 配置只读：不变更任何字段。实际跳过由 RiskGovernor 在 ModelTask.check() 中判断。
         if (lastSyncAtMs == 0L) restoreExpiredIfNeeded()
-        val now = System.currentTimeMillis()
-        records.values
-            .filter { it.modelCode == modelCode && it.untilMs > now }
-            .forEach { record ->
-                val field = findField(record.modelCode, record.fieldCode) ?: return@forEach
-                if (field.value == true) field.setConfigValue("false")
-            }
     }
 
-    /** 到期恢复原始开关值，并清理过期记录。 */
+    /**
+     * 到期清理屏蔽记录。
+     *
+     * [LOCAL FEATURE] 不再把开关写回 `true`：屏蔽只存在于状态文件里，
+     * 到期只需清状态，用户的配置从未被改动，因此无需“恢复”。
+     */
     fun restoreExpiredIfNeeded() {
         val now = System.currentTimeMillis()
         if (lastSyncAtMs != 0L && now - lastSyncAtMs < SYNC_INTERVAL_MS) return
@@ -334,23 +340,15 @@ object RiskItemSuspender {
             if (record.untilMs > now) active[key] = record else expired.add(record)
         }
 
-        var restored = false
-        expired.forEach { record ->
-            val field = findField(record.modelCode, record.fieldCode) ?: return@forEach
-            // 用户在设置页手动重新开启过，视为已自行处理，不再改写用户配置。
-            if (field.value == false && record.originalValue) {
-                field.setConfigValue("true")
-                restored = true
-                Log.record(TAG, "风控屏蔽到期，已恢复 [${record.modelCode}.${record.fieldCode}]")
-            }
-        }
-        if (restored || expired.isNotEmpty()) {
+        if (expired.isNotEmpty()) {
             saveRecords(active)
             records = active
-            if (restored) persistConfig()
+            expired.forEach { record ->
+                Log.record(TAG, "风控屏蔽到期，解除 [${record.modelCode}.${record.fieldCode}]（配置未改动）")
+            }
         } else {
             records = active
         }
-        refreshSuspendedItemsField(log = restored || expired.isNotEmpty())
+        refreshSuspendedItemsField(log = expired.isNotEmpty())
     }
 }

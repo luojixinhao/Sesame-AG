@@ -53,7 +53,9 @@ import kotlin.math.max
  */
 object StatusExport {
     private const val TAG = "StatusExport"
-    private const val SCHEMA_VERSION = 1
+    // [LOCAL FEATURE] schemaVersion 2：新增 lxself 段（大项/小项全量状态 + 指标）。
+    // 旧字段（taskStats/riskSuspended/dailyActions/metrics）保留一个版本以兼容旧面板。
+    private const val SCHEMA_VERSION = 2
     private const val WRITE_INTERVAL_MS = 15_000L
     // [LOCAL FEATURE] 运行期刷新间隔 60 秒：任务进行中由 task 结果变化即时触发写入，
     // 这个定时刷新只保证 dashboard 的粒度；真正影响 Syncthing 上传的是写入方式（原地覆盖，
@@ -361,7 +363,14 @@ object StatusExport {
                 ),
             "runningTasks" to runningTaskNames(),
             "pausedTasks" to pausedTasks(),
-            // [LOCAL FEATURE] 风控屏蔽列表、record.log 尾部与业务指标
+            // [LOCAL FEATURE] v2：大项/小项全量状态 + 业务指标（供新版 dashboard 直接渲染）
+            "lxself" to runCatching {
+                io.github.aoguai.sesameag.core.state.StatusSnapshot.build(now, activeUserId)
+            }.getOrElse { error ->
+                Log.printStackTrace(TAG, "构建大项/小项快照失败", error)
+                emptyMap<String, Any?>()
+            },
+            // [LOCAL FEATURE] 风控屏蔽列表、record.log 尾部与业务指标（兼容旧面板）
             "riskSuspended" to suspendedItems(),
             "recordLogTail" to recordLogTail(),
             "metrics" to buildMetrics(activeUserId),
@@ -452,18 +461,38 @@ object StatusExport {
 
     private fun suspendedItems(): List<Map<String, Any?>> =
         runCatching {
-            RiskItemSuspender.activeItems()
-                .take(MAX_SUSPENDED_ITEMS)
-                .map { item ->
+            // [LOCAL FEATURE] 优先读新状态文件（lxself-state.json）；旧 RiskItemSuspender
+            // 记录仅作为兼容兜底，保证升级过渡期面板不空窗。
+            val fromState = io.github.aoguai.sesameag.core.state.ItemStateStore.snapshot()
+                .items.values
+                .mapNotNull { record ->
+                    val key = io.github.aoguai.sesameag.core.catalog.ItemKey.parse(record.key) ?: return@mapNotNull null
+                    if (record.blockedUntilMs <= System.currentTimeMillis()) return@mapNotNull null
                     linkedMapOf<String, Any?>(
-                        "model" to item.modelCode,
-                        "field" to item.fieldCode,
-                        "label" to item.label,
-                        "untilMs" to item.untilMs,
-                        "source" to item.source.take(MAX_ERROR_LENGTH),
-                        "detail" to item.detail.take(MAX_ERROR_LENGTH),
+                        "model" to key.model,
+                        "field" to key.field,
+                        "label" to (io.github.aoguai.sesameag.core.catalog.ItemCatalog.item(key)?.name ?: key.toString()),
+                        "untilMs" to record.blockedUntilMs,
+                        "source" to record.blockedSource.take(MAX_ERROR_LENGTH),
+                        "detail" to record.blockReason.take(MAX_ERROR_LENGTH),
                     )
                 }
+            if (fromState.isNotEmpty()) {
+                fromState.take(MAX_SUSPENDED_ITEMS)
+            } else {
+                RiskItemSuspender.activeItems()
+                    .take(MAX_SUSPENDED_ITEMS)
+                    .map { item ->
+                        linkedMapOf<String, Any?>(
+                            "model" to item.modelCode,
+                            "field" to item.fieldCode,
+                            "label" to item.label,
+                            "untilMs" to item.untilMs,
+                            "source" to item.source.take(MAX_ERROR_LENGTH),
+                            "detail" to item.detail.take(MAX_ERROR_LENGTH),
+                        )
+                    }
+            }
         }.getOrDefault(emptyList())
 
     /** 通过模块存储服务读取 record.log 尾部，避免每分钟重复跨进程读取。 */

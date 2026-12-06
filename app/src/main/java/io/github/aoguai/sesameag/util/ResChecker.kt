@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.util
 
+import io.github.aoguai.sesameag.core.catalog.ItemCatalog
+import io.github.aoguai.sesameag.core.guard.ItemContext
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.regex.Pattern
@@ -133,13 +135,22 @@ object ResChecker {
             
             // 特殊情况：如果是"人数过多"或"小鸡睡觉"等系统状态，我们认为这不是一个需要记录的"失败"
             val failureInfo = extractFailureInfo(jo)
-            RpcOfflineRisk.enterOfflineIfNeeded(tag, jo)
+            // [LOCAL FEATURE] 先按调用栈把响应归因到具体小项，再交给风控治理。
+            // 这样 USER_HAS_BEEN_PUNISHED 之类只在文案里出现的惩罚才能落到对的小项上，
+            // 而不是回退到整模块或直接丢弃。
+            val frames = Thread.currentThread().stackTrace
+            val attributedKey = ItemContext.current() ?: ItemCatalog.matchByStack(frames)
+            if (attributedKey != null) {
+                ItemContext.with(attributedKey) { RpcOfflineRisk.enterOfflineIfNeeded(tag, jo) }
+            } else {
+                RpcOfflineRisk.enterOfflineIfNeeded(tag, jo)
+            }
             if (isSilentFailure(failureInfo)) {
                 return false // 返回false，但不打印错误日志
             }
-            
+
             // 获取调用栈信息以确定错误来源
-            val stackTrace = Thread.currentThread().stackTrace
+            val stackTrace = frames
             val callerInfo = getString(stackTrace)
             val key = "$tag|${context.orEmpty().trim()}|${failureInfo.code}"
             val now = System.currentTimeMillis()

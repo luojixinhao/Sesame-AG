@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sesame-AG lxSelf 面板</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e6e8ee;
+    --muted: #98a0b0;
+    --green: #3fb950;
+    --gray: #6e7681;
+    --red: #f85149;
+    --dark-red: #b62324;
+    --orange: #d29922;
+    --blue: #58a6ff;
+    --chip: #222835;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .toolbar {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    margin-bottom: 16px; padding: 12px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px;
+  }
+  .toolbar input[type=file] { color: var(--muted); font-size: 12px; }
+  .btn {
+    background: var(--chip); color: var(--text); border: 1px solid var(--line);
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px;
+  }
+  .btn:hover { border-color: var(--blue); }
+  .drop { border: 1px dashed var(--line); border-radius: 10px; padding: 24px; text-align: center; color: var(--muted); }
+  .drop.over { border-color: var(--blue); color: var(--blue); }
+
+  /* 指标卡 */
+  .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .metric {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .metric .k { color: var(--muted); font-size: 11px; margin-bottom: 6px; }
+  .metric .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .metric .u { color: var(--muted); font-size: 11px; margin-left: 3px; }
+
+  /* 告警条 */
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+  .alert {
+    display: flex; gap: 10px; align-items: flex-start;
+    background: rgba(182, 35, 36, .14); border: 1px solid var(--dark-red);
+    border-left: 4px solid var(--red); border-radius: 8px; padding: 10px 14px;
+  }
+  .alert .icon { color: var(--red); font-weight: 700; }
+  .alert .body { flex: 1; }
+  .alert .title { font-weight: 650; margin-bottom: 2px; }
+  .alert .meta { color: var(--muted); font-size: 12px; }
+  .alert.suggest {
+    background: rgba(210, 153, 34, .12); border-color: #7a5c12; border-left-color: var(--orange);
+  }
+  .alert.suggest .icon { color: var(--orange); }
+
+  /* 大项表 */
+  .major {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    margin-bottom: 10px; overflow: hidden;
+  }
+  .major-head {
+    display: grid; grid-template-columns: 20px 1fr auto; gap: 10px;
+    align-items: center; padding: 12px 14px; cursor: pointer; user-select: none;
+  }
+  .major-head:hover { background: var(--panel-2); }
+  .caret { color: var(--muted); transition: transform .15s; }
+  .major.open .caret { transform: rotate(90deg); }
+  .major-title { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .major-name { font-weight: 600; }
+  .major-code { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; }
+  .tier { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--chip); color: var(--muted); }
+  .tier.P0 { color: #ff7b72; } .tier.P1 { color: #f0883e; }
+  .tier.P2 { color: #d29922; } .tier.P3 { color: #58a6ff; }
+  .tier.P4 { color: #a371f7; } .tier.P5 { color: #6e7681; }
+  .major-stats { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; text-align: right; }
+
+  .badge {
+    display: inline-block; padding: 1px 7px; border-radius: 20px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .badge.完成 { background: rgba(63,185,80,.16); color: var(--green); }
+  .badge.未完成 { background: rgba(110,118,129,.16); color: var(--muted); }
+  .badge.未到期 { background: rgba(110,118,129,.16); color: var(--gray); }
+  .badge.屏蔽 { background: rgba(182,35,36,.22); color: #ff8c86; }
+  .badge.暂停 { background: rgba(210,153,34,.16); color: var(--orange); }
+  .badge.失败 { background: rgba(248,81,73,.16); color: var(--red); }
+  .badge.跳过 { background: rgba(110,118,129,.12); color: var(--gray); }
+  .badge.na { color: var(--gray); }
+
+  .items { display: none; border-top: 1px solid var(--line); }
+  .major.open .items { display: block; }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-weight: 500; color: var(--muted); font-size: 11px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+    position: sticky; top: 0;
+  }
+  td { padding: 7px 10px; border-bottom: 1px solid rgba(42,47,58,.6); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr.item-row:hover { background: var(--panel-2); }
+  .mono { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: var(--muted); }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .err {
+    font-family: ui-monospace, monospace; font-size: 11px; color: #ff9d97;
+    max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  details > summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+  .errs { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .err-line { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+  .err-line .lv { color: var(--red); margin-right: 4px; }
+
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .hint { color: var(--muted); font-size: 12px; margin: 8px 0 16px; }
+</style>
+</head>
+<body>
+  <h1>Sesame-AG · lxSelf 运行面板</h1>
+  <div class="sub">读取 <code>Download/sesame-AG/status/lxself-status-&lt;账号&gt;.json</code>（也兼容旧版 status 文件）</div>
+
+  <div class="toolbar">
+    <input type="file" id="fileInput" accept=".json" />
+    <button class="btn" id="btnReload">重新解析</button>
+    <button class="btn" id="btnExpand">展开全部</button>
+    <button class="btn" id="btnCollapse">收起全部</button>
+    <span class="hint" id="fileInfo"></span>
+  </div>
+
+  <div id="drop" class="drop">把状态 JSON 文件拖到这里，或使用上面的选择按钮</div>
+
+  <div id="root"></div>
+
+<script>
+"use strict";
+
+const STATE_LABELS = new Set(["完成", "未完成", "未到期", "屏蔽", "暂停", "失败", "跳过"]);
+
+const METRIC_LABELS = {
+  "forest.todayObtained": ["森林今日获得", "g"],
+  "forest.todayRobbed":   ["森林今日被收", "g"],
+  "forest.currentEnergy": ["森林当前能量", "g"],
+  "forest.todayCollected":["森林今日收取", "g"],
+  "forest.todayHelped":   ["森林今日帮助", "次"],
+  "forest.todayWatered":  ["森林今日浇水", "g"],
+  "farm.fertilizerBalance": ["肥料余额", ""],
+  "farm.fertilizerGainedToday": ["今日获得肥料", ""],
+  "farm.manureSpreadToday": ["今日施肥", "次"],
+  "farm.familyTodayIntimate": ["家庭今日亲密度", ""],
+  "farm.familyTotalIntimate": ["家庭总亲密度", ""],
+  "member.point": ["会员积分", ""],
+  "member.merchantPoint": ["商家积分", ""],
+  "sesame.grain": ["芝麻粒", ""],
+  "goldenBean.balance": ["金豆", ""],
+  "mybank.welfarePoint": ["网银福利金", ""],
+  "sports.todaySteps": ["今日步数", "步"],
+  "sports.donatedSteps": ["已捐步数", "步"],
+  "stall.coin": ["新村金币", ""],
+  "stall.manure": ["新村肥料", ""],
+  "ocean.cleanToday": ["海洋今日清理", "次"],
+  "ocean.certTotal": ["海洋证书", ""],
+};
+
+// 顶部指标卡只展示常用几项，其余折叠在“全部指标”里
+const PRIMARY_METRICS = [
+  "forest.currentEnergy", "member.merchantPoint", "member.point",
+  "sesame.grain", "goldenBean.balance", "farm.fertilizerBalance", "sports.todaySteps",
+];
+
+let currentData = null;
+const openMajors = new Set();
+
+function fmtTime(ms) {
+  if (!ms || ms <= 0) return "—";
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, "0");
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtDuration(ms) {
+  if (!ms || ms <= 0) return "—";
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60000) return `${(ms/1000).toFixed(1)}s`;
+  return `${(ms/60000).toFixed(1)}m`;
+}
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function badge(state) {
+  const s = STATE_LABELS.has(state) ? state : "";
+  if (!s) return `<span class="badge na">—</span>`;
+  return `<span class="badge ${esc(s)}">${esc(s)}</span>`;
+}
+
+function tierClass(tier) {
+  return tier && /^P[0-5]$/.test(tier) ? tier : "";
+}
+
+/* ---------- 解析入口 ---------- */
+
+function normalize(data) {
+  // 新版：data.lxself.{majors,metrics,risk}
+  // 旧版：无 lxself，只有 taskStats/riskSuspended
+  const core = data.lxself || null;
+  if (core && Array.isArray(core.majors)) return core;
+  return legacyToCore(data);
+}
+
+function legacyToCore(data) {
+  const majors = [];
+  const stats = Array.isArray(data.taskStats) ? data.taskStats : [];
+  stats.forEach(t => {
+    majors.push({
+      code: t.name || "未知",
+      name: t.name || "未知",
+      tier: "",
+      state: Number(t.failed) > 0 ? "失败" : "完成",
+      runCount: Number(t.total) || 0,
+      failCount: Number(t.failed) || 0,
+      riskCount: 0,
+      lastRunAtMs: Number(t.lastAtMs) || 0,
+      lastDoneAtMs: 0,
+      items: [],
+    });
+  });
+  const blocked = Array.isArray(data.riskSuspended) ? data.riskSuspended : [];
+  return {
+    majors,
+    metrics: data.metrics || {},
+    risk: { blocked, blockedCount: blocked.length, moduleHints: {}, rpcBudget: {} },
+  };
+}
+
+/* ---------- 渲染 ---------- */
+
+function renderMetrics(metrics) {
+  if (!metrics || !Object.keys(metrics).length) return "";
+  const flat = {};
+  Object.entries(metrics).forEach(([group, kv]) => {
+    Object.entries(kv || {}).forEach(([k, v]) => { flat[`${group}.${k}`] = v; });
+  });
+
+  const cards = PRIMARY_METRICS
+    .filter(k => flat[k] != null)
+    .map(k => metricCard(k, flat[k]));
+
+  const restKeys = Object.keys(flat).filter(k => !PRIMARY_METRICS.includes(k));
+  const rest = restKeys.length
+    ? `<div class="metric">
+         <div class="k">其他指标</div>
+         <div class="v" style="font-size:12px;font-weight:400;line-height:1.7">
+           ${restKeys.map(k => {
+             const [label, unit] = METRIC_LABELS[k] || [k, ""];
+             return `${esc(label)}：<b>${esc(flat[k])}</b>${unit ? esc(unit) : ""}`;
+           }).join("<br>")}
+         </div>
+       </div>`
+    : "";
+
+  if (!cards.length && !rest) return "";
+  return `<div class="metrics">${cards.join("")}${rest}</div>`;
+}
+
+function metricCard(key, value) {
+  const [label, unit] = METRIC_LABELS[key] || [key, ""];
+  return `<div class="metric">
+    <div class="k">${esc(label)}</div>
+    <div class="v">${esc(value)}${unit ? `<span class="u">${esc(unit)}</span>` : ""}</div>
+  </div>`;
+}
+
+function renderAlerts(risk) {
+  const blocked = (risk && Array.isArray(risk.blocked)) ? risk.blocked : [];
+  const hints = (risk && risk.moduleHints) ? risk.moduleHints : {};
+  const out = [];
+
+  blocked.forEach(b => {
+    const isPause = b.state === "暂停";
+    const days = Number(b.blockDays) || 0;
+    const scope = days > 0 ? `${days} 天` : (b.remainingText || "退避");
+    out.push(`<div class="alert">
+      <div class="icon">⚠</div>
+      <div class="body">
+        <div class="title">${esc(b.name || b.item)} · ${isPause ? "已暂停" : "被服务端限制"} ${esc(scope)}</div>
+        <div class="meta">
+          ${esc(b.item)} ｜ 到期 ${fmtTime(b.blockedUntilMs)}
+          ${b.blockReason ? ` ｜ ${esc(b.blockReason)}` : ""}
+          ${b.blockedSource ? ` ｜ 来源 ${esc(b.blockedSource)}` : ""}
+        </div>
+      </div>
+    </div>`);
+  });
+
+  Object.entries(hints).forEach(([model, hint]) => {
+    out.push(`<div class="alert suggest">
+      <div class="icon">!</div>
+      <div class="body">
+        <div class="title">建议手动关闭「${esc(model)}」</div>
+        <div class="meta">服务端提示：${esc(hint)}（未自动修改配置）</div>
+      </div>
+    </div>`);
+  });
+
+  return out.length ? `<div class="alerts">${out.join("")}</div>` : "";
+}
+
+function renderBudget(risk) {
+  const budget = (risk && risk.rpcBudget) ? risk.rpcBudget : {};
+  const entries = Object.entries(budget).filter(([, v]) => Number(v.budget) > 0);
+  if (!entries.length) return "";
+  const rows = entries
+    .sort((a, b) => (b[1].used / b[1].budget) - (a[1].used / a[1].budget))
+    .map(([model, v]) => {
+      const ratio = Math.min(1, v.used / v.budget);
+      const color = ratio >= 1 ? "var(--red)" : ratio >= 0.9 ? "var(--orange)" : "var(--green)";
+      return `<tr>
+        <td class="mono">${esc(model)}</td>
+        <td class="num">${esc(v.used)} / ${esc(v.budget)}</td>
+        <td style="width:40%">
+          <div style="height:6px;background:var(--chip);border-radius:3px;overflow:hidden">
+            <div style="height:100%;width:${(ratio*100).toFixed(1)}%;background:${color}"></div>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+  return `<details class="major" style="padding:0">
+    <summary style="padding:10px 14px">今日 RPC 预算（点击展开）</summary>
+    <table><tbody>${rows}</tbody></table>
+  </details>`;
+}
+
+function renderMajor(major) {
+  const open = openMajors.has(major.code);
+  const items = Array.isArray(major.items) ? major.items : [];
+  const switchItems = items.filter(i => i.kind === "SWITCH");
+  const paramItems = items.filter(i => i.kind !== "SWITCH");
+
+  const head = `<div class="major-head" data-major="${esc(major.code)}">
+    <span class="caret">▶</span>
+    <div class="major-title">
+      <span class="major-name">${esc(major.name || major.code)}</span>
+      <span class="major-code">${esc(major.code)}</span>
+      <span class="tier ${tierClass(major.tier)}">${esc(major.tier || "")}</span>
+      ${badge(major.state)}
+    </div>
+    <div class="major-stats">
+      次数 ${esc(major.runCount || 0)} ｜ 失败 ${esc(major.failCount || 0)} ｜ 风控 ${esc(major.riskCount || 0)}
+      ${major.lastRunAtMs ? `<br>上次 ${fmtTime(major.lastRunAtMs)}` : ""}
+    </div>
+  </div>`;
+
+  const rows = switchItems.map(renderItemRow).join("");
+  const paramRows = paramItems.map(renderItemRow).join("");
+
+  const body = `<div class="items">
+    <table>
+      <thead><tr>
+        <th>小项</th><th>状态</th><th class="num">次数</th><th class="num">失败</th>
+        <th class="num">风控</th><th>上次执行</th><th>耗时</th><th>最近异常</th>
+      </tr></thead>
+      <tbody>
+        ${rows}
+        ${paramRows ? `<tr><td colspan="8" style="color:var(--muted);font-size:11px;padding-top:12px">参数项（不参与统计）</td></tr>${paramRows}` : ""}
+      </tbody>
+    </table>
+  </div>`;
+
+  return `<div class="major ${open ? "open" : ""}" data-code="${esc(major.code)}">${head}${body}</div>`;
+}
+
+function renderItemRow(item) {
+  const errs = Array.isArray(item.errors) ? item.errors : [];
+  const errCell = errs.length
+    ? `<details>
+         <summary>${errs.length} 条</summary>
+         <div class="errs">
+           ${errs.map(e => `<div class="err-line">
+             <span class="lv">${esc(e.level || "")}</span>
+             ${esc(e.code || "")} ${esc((e.message || "").slice(0, 120))}
+             <span style="color:var(--gray)">${fmtTime(e.atMs)}</span>
+           </div>`).join("")}
+         </div>
+       </details>`
+    : `<span class="mono">—</span>`;
+
+  const badgeExtra = item.state === "屏蔽" && item.blockDays
+    ? `<span class="mono"> ${esc(item.blockDays)}天</span>`
+    : (item.state === "未到期" && item.remainingText === "" && item.intervalMs
+        ? `<span class="mono"> ${fmtDuration(item.intervalMs)}</span>` : "");
+
+  return `<tr class="item-row">
+    <td>
+      <div>${esc(item.name)}</div>
+      <div class="mono">${esc(item.key)}</div>
+    </td>
+    <td>${badge(item.state)}${badgeExtra}</td>
+    <td class="num mono">${esc(item.runCount || 0)}</td>
+    <td class="num mono">${esc(item.failCount || 0)}</td>
+    <td class="num mono">${esc(item.riskCount || 0)}</td>
+    <td class="mono">${fmtTime(item.lastRunAtMs)}</td>
+    <td class="mono">${fmtDuration(item.lastDurationMs)}</td>
+    <td>${errCell}</td>
+  </tr>`;
+}
+
+function render(data) {
+  const core = normalize(data);
+  const majors = Array.isArray(core.majors) ? core.majors : [];
+  const root = document.getElementById("root");
+
+  if (!majors.length && !core.metrics) {
+    root.innerHTML = `<div class="empty">文件里没有可展示的大项数据。请确认选择的是 status 导出文件。</div>`;
+    return;
+  }
+
+  root.innerHTML = [
+    renderAlerts(core.risk),
+    renderMetrics(core.metrics),
+    majors.map(renderMajor).join("") || `<div class="empty">暂无大项数据</div>`,
+    renderBudget(core.risk),
+  ].join("");
+}
+
+/* ---------- 事件 ---------- */
+
+document.getElementById("root").addEventListener("click", ev => {
+  const head = ev.target.closest(".major-head");
+  if (!head) return;
+  const code = head.getAttribute("data-major");
+  const box = head.parentElement;
+  if (!code) return;
+  if (openMajors.has(code)) { openMajors.delete(code); box.classList.remove("open"); }
+  else { openMajors.add(code); box.classList.add("open"); }
+});
+
+document.getElementById("btnExpand").addEventListener("click", () => {
+  document.querySelectorAll(".major[data-code]").forEach(el => {
+    openMajors.add(el.getAttribute("data-code"));
+    el.classList.add("open");
+  });
+});
+
+document.getElementById("btnCollapse").addEventListener("click", () => {
+  document.querySelectorAll(".major[data-code]").forEach(el => {
+    openMajors.delete(el.getAttribute("data-code"));
+    el.classList.remove("open");
+  });
+});
+
+document.getElementById("btnReload").addEventListener("click", () => {
+  if (currentData) render(currentData);
+});
+
+function loadText(text, name) {
+  try {
+    const data = JSON.parse(text);
+    currentData = data;
+    document.getElementById("fileInfo").textContent =
+      `${name} ｜ 更新 ${data.updatedAtText || fmtTime(data.updatedAt)} ｜ 版本 ${data.appVersion || "?"}`;
+    render(data);
+  } catch (e) {
+    document.getElementById("root").innerHTML =
+      `<div class="empty">解析失败：${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("fileInput").addEventListener("change", ev => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  f.text().then(t => loadText(t, f.name));
+});
+
+const drop = document.getElementById("drop");
+["dragenter", "dragover"].forEach(t =>
+  drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(t =>
+  drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  f.text().then(t => loadText(t, f.name));
+});
+</script>
+</body>
+</html>

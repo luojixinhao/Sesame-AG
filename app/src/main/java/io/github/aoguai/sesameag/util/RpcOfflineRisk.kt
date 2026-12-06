@@ -1,5 +1,8 @@
 package io.github.aoguai.sesameag.util
 
+import io.github.aoguai.sesameag.core.guard.RiskGovernor
+import io.github.aoguai.sesameag.core.guard.RiskLevel
+import io.github.aoguai.sesameag.core.guard.RiskSignal
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import org.json.JSONObject
 
@@ -23,6 +26,20 @@ object RpcOfflineRisk {
         listOf("访问受限", "訪問受限", "访问被拒绝", "訪問被拒絕")
 
     private val riskKeywords = verificationKeywords + hardBlockKeywords + listOf("访问异常", "訪問異常")
+
+    /**
+     * [LOCAL FEATURE] 允许进入“风控风险”判定的级别。
+     *
+     * 故意排除 [RiskLevel.DAILY_LIMIT]：它靠“已领取/已完成”等关键词识别，
+     * 那是正常业务终态，若算作风控会让大量普通失败被当成风控处理。
+     */
+    private val RISK_LEVELS_FOR_OFFLINE_GATE = setOf(
+        RiskLevel.PUNISH,
+        RiskLevel.VERIFY,
+        RiskLevel.HARD_BLOCK,
+        RiskLevel.FREQUENCY,
+        RiskLevel.OFFLINE,
+    )
 
     /** 只用于本次真实响应；I07 的历史源错误不能归因到当前 RPC。 */
     fun isHardBlocked(jsonObject: JSONObject): Boolean {
@@ -51,6 +68,14 @@ object RpcOfflineRisk {
             return false
         }
         if (directRiskCodes.contains(normalizedCode)) {
+            return true
+        }
+        // [LOCAL FEATURE] 惩罚/频控也走治理入口，否则 USER_HAS_BEEN_PUNISHED 这类
+        // 明确的风控码完全进不来（旧实现只认 1009 与验证/硬阻断关键词）。
+        // 注意：额度类（DAILY_LIMIT）关键词含“已领取/已完成”，属于正常业务终态，
+        // 不能算进这里，否则会把普通失败误报成风控并中断流程。
+        val verdict = RiskSignal.classify(normalizedCode, normalizedMessage)
+        if (verdict.level in RISK_LEVELS_FOR_OFFLINE_GATE) {
             return true
         }
         return hasRiskKeyword(normalizedMessage)
@@ -88,9 +113,15 @@ object RpcOfflineRisk {
         if (!isOfflineRisk(code, message)) {
             return false
         }
-        // [LOCAL FEATURE] 风控命中时自动屏蔽触发的配置小项（由来源字符串归因）。
-        runCatching { RiskItemSuspender.onRiskDetected(source, code, message) }
-            .onFailure { Log.printStackTrace(TAG, "自动屏蔽风控项失败", it) }
+        // [LOCAL FEATURE] 新治理：分级判定 + 按文案定时长 + 只写状态（配置不动）。
+        // 旧 RiskItemSuspender 会关闭配置小项，与“配置只能人工修改”冲突，这里改为状态屏蔽。
+        val verdict = runCatching { RiskGovernor.onSignal(source, code, message) }
+            .onFailure { Log.printStackTrace(TAG, "风控治理失败", it) }
+            .getOrNull()
+        if (verdict == null || !verdict.needsGlobalOffline) {
+            // 惩罚/频控不需要全局离线；已经由 RiskGovernor 落到状态里。
+            return true
+        }
         if (!ApplicationHookConstants.isOffline()) {
             val detail = buildDetail(source, code, message)
             // 风控/验证(含滑块)命中时显式落错误日志，保留触发响应的原始线索，

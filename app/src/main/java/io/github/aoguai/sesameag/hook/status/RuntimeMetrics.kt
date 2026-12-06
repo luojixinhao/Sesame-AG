@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.hook.status
 
 import io.github.aoguai.sesameag.hook.server.ServerCommon
 import io.github.aoguai.sesameag.util.Files
+import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.TimeUtil
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -71,6 +72,31 @@ object RuntimeMetrics {
         ensureLoaded()
         val next = state.updateAndGet { current -> block(normalized(current)) }
         persist(next)
+        mirrorToMetricStore(next)
+    }
+
+    /**
+     * [LOCAL FEATURE] 同步到按账号隔离的 [io.github.aoguai.sesameag.core.state.MetricStore]。
+     *
+     * 旧实现落盘在全局 `runtime-metrics.json`，多账号会互相覆盖；新面板统一读
+     * `lxself-metrics.json`，这里做一次镜像，保证两套读取口径一致。
+     */
+    private fun mirrorToMetricStore(current: State) {
+        runCatching {
+            val Keys = io.github.aoguai.sesameag.core.state.MetricStore.Keys
+            val store = io.github.aoguai.sesameag.core.state.MetricStore
+            store.put(Keys.FOREST_TODAY_OBTAINED, current.forestTodayObtained)
+            store.put(Keys.FOREST_TODAY_ROBBED, current.forestTodayRobbed)
+            store.put(Keys.FOREST_CURRENT_ENERGY, current.forestCurrentEnergy)
+            store.put(Keys.FARM_FERTILIZER_BALANCE, current.orchardFertilizerBalance)
+            store.put(Keys.FARM_FERTILIZER_GAINED_TODAY, current.fertilizerGainedToday)
+            store.put(Keys.FARM_FAMILY_TODAY_INTIMATE, current.familyTodayIntimate)
+            store.put(Keys.FARM_FAMILY_TOTAL_INTIMATE, current.familyTotalIntimate)
+            store.put(Keys.MEMBER_POINT, current.memberPointBalance)
+            store.put(Keys.MEMBER_MERCHANT_POINT, current.merchantPointBalance)
+            store.put(Keys.SESAME_GRAIN, current.sesameGrainBalance)
+            store.put(Keys.GOLDEN_BEAN, current.goldenBeanBalance)
+        }.onFailure { Log.printStackTrace("RuntimeMetrics", "同步指标到 MetricStore 失败", it) }
     }
 
     fun updateForest(

@@ -1,0 +1,467 @@
+# 大项 / 小项清单（lxSelf）
+
+> 本文档由 `ItemPolicies` 与各模块 `getFields()` 对齐维护。
+> 类型：`B`=开关小项（参与统计与风控屏蔽）｜`P`=参数（不参与统计）｜`G`=大项总开关。
+> 默认值：新配置首次生成时按下表应用；已存在的配置不会被覆盖。
+
+## 一、大项与执行波次
+
+波次越小越先执行；`parallel=true` 的组内可同波并发，其余串行（默认并发数 = 1）。
+
+| 波次 | 大项代码 | 名称 | 依赖 | 并发组 | 可并行 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | `AntSports` | 运动 | — | `pre` | 否 |
+| 0 | `YouthPrivilege` | 青春特权 | AntSports | `pre` | 否 |
+| 1 | `AntForest` | 蚂蚁森林 | YouthPrivilege | `forest` | 否 |
+| 1 | `AntForestPatrol` | 保护地巡护 | AntSports, AntForest | `forest` | 否 |
+| 1 | `AntOcean` | 神奇海洋 | AntForestPatrol | `forest` | 否 |
+| 1 | `AntCooperate` | 合种 | AntForest | `forest` | 否 |
+| 1 | `EcoProtection` | 古树保护 | AntForest | `forest` | 否 |
+| 1 | `Reserve` | 保护地 | AntForest | `forest` | 否 |
+| 2 | `AntOrchard` | 农场 | AntForest | `consume` | 否 |
+| 2 | `AntFarm` | 蚂蚁庄园 | AntOrchard | `consume` | 否 |
+| 2 | `AntMember` | 会员 | AntFarm | `consume` | 否 |
+| 2 | `AntDodo` | 神奇物种 | AntForest, AntMember | `consume` | 否 |
+| 2 | `AntSesameCredit` | 芝麻信用 | AntMember | `consume` | 否 |
+| 2 | `GoldenBeanTreasure` | 金豆夺宝 | AntOrchard, AntSesameCredit | `consume` | 否 |
+| 3 | `AntStall` | 蚂蚁新村 | AntForest | `tail` | **是** |
+| 3 | `GreenFinance` | 绿色经营 | — | `tail` | **是** |
+| 3 | `MyBankWelfare` | 网商福利金 | — | `tail` | **是** |
+| 4 | `ManualTaskModel` | 手动任务 | — | `manual` | 否 |
+| 4 | `AnswerAI` | AI 答题 | — | `manual` | 否 |
+
+## 二、小项清单
+
+### 1. 基础 `BaseModel`（配置容器）
+
+| 小项 | 名称 | 类型 | 默认 |
+| --- | --- | --- | --- |
+| `enable` | 启用模块 | G | 开 |
+| `stayAwake` | 保持唤醒 | B | 开 |
+| `manualTriggerAutoSchedule` | 手动触发目标应用运行 | B | 关 |
+| `checkInterval` | 执行间隔(分钟) | P | 50 |
+| `offlineCooldown` | 离线冷却(分钟,0=随间隔) | P | 0 |
+| `riskItemSuspendEnabled` | 风控项自动屏蔽 | B | 开 |
+| `riskItemSuspendHours` | 风控屏蔽时长(小时) | P | 24 |
+| `taskExecutionRounds` | 任务执行轮数 | P | 1 |
+| `taskMaxConcurrency` | 任务并发数 | P | 1 |
+| `taskOrderMode` | 模块执行顺序 | P | 默认排序 |
+| `taskOrderPriority` | 模块顺序 | P | — |
+| `taskTimeout` | 连续无活动超时(分钟) | P | 10 |
+| `modelSleepTime` | 模块休眠时间 | P | 关 |
+| `execAtTimeList` | 定时执行 | P | -1 |
+| `wakenAtTimeList` | 定时唤醒 | P | -1 |
+| `allowPersistentForegroundLaunch` | 允许前台拉起 | B | 关 |
+| `bootLaunchTargetApp` | 开机自动拉起 | B | 开 |
+| `onceDailyActionShortCircuit` | 每日单次当天跳过 | B | 开 |
+| `energyTime` | 只收能量时间 | P | -1 |
+| `timedTaskModel` | 辅助等待模式 | P | 系统计时 |
+| `timeoutRestart` | 超时重启 | B | 关 |
+| `waitWhenException` | 异常等待时间(分钟) | P | 60 |
+| `exceptionPauseThreshold` | 连续失败挂起阈值 | P | 3 |
+| `errNotify` | 异常通知 | B | 关 |
+| `setMaxErrorCount` | 异常次数阈值 | P | 8 |
+| `customRpcScheduleEnable` | 自定义RPC定时执行 | B | 关 |
+| `debugMode` | 开启RPC抓包 | B | 关 |
+| `externalConfigWatchEnabled` | 外部配置自动载入 | B | 开 |
+| `logTotalSizeCapMb` | 日志容量上限(MB) | P | 256 |
+| `sendHookData` | Hook数据转发 | B | 关 |
+| `sendHookDataUrl` | 转发地址 | P | — |
+| `batteryPerm` | 检查电池优化豁免 | B | 关 |
+| `recordLog` | 记录record日志 | B | 开 |
+| `runtimeLog` | 记录runtime日志 | B | 关 |
+| `showToast` | 气泡提示 | B | 关 |
+| `enableOnGoing` | 通知不可左滑 | B | 关 |
+| `languageSimplifiedChinese` | 只显示中文 | B | 关 |
+| `toastPerfix` | 气泡前缀 | P | — |
+| `defaultCityCode` | 默认城市代码 | P | — |
+
+> 已移除 `riskSuspendedItems`：屏蔽清单是运行时状态，见第三节。
+
+### 2. 蚂蚁森林 `AntForest`
+
+| 小项 | 名称 | 类型 | 档位 |
+| --- | --- | --- | --- |
+| `collectEnergy` | 收集能量 | B | 每日一次性 |
+| `batchRobEnergy` | 一键收取 | B | 每日一次性 |
+| `takeLookEnergy` | 找能量 | B | 常规 |
+| `pkEnergy` | 能量PK榜 | B | 常规 |
+| `energyPvpChallenge` | 能量挑战赛 | B | 常规 |
+| `energyPvpQuiz` | 能量挑战赛竞猜 | B | 常规 |
+| `whackMoleMode` | 6秒拼手速 | P | — |
+| `whackMoleTime` | 拼手速执行时间 | P | — |
+| `energyRain` | 能量雨 | B | 常规（时间窗） |
+| `energyRainTime` | 能量雨执行时间 | P | — |
+| `CollectSelfEnergyType` | 自家能量策略 | P | — |
+| `CollectSelfEnergyThreshold` | 自家能量阈值 | P | — |
+| `robExpandCardLimt` | N倍卡领取阈值 | P | — |
+| `CollectBombEnergyLimit` | 炸弹卡收取阈值 | P | — |
+| `dontCollectList` | 不收好友列表 | P | — |
+| `giveEnergyRainList` | 能量雨赠送好友 | P | — |
+| `energyRainChance` | 能量雨机会道具 | B | 常规 |
+| `collectWateringBubble` | 浇水金球 | B | 常规 |
+| `doubleCard` | 双击卡消耗类型 | P | — |
+| `doubleCountLimit` | 双击卡使用次数 | P | — |
+| `doubleCardTime` | 双击卡使用时间 | P | — |
+| `bubbleBoostCard` | 时光加速器 | P | — |
+| `bubbleBoostTime` | 加速器时间 | P | — |
+| `shieldCard` | 能量保护罩 | P | — |
+| `shieldCardConstant` | 保护罩自动兑换 | B | 常规 |
+| `shieldRenewThresholdHours` | 保护罩续用阈值 | P | — |
+| `robExpandCard` | 收好友N倍卡 | P | — |
+| `robExpandCardGoal` | N倍卡使用目标 | P | — |
+| `robExpandCardDowngrade` | N倍卡降倍限制 | P | — |
+| `robExpandCardTime` | N倍卡时间 | P | — |
+| `stealthCard` | 隐身卡 | P | — |
+| `stealthCardConstant` | 隐身卡自动兑换 | B | 常规 |
+| `wateringEnabled` | 浇水 | B | 次数型 |
+| `waterFriendEnergyFirst` | 浇水先于收能量 | B | 常规 |
+| `waterFriendList` | 浇水好友与次数 | P | — |
+| `waterFriendCount` | 单次浇水克数 | P | — |
+| `vitalityExchange` | 活力值兑换 | B | 次数型 |
+| `continuousCarbonOffset` | 连续减碳证书 | B | 每日一次性 |
+| `receiveForestTaskAward` | 森林任务 | B | 常规 |
+| `forestChouChouLe` | 森林寻宝 | B | 次数型 |
+| `forestCharityWater` | 公益林浇水 | B | 次数型 |
+| `forestDailyDress` | 每日换装 | B | 每日一次性 |
+| `forestRead` | 无纸阅读 | B | 每日一次性 |
+| `collectGiftBox` | 种树礼盒 | B | 每日一次性 |
+| `medicalHealth` | 健康医疗 | B | 常规 |
+| `forestMarket` | 森林集市 | B | 每日一次性 |
+| `greenRent` | 绿色租赁 | B | 常规 |
+| `ecoLife` | 绿色行动 | B | 每日一次性 |
+| `ecoLifeOpen` | 绿色行动自动开通 | B | 每日一次性 |
+| `balanceNetworkDelay` | 平衡网络延迟 | B | 常规 |
+| `showBagList` | 显示背包内容 | B | 常规 |
+| `friendProcessConcurrency` | 好友处理并发数 | P | 默认 1 |
+| `tryCount` | 尝试收取次数 | P | 默认 1 |
+| `retryInterval` | 重试间隔(ms) | P | 默认 1500 |
+
+### 3. 保护地巡护 `AntForestPatrol`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `monopolyPatrol` | 新版巡护 | B |
+| `monopolyTasks` | 新版巡护自动任务 | B |
+| `legacyPatrol` | 旧版巡护 | B |
+| `combineAnimalPiece` | 合成动物碎片 | B |
+| `collectAnimalEnergy` | 动物伙伴领取能量 | B |
+| `dispatchAnimal` | 动物伙伴自动派遣 | B |
+| `dispatchPriority` | 派遣优先级 | P |
+| `dispatchStrategy` | 派遣策略 | P |
+| `exchangeCertificate` | 自动兑换保护证书 | B |
+| `earlyExchangeCertificate` | 提前兑换保护证书 | B |
+| `certificateEnergyReserve` | 兑换后保留能量 | P |
+| `autoSwitchMap` | 满星后切换地图 | B |
+
+### 4. 农场 `AntOrchard`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `plantMode` | 种植模式 | P |
+| `orchardAutoPlant` | 自动播种 | B |
+| `orchardGrownRecords` | 查询种成记录 | B |
+| `executeInterval` | 操作间隔(ms) | P |
+| `receiveSevenDayGift` | 七日礼包 | B |
+| `receiveOrchardTaskAward` | 农场任务领奖 | B |
+| `orchardChouChouLe` | 抽抽乐 | B |
+| `orchardSpreadManureCount` | 每日施肥次数 | P |
+| `orchardSpreadManureCountYeb` | 摇钱树施肥次数 | P |
+| `assistFriendList` | 助力好友列表 | P |
+
+### 5. 蚂蚁庄园 `AntFarm`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `feedAnimal` | 喂小鸡 | B |
+| `harvestProduce` | 收获爱心鸡蛋 | B |
+| `doFarmTask` | 饲料任务 | B |
+| `kitchen` | 小鸡厨房 | B |
+| `aiKitchen` | 小鸡大厨 | B |
+| `recordFarmGame` | 小游戏改分 | B |
+| `enableChouchoule` | 装扮抽抽乐 | B |
+| `enableDdrawGameCenterAward` | 小鸡乐园开宝箱 | B |
+| `diaryTietze` | 小鸡日记贴贴 | B |
+| `listOrnaments` | 每日换装 | B |
+| `useFullRewardTool` | 道具满时自动领奖 | B |
+| `useBigEaterTool` | 加饭卡 | B |
+| `useAccelerateTool` | 加速卡 | B |
+| `useSpecialFood` | 特殊食品 | B |
+| `useNewEggCard` | 新蛋卡 | B |
+| `useFenceTool` | 篱笆卡 | B |
+| `useDollTool` | 数字公仔补签卡 | B |
+| `hireAnimal` | 雇佣小鸡 | B |
+| `sendBackAnimal` | 遣返 | B |
+| `rewardFriend` | 打赏好友 | B |
+| `getFeed` | 一起拿饲料 | B |
+| `acceptGift` | 好友麦子收取 | B |
+| `visitAnimal` | 到访小鸡送礼 | B |
+| `notifyFriend` | 通知赶鸡 | B |
+| `family` | 家庭 | B |
+| `donation` | 每日捐蛋 | B |
+| `loveChickenGathering` | 爱心鸡结号 | B |
+| `loveChickenAnytimeCheck` | 稳定模式评估 | B |
+| `loveChickenTrySpecialFood` | 蛋不足用特殊食品 | B |
+| `autoExchange` | 装扮最优兑换 | B |
+| `paradiseCoinExchangeBenefit` | 小鸡乐园兑换权益 | B |
+| `queryOrnamentMall` | 装扮商城 | B |
+
+### 6. 运动 `AntSports`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `walk` | 行走路线 | B |
+| `walkCustomPath` | 自定义路线 | B |
+| `walkThemeLoop` | 主题循环 | B |
+| `walkRouteLoop` | 路线循环 | B |
+| `walkReviveSteps` | 复活步数 | B |
+| `walkReviveTask` | 复活任务 | B |
+| `sportsTasks` | 运动任务 | B |
+| `sportsEnergyBubble` | 运动球 | B |
+| `sportsEnergyExchange` | 能量兑换 | B |
+| `receiveCoinAsset` | 能量气球 | B |
+| `threeHoursDonate` | 健康能量捐赠 | B |
+| `threeHoursVote` | 今日热议投票 | B |
+| `threeHoursWish` | 心愿助力 | B |
+| `threeHoursSteps` | 人人3小时捐步 | B |
+| `neverlandTask` | 健康岛任务 | B |
+| `neverlandGrid` | 自动走路建造 | B |
+| `neverlandAutoReward` | 自动领奖 | B |
+| `neverlandPreferMedal` | 优先奖牌 | B |
+| `battleForFriends` | 抢好友 | B |
+| `battleAutoUnlockRoom` | 自动解锁场地 | B |
+| `trainFriend` | 训练好友 | B |
+| `tiyubiz` | 文体中心 | B |
+| `syncStepCount` | 自定义步数 | P |
+| `earliestSyncStepTime` | 最早同步时间 | P |
+| `minExchangeCount` | 旧版捐步最小步数 | P |
+
+### 7. 会员 `AntMember`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `memberSign` | 会员积分签到 | B |
+| `memberTask` | 会员积分任务 | B |
+| `memberSignPageTask` | 签到页任务 | B |
+| `memberSignInAdTask` | 签到广告任务 | B |
+| `yebExpGold` | 余额宝体验金 | B |
+| `memberPointExchangeBenefit` | 兑换权益 | B |
+| `collectInsuredGold` | 蚂蚁保保障金 | B |
+| `enableGoldTicket` | 黄金票签到与收取 | B |
+| `enableGoldTicketConsume` | 黄金票提取/兑换 | B |
+| `enableGameCenter` | 游戏中心签到 | B |
+| `expressWelfare` | 我的快递福利任务 | B |
+| `merchantSign` | 商家服务签到 | B |
+| `merchantKmdk` | 商家开门打卡 | B |
+| `merchantMoreTask` | 商家积分任务 | B |
+| `beanSignIn` | 安心豆签到 | B |
+| `beanExchangeRight` | 安心豆兑换权益 | B |
+| `beanDrawPrize` | 安心豆抽奖 | B |
+| `CollectStickers` | 账单贴纸 | B |
+| `billBlockWorld` | 账单拼贴世界 | B |
+
+### 8. 芝麻信用 `AntSesameCredit`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `sesameTask` | 信用任务 | B |
+| `sesameSplitActivity` | 瓜分活动报名 | B |
+| `sesameAchievements` | 成就馆领取 | B |
+| `collectSesame` | 芝麻粒领取 | B |
+| `collectSesameWithOneClick` | 芝麻粒一键收取 | B |
+| `sesameGrainExchange` | 芝麻粒兑换道具 | B |
+| `sesameGrainExchangeList` | 兑换列表 | P |
+| `sesameAlchemy` | 芝麻炼金 | B |
+| `sesameAlchemyConsume` | 炼金消耗芝麻粒 | B |
+| `sesameAlchemyIgnoreStamina` | 体力不足继续 | B |
+| `enableZhimaTree` | 芝麻树 | B |
+
+### 9. 金豆夺宝 `GoldenBeanTreasure`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `executeInterval` | 操作间隔(ms) | P |
+| `goldenBeanTreasure` | 签到/求签/任务/矿工/乐园 | B |
+| `goldenBeanManureExchangeDailyReserveAmount` | 肥料换豆额度 | P |
+| `goldenBeanManureRemainingAmount` | 换豆后保留肥料 | P |
+| `goldenBeanSesameExchangeDailyBeanAmount` | 芝麻粒换豆额度 | P |
+| `goldenBeanMallExchange` | 金豆商城兑换 | B |
+| `goldenBeanMallExchangeList` | 商城商品与次数 | P |
+
+### 10. 蚂蚁新村 `AntStall`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `stallAutoOpen` | 摆摊 | B |
+| `stallOpenType` | 摆摊动作 | P |
+| `stallOpenList` | 摆摊好友列表 | P |
+| `stallAutoClose` | 收摊 | B |
+| `stallSelfOpenTime` | 摆摊时长(分钟) | P |
+| `stallAutoTicket` | 贴罚单 | B |
+| `stallTicketType` | 罚单动作 | P |
+| `stallTicketList` | 罚单好友列表 | P |
+| `stallThrowManure` | 丢肥料 | B |
+| `stallThrowManureType` | 丢肥料动作 | P |
+| `stallThrowManureList` | 丢肥料好友列表 | P |
+| `stallInviteShop` | 邀请摆摊 | B |
+| `stallInviteShopType` | 邀请动作 | P |
+| `stallInviteShopList` | 邀请好友列表 | P |
+| `stallAllowOpenReject` | 请走小摊 | B |
+| `stallAllowOpenTime` | 允许摆摊时长(分钟) | P |
+| `stallWhiteList` | 请走白名单 | P |
+| `stallBlackList` | 请走黑名单 | P |
+| `stallAutoTask` | 新村任务 | B |
+| `stallReceiveAward` | 新村任务领奖 | B |
+| `stallDonate` | 公益捐赠 | B |
+| `roadmap` | 新村进度下一村 | B |
+| `stallInviteRegister` | 邀请好友开通 | B |
+| `stallInviteRegisterList` | 邀请好友列表 | P |
+| `stallAssistFriend` | 好友助力 | B |
+| `assistFriendList` | 助力好友列表 | P |
+
+### 11. 神奇海洋 `AntOcean`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `dailyOceanTask` | 海洋任务 | B |
+| `cleanOcean` | 清理 | B |
+| `cleanOceanType` | 清理动作 | P |
+| `cleanOceanList` | 清理好友列表 | P |
+| `cleanOceanFriend` | 帮助好友 | B |
+| `exchangeProp` | 万能拼图制作 | B |
+| `usePropByType` | 万能拼图使用 | B |
+| `userprotectType` | 生态保护范围 | P |
+| `protectOceanList` | 生态保护列表 | P |
+| `PDL_task` | 潘多拉任务 | B |
+| `aiFishEnable` | 海洋摸鱼 | B |
+| `aiFishAutoTask` | 摸鱼自动做任务 | B |
+| `aiFishExchangeCertificate` | 摸鱼兑换科学证书 | B |
+
+### 12. 神奇物种 `AntDodo`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `collectToFriend` | 帮抽卡 | B |
+| `collectToFriendType` | 帮抽卡动作 | P |
+| `collectToFriendList` | 帮抽卡好友列表 | P |
+| `sendFriendCard` | 赠送卡片好友列表 | P |
+| `useProp` | 道具使用全部 | B |
+| `usePropCollectTimes7Days` | 抽卡道具 | B |
+| `usePropCollectHistoryAnimal7Days` | 抽历史卡道具 | B |
+| `usePropCollectToFriendTimes7Days` | 抽好友卡道具 | B |
+| `scratchCard` | 自动刮卡 | B |
+| `autoGenerateBook` | 图鉴勋章自动合成 | B |
+
+### 13. 青春特权 `YouthPrivilege`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `youthPrivilegeCheckIn` | 签到青春豆 | B |
+| `youthPrivilegeForestProps` | 森林道具 | B |
+| `youthPrivilegeTasks` | 青春任务 | B |
+| `youthPrivilegeMultiDraws` | 青春豆十连抽 | B |
+
+### 14. 合种 `AntCooperate`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `cooperateWater` | 合种浇水 | B |
+| `cooperateWaterList` | 合种浇水列表 | P |
+| `cooperateWaterTotalLimitList` | 累计浇水上限 | P |
+| `cooperateSendCooperateBeckon` | 召唤队友浇水 | B |
+| `loveCooperateWater` | 真爱合种浇水 | B |
+| `loveCooperateWaterNum` | 真爱每日浇水总量 | P |
+| `teamCooperateWaterNum` | 组队每日浇水总量 | P |
+| `teamCooperateWaterTotalLimit` | 组队累计上限 | P |
+
+### 15. 绿色经营 `GreenFinance`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `greenFinanceLsxd` | 绿色行动打卡 | B |
+| `greenFinanceLscg` | 绿色采购打卡 | B |
+| `greenFinanceLsbg` | 绿色办公打卡 | B |
+| `greenFinanceWdxd` | 绿色销售打卡 | B |
+| `greenFinanceLswl` | 绿色物流打卡 | B |
+| `greenFinancePointFriend` | 好友金币收取 | B |
+| `greenFinanceDonation` | 捐助快过期金币 | B |
+
+### 16. 网商福利金 `MyBankWelfare`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `myBankWelfareTask` | 福利金任务 | B |
+| `myBankWelfareSign` | 福利金签到 | B |
+| `myBankWelfareExchange` | 兑换权益 | B |
+| `myBankWelfareExchangeList` | 兑换列表 | P |
+
+### 17. 古树保护 `EcoProtection`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `ancientTreeOnlyWeek` | 仅周一三五 | B |
+| `ancientTreeCityCodeList` | 城市区划 | P |
+| `marathonEnergyLimit` | 马拉松能量上限(g) | P |
+
+### 18. 保护地 `Reserve`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `reserveList` | 每日申请次数 | P |
+| `certificateTargets` | 证书持有目标 | P |
+| `reserveEnergy` | 保留能量(g) | P |
+
+### 19. 手动任务 `ManualTaskModel`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `forestWhackMole` | 6秒拼手速 | B |
+| `forestEnergyRain` | 能量雨 | B |
+| `exchangeEnergyRainCard` | 能量雨机会道具 | B |
+| `farmSendBackAnimal` | 遣返小鸡 | B |
+| `farmGameLogic` | 游戏改分 | B |
+| `farmChouChouLe` | 装扮抽抽乐 | B |
+
+### 20. AI 答题 `AnswerAI`
+
+| 小项 | 名称 | 类型 |
+| --- | --- | --- |
+| `aiApiKey` | AI服务 API Key | P |
+| `aiBaseUrl` | AI服务 BaseUrl | P |
+| `aiModel` | 模型名称 | P |
+| `aiMaxTokens` | 输出 Token 上限 | P |
+| `aiProvider` | 服务商 | P |
+| `aiApiFormat` | API 格式 | P |
+
+## 三、状态字段（`lxself-state.json`）
+
+每个小项记录：
+
+| 字段 | 含义 |
+| --- | --- |
+| `state` | 完成 / 未完成 / 未到期 / 暂停 / 屏蔽 / 失败 / 跳过 |
+| `blockedUntilMs` | 风控屏蔽到期时间 |
+| `blockReason` | 屏蔽原因（服务端码或 `frequency`） |
+| `blockDays` | 服务端声明天数（0 = 走退避） |
+| `blockedSource` | 触发来源（RPC / 调用栈） |
+| `pausedUntilMs` / `pauseReason` | 暂停窗口（频控、预算耗尽） |
+| `runCount` / `failCount` / `riskCount` | 累计计数 |
+| `lastRunAtMs` / `lastDoneAtMs` | 最后执行 / 完成时间 |
+| `lastDurationMs` | 最后耗时 |
+| `intervalMs` | 当前间隔基线（0 = 由波次决定） |
+| `dependsOn` | 依赖项 |
+| `today` | `dayKey` + 当日 `runCount/failCount/riskCount`（跨天清零） |
+| `errors` | 最近 **3** 条异常 / 风控记录 |
+
+## 四、风控等级与处理
+
+| 等级 | 识别示例 | 处理 | 时长 | 改配置 |
+| --- | --- | --- | --- | --- |
+| `PUNISH` | `USER_HAS_BEEN_PUNISHED`、暂时无法使用 | 屏蔽命中**小项** | 解析“N 天/小时/分钟后” | 否 |
+| `VERIFY` | `1009`、滑块/验证码 | 全局离线 + 屏蔽命中项 | 离线冷却 | 否 |
+| `HARD_BLOCK` | 访问受限/被拒绝 | 全局离线 | 离线冷却 | 否 |
+| `FREQUENCY` | 手速太快/频繁/系统繁忙 | 仅小项退避 | 2→10→30 分钟 | 否 |
+| `DAILY_LIMIT` | 上限/资格不足/兑完 | 小项当日完成 | 到次日 | 否 |
+| `OFFLINE` | `I07`/`2000`/登录超时 | 全局离线 | 离线冷却 | 否 |
+
+无“N 天后”文案的惩罚按退避阶梯：1h → 2h → 4h → 8h → 24h；时长夹在 1 分钟 ~ 30 天。

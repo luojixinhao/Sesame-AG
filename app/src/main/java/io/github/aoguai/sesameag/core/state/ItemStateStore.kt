@@ -1,0 +1,470 @@
+package io.github.aoguai.sesameag.core.state
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.storage.StoreAccess
+import io.github.aoguai.sesameag.util.Files
+import io.github.aoguai.sesameag.util.Log
+import io.github.aoguai.sesameag.util.TimeUtil
+import io.github.aoguai.sesameag.util.maps.UserMap
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * [LOCAL FEATURE] 小项状态存储。
+ *
+ * 落盘位置：`config/<账号>/lxself-state.json`（与配置分离，永不外发）。
+ * - 与旧版 `status.json` / `runtime.json` / `task-execution-stats.json` 完全隔离；
+ * - 配置只读：本类只写状态，不触碰任何配置字段；
+ * - 跨天只清 `today`，累计计数与屏蔽记录保留。
+ */
+object ItemStateStore {
+    private const val TAG = "ItemStateStore"
+    const val FILE_NAME = "lxself-state.json"
+    const val BACKUP_FILE_NAME = "lxself-state.backup.json"
+
+    private val mapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
+    /** 落盘结构：小项键 → 状态。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class Snapshot(
+        val schemaVersion: Int = 1,
+        val dayKey: String = "",
+        val updatedAtMs: Long = 0L,
+        val items: MutableMap<String, ItemStateRecord> = LinkedHashMap(),
+        /** 模块级风控提示：`大项 → 服务端整模块受限文案`，仅用于 dashboard 建议。 */
+        val moduleRiskHints: MutableMap<String, String> = LinkedHashMap(),
+    )
+
+    /** 序列化载体：ItemKey 展开成纯字符串，ItemError 直接内联。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class ItemStateRecord(
+        val key: String = "",
+        val name: String = "",
+        val state: String = "PENDING",
+        val blockedUntilMs: Long = 0L,
+        val blockReason: String = "",
+        val blockDays: Int = 0,
+        val blockedSource: String = "",
+        val pausedUntilMs: Long = 0L,
+        val pauseReason: String = "",
+        val runCount: Long = 0L,
+        val failCount: Long = 0L,
+        val riskCount: Long = 0L,
+        val lastRunAtMs: Long = 0L,
+        val lastDoneAtMs: Long = 0L,
+        val lastDurationMs: Long = 0L,
+        val intervalMs: Long = 0L,
+        val dependsOn: List<String> = emptyList(),
+        val today: ItemTodayCounters = ItemTodayCounters(),
+        val errors: List<ItemError> = emptyList(),
+    )
+
+    private val cache = ConcurrentHashMap<String, Snapshot>()
+    private val loaded = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile
+    private var currentOwner: String? = null
+
+    private fun ownerKey(userId: String? = null): String =
+        (userId ?: UserMap.currentUid)?.trim()?.takeIf { it.isNotEmpty() } ?: "default"
+
+    private fun stateFile(owner: String): File =
+        if (owner == "default") {
+            Files.child(Files.CONFIG_DIR, FILE_NAME)
+        } else {
+            Files.child(Files.child(Files.CONFIG_DIR, owner), FILE_NAME)
+        }
+
+    fun dayKey(nowMs: Long = System.currentTimeMillis()): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(nowMs))
+
+    @Synchronized
+    private fun load(owner: String): Snapshot {
+        if (loaded[owner] == true) {
+            return cache[owner] ?: Snapshot()
+        }
+        val snapshot = runCatching {
+            val file = stateFile(owner)
+            if (!file.exists() || file.length() <= 0L) {
+                Snapshot(dayKey = dayKey())
+            } else {
+                mapper.readValue(Files.readText(file), Snapshot::class.java)
+            }
+        }.getOrElse { error ->
+            Log.printStackTrace(TAG, "读取状态文件失败，使用空状态", error)
+            Snapshot(dayKey = dayKey())
+        }
+        loaded[owner] = true
+        cache[owner] = snapshot
+        currentOwner = owner
+        return snapshot
+    }
+
+    private fun persist(
+        owner: String,
+        snapshot: Snapshot,
+    ) {
+        runCatching {
+            val file = stateFile(owner)
+            val json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(snapshot)
+            Files.writeAtomically(json, file)
+        }.onFailure { Log.printStackTrace(TAG, "保存状态文件失败", it) }
+    }
+
+    /** 读-改-写，跨天自动滚动。 */
+    @Synchronized
+    private fun mutate(
+        owner: String,
+        block: (Snapshot) -> Unit,
+    ): Snapshot {
+        val loadedSnapshot = load(owner)
+        val today = dayKey()
+        val snapshot = if (loadedSnapshot.dayKey == today) {
+            loadedSnapshot
+        } else {
+            loadedSnapshot.copy(dayKey = today)
+        }
+        block(snapshot)
+        val next = snapshot.copy(updatedAtMs = System.currentTimeMillis())
+        cache[owner] = next
+        persist(owner, next)
+        return next
+    }
+
+    /** 当前账号的完整快照（只读）。 */
+    @JvmStatic
+    fun snapshot(userId: String? = null): Snapshot {
+        val owner = ownerKey(userId)
+        return load(owner).let { current ->
+            if (current.dayKey == dayKey()) current else current.copy(dayKey = dayKey())
+        }
+    }
+
+    @JvmStatic
+    fun recordOf(
+        key: ItemKey,
+        userId: String? = null,
+    ): ItemState? = snapshot(userId).items[key.toString()]?.toStateOrNull()
+
+    private fun ItemStateRecord.toStateOrNull(): ItemState? {
+        val parsed = ItemKey.parse(key) ?: return null
+        return ItemState(
+            key = parsed,
+            name = name,
+            state = runCatching { ItemRunState.valueOf(state) }.getOrDefault(ItemRunState.PENDING),
+            blockedUntilMs = blockedUntilMs,
+            blockReason = blockReason,
+            blockDays = blockDays,
+            blockedSource = blockedSource,
+            pausedUntilMs = pausedUntilMs,
+            pauseReason = pauseReason,
+            runCount = runCount,
+            failCount = failCount,
+            riskCount = riskCount,
+            lastRunAtMs = lastRunAtMs,
+            lastDoneAtMs = lastDoneAtMs,
+            lastDurationMs = lastDurationMs,
+            intervalMs = intervalMs,
+            dependsOn = dependsOn,
+            today = today,
+            errors = errors,
+        )
+    }
+
+    private fun ItemState.toRecord(nowMs: Long): ItemStateRecord {
+        val todayCounters = if (today.dayKey == dayKey(nowMs)) {
+            today
+        } else {
+            ItemTodayCounters(dayKey = dayKey(nowMs))
+        }
+        return ItemStateRecord(
+            key = key.toString(),
+            name = name,
+            state = effectiveState(nowMs, dayKey(nowMs), onceDaily = state == ItemRunState.DONE).name,
+            blockedUntilMs = blockedUntilMs,
+            blockReason = blockReason,
+            blockDays = blockDays,
+            blockedSource = blockedSource,
+            pausedUntilMs = pausedUntilMs,
+            pauseReason = pauseReason,
+            runCount = runCount,
+            failCount = failCount,
+            riskCount = riskCount,
+            lastRunAtMs = lastRunAtMs,
+            lastDoneAtMs = lastDoneAtMs,
+            lastDurationMs = lastDurationMs,
+            intervalMs = intervalMs,
+            dependsOn = dependsOn,
+            today = todayCounters,
+            errors = errors.take(ItemState.MAX_ERRORS),
+        )
+    }
+
+    /** 更新单个小项：在现有状态上应用 [block]，返回新状态。 */
+    @JvmStatic
+    fun update(
+        key: ItemKey,
+        userId: String? = null,
+        block: (ItemState) -> ItemState,
+    ): ItemState {
+        val owner = ownerKey(userId)
+        val now = System.currentTimeMillis()
+        val current = snapshot(userId).items[key.toString()]?.toStateOrNull()
+            ?: ItemState(key = key, name = key.toString())
+        val next = block(current)
+        mutate(owner) { snapshot ->
+            snapshot.items[key.toString()] = next.toRecord(now)
+        }
+        return next
+    }
+
+    /** 记录一次执行开始。 */
+    @JvmStatic
+    fun onRunStart(
+        key: ItemKey,
+        userId: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            state.copy(
+                state = ItemRunState.PENDING,
+                lastRunAtMs = now,
+                runCount = state.runCount + 1,
+                today = today.copy(runCount = today.runCount + 1),
+            )
+        }
+    }
+
+    /** 记录一次执行结束。 */
+    @JvmStatic
+    fun onRunEnd(
+        key: ItemKey,
+        success: Boolean,
+        durationMs: Long,
+        userId: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            if (success) {
+                state.copy(
+                    state = ItemRunState.DONE,
+                    lastDoneAtMs = now,
+                    lastDurationMs = durationMs,
+                    today = today,
+                )
+            } else {
+                state.copy(
+                    state = ItemRunState.FAILED,
+                    failCount = state.failCount + 1,
+                    lastDurationMs = durationMs,
+                    today = today.copy(failCount = today.failCount + 1),
+                )
+            }
+        }
+    }
+
+    /** 写当日完成标记（每日一次性动作）。 */
+    @JvmStatic
+    fun markDoneToday(
+        key: ItemKey,
+        userId: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            state.copy(
+                state = ItemRunState.DONE,
+                lastDoneAtMs = now,
+                today = ItemTodayCounters(dayKey = dayKey(now), runCount = state.today.runCount, failCount = state.today.failCount, riskCount = state.today.riskCount)
+                    .let { if (state.today.dayKey == dayKey(now)) state.today else it },
+            )
+        }
+    }
+
+    /** 当日是否已完成。 */
+    @JvmStatic
+    fun isDoneToday(
+        key: ItemKey,
+        userId: String? = null,
+    ): Boolean = recordOf(key, userId)?.let { state ->
+        state.today.dayKey == dayKey() && state.state == ItemRunState.DONE
+    } ?: false
+
+    /**
+     * 写入风控屏蔽。只改状态，不动配置。
+     *
+     * @param untilMs 到期时间
+     * @param reason 原因（resultCode 或 `backoff`）
+     * @param days 服务端声明的天数（0 表示未声明）
+     * @param source 触发来源（RPC 或调用栈）
+     */
+    @JvmStatic
+    fun block(
+        key: ItemKey,
+        untilMs: Long,
+        reason: String,
+        days: Int = 0,
+        source: String = "",
+        error: ItemError? = null,
+        userId: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            val next = state.copy(
+                state = ItemRunState.BLOCKED,
+                blockedUntilMs = maxOf(state.blockedUntilMs, untilMs),
+                blockReason = reason,
+                blockDays = if (days > 0) days else state.blockDays,
+                blockedSource = source.ifBlank { state.blockedSource },
+                riskCount = state.riskCount + 1,
+                today = today.copy(riskCount = today.riskCount + 1),
+            )
+            if (error != null) next.withError(error) else next
+        }
+    }
+
+    /** 记录小项异常（不改变屏蔽状态）。 */
+    @JvmStatic
+    fun addError(
+        key: ItemKey,
+        error: ItemError,
+        userId: String? = null,
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            state.withError(error).copy(
+                failCount = state.failCount + 1,
+                today = today.copy(failCount = today.failCount + 1),
+            )
+        }
+    }
+
+    /** 暂停（额度耗尽、连续失败）。 */
+    @JvmStatic
+    fun pause(
+        key: ItemKey,
+        untilMs: Long,
+        reason: String,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state ->
+            state.copy(
+                state = ItemRunState.PAUSED,
+                pausedUntilMs = maxOf(state.pausedUntilMs, untilMs),
+                pauseReason = reason,
+            )
+        }
+    }
+
+    /** 解除屏蔽/暂停（到期清理）。 */
+    @JvmStatic
+    fun clearHold(
+        key: ItemKey,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state ->
+            state.copy(
+                state = ItemRunState.PENDING,
+                blockedUntilMs = 0L,
+                blockReason = "",
+                blockDays = 0,
+                blockedSource = "",
+                pausedUntilMs = 0L,
+                pauseReason = "",
+            )
+        }
+    }
+
+    /** 清理所有已到期的屏蔽/暂停，返回被清理的小项。 */
+    @JvmStatic
+    fun purgeExpired(userId: String? = null): List<ItemKey> {
+        val now = System.currentTimeMillis()
+        val owner = ownerKey(userId)
+        val expired = mutableListOf<ItemKey>()
+        mutate(owner) { snapshot ->
+            snapshot.items.forEach { (rawKey, record) ->
+                val blocked = record.blockedUntilMs > 0L && record.blockedUntilMs <= now
+                val paused = record.pausedUntilMs > 0L && record.pausedUntilMs <= now
+                if (!blocked && !paused) return@forEach
+                expired += ItemKey.parse(rawKey) ?: return@forEach
+                snapshot.items[rawKey] = record.copy(
+                    state = ItemRunState.PENDING.name,
+                    blockedUntilMs = if (blocked) 0L else record.blockedUntilMs,
+                    blockReason = if (blocked) "" else record.blockReason,
+                    blockDays = if (blocked) 0 else record.blockDays,
+                    blockedSource = if (blocked) "" else record.blockedSource,
+                    pausedUntilMs = if (paused) 0L else record.pausedUntilMs,
+                    pauseReason = if (paused) "" else record.pauseReason,
+                )
+            }
+        }
+        if (expired.isNotEmpty()) {
+            Log.record(TAG, "风控/暂停到期恢复: ${expired.joinToString { it.toString() }}")
+        }
+        return expired
+    }
+
+    /** 记录模块级风控提示（服务端整模块受限），供 dashboard 建议使用。 */
+    @JvmStatic
+    fun noteModuleRiskHint(
+        modelCode: String,
+        hint: String,
+        userId: String? = null,
+    ) {
+        if (modelCode.isBlank() || hint.isBlank()) return
+        mutate(ownerKey(userId)) { snapshot -> snapshot.moduleRiskHints[modelCode] = hint }
+    }
+
+    /** 清空指定账号状态（设置页“重置今日状态”用）。 */
+    @JvmStatic
+    fun resetUser(userId: String? = null) {
+        val owner = ownerKey(userId)
+        val fresh = Snapshot(dayKey = dayKey(), updatedAtMs = System.currentTimeMillis())
+        cache[owner] = fresh
+        loaded[owner] = true
+        persist(owner, fresh)
+    }
+
+    /**
+     * 供风控批量查询：某大项下当前处于屏蔽/暂停的小项。
+     */
+    @JvmStatic
+    fun holdingItems(
+        modelCode: String,
+        userId: String? = null,
+    ): List<ItemState> {
+        val now = System.currentTimeMillis()
+        return snapshot(userId).items.values
+            .mapNotNull { it.toStateOrNull() }
+            .filter { it.key.model == modelCode && it.isHolding(now) }
+    }
+
+    /** 备份为 `lxself-state.backup.json`（迁移前留档）。 */
+    @JvmStatic
+    fun backup(userId: String? = null): Boolean {
+        val owner = ownerKey(userId)
+        return runCatching {
+            val source = stateFile(owner)
+            if (!source.exists()) return false
+            val target = if (owner == "default") {
+                Files.child(Files.CONFIG_DIR, BACKUP_FILE_NAME)
+            } else {
+                Files.child(Files.child(Files.CONFIG_DIR, owner), BACKUP_FILE_NAME)
+            }
+            Files.writeAtomically(Files.readText(source), target)
+        }.getOrDefault(false)
+    }
+
+    /** 供测试与导出使用：把状态整理为可序列化列表。 */
+    @JvmStatic
+    fun exportItems(userId: String? = null): List<ItemStateRecord> =
+        snapshot(userId).items.values.toList()
+}

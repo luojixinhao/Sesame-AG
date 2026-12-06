@@ -1326,11 +1326,29 @@ class ApplicationHook {
                 record(TAG, "Sesame-AG 开始初始化...")
 
                 Config.load(userId)
-                // [LOCAL FEATURE] 风控自动屏蔽：重载时先恢复到期的小项开关，并输出当前屏蔽清单。
+                // [LOCAL FEATURE] 风控状态：清理到期屏蔽、重建大项/小项目录，并接入治理离线出口。
                 runCatching {
+                    io.github.aoguai.sesameag.core.catalog.ItemCatalog.rebuild()
+                    io.github.aoguai.sesameag.core.guard.RiskGovernor.install(
+                        offlineSink = object : io.github.aoguai.sesameag.core.guard.RiskGovernor.OfflineSink {
+                            override fun isOffline(): Boolean = ApplicationHookConstants.isOffline()
+
+                            override fun enterOffline(cooldownMs: Long, reason: String, detail: String) {
+                                ApplicationHookConstants.enterOffline(
+                                    if (cooldownMs > 0L) cooldownMs else ApplicationHookConstants.getOfflineCooldownMs(),
+                                    reason,
+                                    detail,
+                                )
+                            }
+                        },
+                        alertSink = { title, message ->
+                            runCatching { Notify.sendAlert(title, message) }
+                        },
+                    )
+                    io.github.aoguai.sesameag.core.guard.RiskGovernor.purgeExpired()
                     io.github.aoguai.sesameag.util.RiskItemSuspender.restoreExpiredIfNeeded()
                     io.github.aoguai.sesameag.util.RiskItemSuspender.refreshSuspendedItemsField(log = true)
-                }.onFailure { Log.printStackTrace(TAG, "恢复/查询风控屏蔽项失败", it) }
+                }.onFailure { Log.printStackTrace(TAG, "初始化风控状态失败", it) }
                 LocaleSettingsApplier.apply(appContext)
                 Logback.reloadFileLogging(enableCaptureAppender = true)
                 val activeUserSnapshot = AccountSessionCoordinator.ensureActiveUserSnapshot(userId, activeClassLoader)

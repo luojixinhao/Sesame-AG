@@ -2,6 +2,8 @@ package io.github.aoguai.sesameag.hook
 
 import android.Manifest
 import androidx.annotation.RequiresPermission
+import io.github.aoguai.sesameag.core.guard.ItemContext
+import io.github.aoguai.sesameag.core.guard.RpcPacer
 import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
 import io.github.aoguai.sesameag.hook.rpc.bridge.RpcBridge
@@ -264,17 +266,27 @@ object RequestManager {
             return RpcFallbackJsonFactory.build(blocked.reason, method)
         }
 
-        return when (val result = executeRpcOnce(method, identity) { bridge ->
+        // [LOCAL FEATURE] 全局限速与每日预算：超限时按“本轮跳过”处理，
+        // 返回软失败而不是抛异常，避免业务层重试放大风控风险。
+        if (!RpcPacer.beforeRequest(ItemContext.currentModel())) {
+            refresh?.failed = true
+            return RpcFallbackJsonFactory.build("请求节流跳过", method)
+        }
+
+        val outcome = executeRpcOnce(method, identity) { bridge ->
             bridge.requestString(rpcEntity, normalizeTryCount(tryCount), retryInterval)
-        }) {
-            is RpcRequestOutcome.Success -> result.body
+        }
+        RpcPacer.afterRequest(ItemContext.currentModel(), outcome is RpcRequestOutcome.Success)
+
+        return when (outcome) {
+            is RpcRequestOutcome.Success -> outcome.body
             is RpcRequestOutcome.Stopped -> {
                 refresh?.failed = true
-                result.body
+                outcome.body
             }
             is RpcRequestOutcome.Failure -> {
                 refresh?.failed = true
-                RpcFallbackJsonFactory.build(result.reason, method)
+                RpcFallbackJsonFactory.build(outcome.reason, method)
             }
         }
     }
