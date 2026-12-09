@@ -48,10 +48,24 @@ data class RiskVerdict(
     val punishUntilMs: Long = 0L,
     val punishDays: Int = 0,
     val moduleWide: Boolean = false,
+    /**
+     * [LOCAL FEATURE] 本次信号是否真的升级成了全局离线。
+     *
+     * 由 [RiskGovernor] 在治理时判定并回填：单个大项报会话失效只按小项退避，
+     * 只有窗口内多个大项同时失效才置为 true。
+     * 调用方必须用它（而不是 [level]）决定是否暂停整轮任务。
+     */
+    val offlineEscalated: Boolean = false,
 ) {
     val isRisk: Boolean get() = level != RiskLevel.NORMAL
 
-    /** 是否需要进入全局离线。 */
+    /**
+     * 是否需要进入全局离线。
+     *
+     * [LOCAL FEATURE] 只有会话失效（[RiskLevel.OFFLINE]）才可能全局暂停，
+     * 且必须由 [RiskGovernor] 确认证据充足（[offlineEscalated]）：
+     * 单个接口返回 2000 只屏蔽命中项，其余任务继续跑。
+     */
     val needsGlobalOffline: Boolean
-        get() = level == RiskLevel.VERIFY || level == RiskLevel.HARD_BLOCK || level == RiskLevel.OFFLINE
+        get() = level == RiskLevel.OFFLINE && offlineEscalated
 }

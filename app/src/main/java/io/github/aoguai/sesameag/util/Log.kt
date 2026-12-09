@@ -14,7 +14,25 @@ import java.util.concurrent.atomic.AtomicInteger
 object Log {
     private const val MAX_DUPLICATE_ERRORS = 3
 
+    /** 同一条消息在该窗口内只打印一次：既压制刷屏，又不掩盖周期性真故障。 */
+    private const val MESSAGE_DEDUP_WINDOW_MS = 10 * 60 * 1000L
+    private const val MESSAGE_DEDUP_MAX_ENTRIES = 512
+    private const val MESSAGE_DEDUP_SIGNATURE_MAX = 96
+
+    /** 这些状态代表风控/会话层面的关键事件，不参与去重，必须每次都留痕。 */
+    private val CRITICAL_ERROR_KEYWORDS = listOf("风控", "验证", "离线", "会话", "登录", "熔断", "账号")
+
+    /**
+     * 消息归一化用的常量正则。
+     *
+     * 末尾的 `}` 必须转义：桌面 JVM 的 `Pattern` 允许裸 `}`，Android 的 ICU 正则引擎不接受，
+     * 会在 index 8 抛 `PatternSyntaxException`，把去重逻辑变成每条错误日志都新增一次崩溃。
+     */
+    private val JSON_BODY_PATTERN = Regex("""\{[^}]*\}""")
+    private val DIGITS_PATTERN = Regex("""\d+""")
+
     private val errorCountMap = ConcurrentHashMap<String, AtomicInteger>()
+    private val messageLastLogAt = ConcurrentHashMap<String, Long>()
     private val loggerMap: Map<LogChannel, Logger>
 
     fun interface WarningErrorMirror {
@@ -326,6 +344,9 @@ object Log {
 
     @JvmStatic
     fun error(msg: String) {
+        if (shouldSkipDuplicateErrorMessage(msg)) {
+            return
+        }
         write(LogChannel.ERROR, Severity.ERROR, copyTaggedMessageToModule(msg, Severity.ERROR))
     }
 
@@ -400,6 +421,58 @@ object Log {
         }
 
         return currentCount > MAX_DUPLICATE_ERRORS
+    }
+
+    /**
+     * 纯文本错误消息的时间窗去重。
+     *
+     * 仅合并“消息主体相同、只有数字与 JSON 内容不同”的重复输出。方括号内容（[tag]、[来源: …]）
+     * 与风控/离线类关键告警一律不参与去重，避免不同调用点被误合并或掩盖真正的阻塞原因。
+     */
+    private fun shouldSkipDuplicateErrorMessage(msg: String): Boolean {
+        if (msg.isBlank()) {
+            return false
+        }
+        // 堆栈只经由 printStackTrace 输出，这里跳过以保持两条路径互不干扰。
+        if (msg.startsWith("at ") || msg.startsWith("\tat ")) {
+            return false
+        }
+        // 风控、离线、会话失效等关键状态必须每次都留痕。
+        if (CRITICAL_ERROR_KEYWORDS.any { msg.contains(it) }) {
+            return false
+        }
+
+        val signature = buildMessageSignature(msg)
+        val now = System.currentTimeMillis()
+        val previous = messageLastLogAt[signature]
+        if (previous != null && now - previous < MESSAGE_DEDUP_WINDOW_MS) {
+            return true
+        }
+
+        messageLastLogAt[signature] = now
+        // 条目数只是限流状态，超限时整体清空即可，无需精确回收。
+        if (messageLastLogAt.size > MESSAGE_DEDUP_MAX_ENTRIES) {
+            messageLastLogAt.clear()
+            messageLastLogAt[signature] = now
+        }
+        return false
+    }
+
+    private fun buildMessageSignature(msg: String): String {
+        // 归一化只作用于冒号之后的正文，冒号前的 tag 与消息主体保持原样，避免不同调用点被合并。
+        val separator = msg.indexOf(": ").let { if (it >= 0) it else msg.indexOf("：") }
+        val prefix = if (separator >= 0) msg.substring(0, separator) else ""
+        val body = if (separator >= 0) msg.substring(separator + 1) else msg
+        val normalizedBody = body
+            .replace(JSON_BODY_PATTERN, "{…}")
+            .replace(DIGITS_PATTERN, "#")
+            .trim()
+        val normalized = if (prefix.isEmpty()) normalizedBody else "$prefix|$normalizedBody"
+        return if (normalized.length > MESSAGE_DEDUP_SIGNATURE_MAX) {
+            normalized.take(MESSAGE_DEDUP_SIGNATURE_MAX)
+        } else {
+            normalized
+        }
     }
 
     private fun buildStackTraceMessage(tag: String? = null, msg: String? = null, th: Throwable): String {

@@ -423,6 +423,7 @@ object Notify {
                 offlinePaused -> {
                     when (ApplicationHookConstants.offlineReason) {
                         "auth_like" -> "已暂停（风控/验证）"
+                        ApplicationHookConstants.OFFLINE_REASON_RELOGIN -> "已暂停（等待重新登录）"
                         "rpc_error_threshold", "network_error_threshold" -> "已暂停（网络离线）"
                         else -> "已暂停（离线冷却）"
                     }

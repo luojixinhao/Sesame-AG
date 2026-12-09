@@ -1016,68 +1016,72 @@ class AntStall : ModelTask() {
      */
     private fun closeShop() {
         try {
-            val response = AntStallRpcCall.shopList()
-            val json = JSONObject(response)
+            // 归属「摆摊 | 收摊」：shop.list 是多处共用接口，
+            // 上下文必须把响应校验一起包住，风控文案才能落到这个小项上。
+            inItem(STALL_ITEM_AUTO_CLOSE) {
+                val response = AntStallRpcCall.shopList()
+                val json = JSONObject(response)
 
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "closeShop err: $response")
-                return
-            }
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "closeShop err: $response")
+                    return@inItem
+                }
 
-            val astUserShopList = json.getJSONArray("astUserShopList")
-            if (astUserShopList.length() == 0) {
-                Log.stall("没有正在摆摊的小摊可收。")
-                return
-            }
+                val astUserShopList = json.getJSONArray("astUserShopList")
+                if (astUserShopList.length() == 0) {
+                    Log.stall("没有正在摆摊的小摊可收。")
+                    return@inItem
+                }
 
-            Log.stall("检查 ${astUserShopList.length()} 个小摊的收摊时间...")
+                Log.stall("检查 ${astUserShopList.length()} 个小摊的收摊时间...")
 
-            for (i in 0 until astUserShopList.length()) {
-                val shop = astUserShopList.getJSONObject(i)
-                if (shop.getString("status") != "OPEN") continue
+                for (i in 0 until astUserShopList.length()) {
+                    val shop = astUserShopList.getJSONObject(i)
+                    if (shop.getString("status") != "OPEN") continue
 
-                val rentLastEnv = shop.getJSONObject("rentLastEnv")
-                val gmtLastRent = rentLastEnv.getLong("gmtLastRent")
-                val selfOpenMinutes = stallSelfOpenTime.value ?: 0
-                val shopTime = gmtLastRent + selfOpenMinutes * 60 * 1000L
-                val shopId = shop.getString("shopId")
-                val rentLastBill = shop.getString("rentLastBill")
-                val rentLastUser = shop.getString("rentLastUser")
+                    val rentLastEnv = shop.getJSONObject("rentLastEnv")
+                    val gmtLastRent = rentLastEnv.getLong("gmtLastRent")
+                    val selfOpenMinutes = stallSelfOpenTime.value ?: 0
+                    val shopTime = gmtLastRent + selfOpenMinutes * 60 * 1000L
+                    val shopId = shop.getString("shopId")
+                    val rentLastBill = shop.getString("rentLastBill")
+                    val rentLastUser = shop.getString("rentLastUser")
 
-                if (System.currentTimeMillis() > shopTime) {
-                    Log.stall("小摊[$shopId]摆摊时间已到,执行收摊。")
-                    shopClose(shopId, rentLastBill, rentLastUser)
-                } else {
-                    val taskId = "SH|$shopId"
-                    if (!hasChildTask(taskId)) {
-                        val session = AccountSessionCoordinator.currentSession() ?: continue
-                        val payload = JSONObject()
-                            .put("shop_id", shopId)
-                            .put("rent_last_bill", rentLastBill)
-                            .put("rent_last_user", rentLastUser)
-                            .put("gmt_last_rent", gmtLastRent)
-                        val schedule = registerPersistentChildTask(taskId, "SH", shopTime, payload)
-                        addChildTask(
-                            ChildModelTask(taskId, "SH", {
-                                if (schedule != null) {
-                                    ApplicationHook.appContext?.let {
-                                        ScheduledTaskRouter.fire(it, schedule, "stall_memory_timer")
+                    if (System.currentTimeMillis() > shopTime) {
+                        Log.stall("小摊[$shopId]摆摊时间已到,执行收摊。")
+                        shopClose(shopId, rentLastBill, rentLastUser)
+                    } else {
+                        val taskId = "SH|$shopId"
+                        if (!hasChildTask(taskId)) {
+                            val session = AccountSessionCoordinator.currentSession() ?: continue
+                            val payload = JSONObject()
+                                .put("shop_id", shopId)
+                                .put("rent_last_bill", rentLastBill)
+                                .put("rent_last_user", rentLastUser)
+                                .put("gmt_last_rent", gmtLastRent)
+                            val schedule = registerPersistentChildTask(taskId, "SH", shopTime, payload)
+                            addChildTask(
+                                ChildModelTask(taskId, "SH", {
+                                    if (schedule != null) {
+                                        ApplicationHook.appContext?.let {
+                                            ScheduledTaskRouter.fire(it, schedule, "stall_memory_timer")
+                                        }
+                                    } else {
+                                        executePersistentChild(
+                                            scheduleId = taskId,
+                                            ownerUserId = session.userId,
+                                            sessionEpoch = session.sessionEpoch,
+                                            source = "stall_memory_fallback",
+                                            workflowQueue = stallWorkflowQueue,
+                                            persistent = false,
+                                        ) {
+                                            runInterruptible(Dispatchers.IO) { runCloseShopPersistentTask(taskId, payload) }
+                                        }
                                     }
-                                } else {
-                                    executePersistentChild(
-                                        scheduleId = taskId,
-                                        ownerUserId = session.userId,
-                                        sessionEpoch = session.sessionEpoch,
-                                        source = "stall_memory_fallback",
-                                        workflowQueue = stallWorkflowQueue,
-                                        persistent = false,
-                                    ) {
-                                        runInterruptible(Dispatchers.IO) { runCloseShopPersistentTask(taskId, payload) }
-                                    }
-                                }
-                            }, shopTime),
-                        )
-                        Log.stall("新村收摊已交给定时子任务⛪将在[${TimeUtil.getCommonDate(shopTime)}]执行")
+                                }, shopTime),
+                            )
+                            Log.stall("新村收摊已交给定时子任务⛪将在[${TimeUtil.getCommonDate(shopTime)}]执行")
+                        }
                     }
                 }
             }
@@ -1102,48 +1106,53 @@ class AntStall : ModelTask() {
         }
 
         if (stallAutoClose.value == true) {
-            val response = AntStallRpcCall.shopList()
-            val json = JSONObject(response)
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "persistent closeShop err: $response")
-                return TaskExecutionOutcome.FAILED
-            } else {
-                val shopList = json.optJSONArray("astUserShopList") ?: run {
+            // 持久收摊子任务同样归属「摆摊 | 收摊」，上下文包住响应校验。
+            val outcome = inItem(STALL_ITEM_AUTO_CLOSE) {
+                val response = AntStallRpcCall.shopList()
+                val json = JSONObject(response)
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "persistent closeShop err: $response")
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
+                val shopList = json.optJSONArray("astUserShopList")
+                if (shopList == null) {
                     Log.error(TAG, "persistent closeShop missing astUserShopList: $response")
-                    return TaskExecutionOutcome.FAILED
+                    return@inItem TaskExecutionOutcome.FAILED
                 }
                 val shop = findOpenShopById(shopList, targetShopId)
                 if (shop == null) {
                     Log.stall("新村持久收摊[$childId]小摊已非开启状态，跳过收摊")
-                } else {
-                    val rentLastBill = shop.optString("rentLastBill").trim()
-                    if (expectedBillNo.isNotBlank() && rentLastBill != expectedBillNo) {
-                        Log.stall("新村持久收摊[$childId]账单已变化，跳过收摊")
-                    } else {
-                        val gmtLastRent = shop.optJSONObject("rentLastEnv")?.optLong("gmtLastRent", 0L) ?: 0L
-                        val selfOpenMinutes = stallSelfOpenTime.value ?: 0
-                        val shopTime = gmtLastRent + selfOpenMinutes * 60 * 1000L
-                        if (shopTime > System.currentTimeMillis()) {
-                            val schedule = registerPersistentChildTask(
-                                childId,
-                                "SH",
-                                shopTime,
-                                JSONObject()
-                                    .put("shop_id", targetShopId)
-                                    .put("rent_last_bill", rentLastBill)
-                                    .put("rent_last_user", shop.optString("rentLastUser"))
-                                    .put("gmt_last_rent", gmtLastRent),
-                            )
-                            if (schedule == null) return TaskExecutionOutcome.FAILED
-                            Log.stall("新村持久收摊[$childId]尚未到点，重排到[${TimeUtil.getCommonDate(shopTime)}]")
-                            return TaskExecutionOutcome.DEFERRED
-                        }
-                        if (!shopClose(targetShopId, rentLastBill, shop.optString("rentLastUser"))) {
-                            return TaskExecutionOutcome.FAILED
-                        }
-                    }
+                    return@inItem null
                 }
+                val rentLastBill = shop.optString("rentLastBill").trim()
+                if (expectedBillNo.isNotBlank() && rentLastBill != expectedBillNo) {
+                    Log.stall("新村持久收摊[$childId]账单已变化，跳过收摊")
+                    return@inItem null
+                }
+                val gmtLastRent = shop.optJSONObject("rentLastEnv")?.optLong("gmtLastRent", 0L) ?: 0L
+                val selfOpenMinutes = stallSelfOpenTime.value ?: 0
+                val shopTime = gmtLastRent + selfOpenMinutes * 60 * 1000L
+                if (shopTime > System.currentTimeMillis()) {
+                    val schedule = registerPersistentChildTask(
+                        childId,
+                        "SH",
+                        shopTime,
+                        JSONObject()
+                            .put("shop_id", targetShopId)
+                            .put("rent_last_bill", rentLastBill)
+                            .put("rent_last_user", shop.optString("rentLastUser"))
+                            .put("gmt_last_rent", gmtLastRent),
+                    )
+                    if (schedule == null) return@inItem TaskExecutionOutcome.FAILED
+                    Log.stall("新村持久收摊[$childId]尚未到点，重排到[${TimeUtil.getCommonDate(shopTime)}]")
+                    return@inItem TaskExecutionOutcome.DEFERRED
+                }
+                if (!shopClose(targetShopId, rentLastBill, shop.optString("rentLastUser"))) {
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
+                null
             }
+            if (outcome != null) return outcome
         } else {
             Log.stall("新村持久收摊[$childId]触发时收摊功能已关闭，跳过收摊")
         }
@@ -1173,31 +1182,35 @@ class AntStall : ModelTask() {
      */
     private fun openShop() {
         try {
-            val response = AntStallRpcCall.shopList()
-            val json = JSONObject(response)
+            // 归属「摆摊 | 开启」：与收摊共用 shop.list，必须按调用方区分，
+            // 上下文要包住响应校验，风控文案才落得到这个小项。
+            inItem(STALL_ITEM_AUTO_OPEN) {
+                val response = AntStallRpcCall.shopList()
+                val json = JSONObject(response)
 
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "openShop err: $response")
-                return
-            }
-
-            val astUserShopList = json.getJSONArray("astUserShopList")
-            val shopIds: Queue<String> = LinkedList()
-
-            for (i in 0 until astUserShopList.length()) {
-                val shop = astUserShopList.getJSONObject(i)
-                if (shop.getString("status") == "FREE") {
-                    shopIds.add(shop.getString("shopId"))
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "openShop err: $response")
+                    return@inItem
                 }
-            }
 
-            if (shopIds.isEmpty()) {
-                Log.stall("没有空闲的小摊可用于摆摊。")
-                return
-            }
+                val astUserShopList = json.getJSONArray("astUserShopList")
+                val shopIds: Queue<String> = LinkedList()
 
-            Log.stall("找到 ${shopIds.size} 个空闲小摊,开始寻找好友村庄...")
-            rankDonateCount(shopIds)
+                for (i in 0 until astUserShopList.length()) {
+                    val shop = astUserShopList.getJSONObject(i)
+                    if (shop.getString("status") == "FREE") {
+                        shopIds.add(shop.getString("shopId"))
+                    }
+                }
+
+                if (shopIds.isEmpty()) {
+                    Log.stall("没有空闲的小摊可用于摆摊。")
+                    return@inItem
+                }
+
+                Log.stall("找到 ${shopIds.size} 个空闲小摊,开始寻找好友村庄...")
+                rankDonateCount(shopIds)
+            }
         } catch (t: Throwable) {
             if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "openShop err:", t)
@@ -2343,20 +2356,27 @@ class AntStall : ModelTask() {
      * @brief 每日去好友家摆摊：摆摊动作本身即完成任务（服务端置 FINISHED），无需 finishTask
      */
     private fun completeOpenShopTask(item: TaskFlowItem): TaskFlowActionResult {
-        val response = AntStallRpcCall.shopList()
-        val json =
-            try {
-                JSONObject(response)
+        // 这是新村任务流里的摆摊动作，归属「新村任务 | 开启」而非用户手动摆摊开关。
+        // 上下文包住解析 + 校验，风控文案才能归因到 stallAutoTask。
+        val (response, json) = inItem(STALL_ITEM_AUTO_TASK) {
+            val text = AntStallRpcCall.shopList()
+            val obj = try {
+                JSONObject(text)
             } catch (t: Throwable) {
                 Log.printStackTrace(TAG, "shopList err:", t)
-                return emptyStallActionResponse(
-                    rpc = "AntStallRpcCall.shopList",
-                    item = item,
-                    action = "shopList",
-                    raw = response,
-                )
+                null
             }
-        if (!ResChecker.checkRes(TAG, json)) {
+            text to obj
+        }
+        if (json == null) {
+            return emptyStallActionResponse(
+                rpc = "AntStallRpcCall.shopList",
+                item = item,
+                action = "shopList",
+                raw = response,
+            )
+        }
+        if (!inItem(STALL_ITEM_AUTO_TASK) { ResChecker.checkRes(TAG, json) }) {
             return TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.RETRYABLE_RPC,
                 message = "查询小摊列表失败",
@@ -3436,8 +3456,27 @@ class AntStall : ModelTask() {
         }
     }
 
+    /**
+     * 在指定小项上下文中执行 [block]。
+     *
+     * 风控归因优先取显式上下文，所以必须把「RPC 调用 + 响应校验」一起包进来：
+     * 只包住 `shopList()` 的话，`ResChecker.checkRes` 执行时上下文已经出栈，
+     * 3000/2000 这类只出现在文案里的风控就会退化成“未归因”。
+     */
+    private inline fun <T> inItem(
+        fieldCode: String,
+        noinline block: () -> T,
+    ): T = io.github.aoguai.sesameag.core.guard.ItemContext.with(
+        io.github.aoguai.sesameag.core.catalog.ItemKey("AntStall", fieldCode),
+        block,
+    )
+
     companion object {
         private const val TAG = "AntStall"
+        // shop.list 被三个小项共用，调用点必须显式声明归属，风控才能屏蔽到具体小项。
+        private const val STALL_ITEM_AUTO_OPEN = "stallAutoOpen"
+        private const val STALL_ITEM_AUTO_CLOSE = "stallAutoClose"
+        private const val STALL_ITEM_AUTO_TASK = "stallAutoTask"
         private const val STALL_TASK_BLACKLIST_MODULE = "蚂蚁新村"
         private const val STALL_SIGN_TASK_TYPE = "ANTSTALL_SIGN_TODAY"
         private const val STALL_DAILY_QA_TASK_TYPE = "ANTSTALL_NORMAL_DAILY_QA"

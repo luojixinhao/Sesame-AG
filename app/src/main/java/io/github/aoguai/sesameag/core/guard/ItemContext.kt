@@ -105,9 +105,12 @@ object ItemContext {
     ): T = with(ItemKey(modelCode, fieldCode), block)
 
     /**
-     * 归因：优先取显式上下文，其次调用栈，最后返回 [fallbackModel] 的大项级键。
+     * 归因：优先取显式上下文，其次调用栈。
      *
-     * @param fallbackModel 已知的大项代码（如 RPC 所属模块）
+     * [LOCAL FEATURE] 不再回退到 `fallbackModel` 的大项级键：风控屏蔽要求精确到小项，
+     * 回退成大项会让一个功能的风控拖停整个模块。无法定位时返回 null，由调用方只记日志。
+     *
+     * @param fallbackModel 保留参数以兼容既有调用点
      * @param stack 调用栈，默认取当前线程
      */
     @JvmStatic
@@ -116,8 +119,7 @@ object ItemContext {
         stack: Array<StackTraceElement> = Thread.currentThread().stackTrace,
     ): ItemKey? {
         current()?.let { return it }
-        io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)?.let { return it }
-        return fallbackModel?.takeIf { it.isNotBlank() }?.let { ItemKey.model(it) }
+        return io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)
     }
 
     /** 清理当前线程上下文（任务结束/取消时调用，避免线程复用串味）。 */

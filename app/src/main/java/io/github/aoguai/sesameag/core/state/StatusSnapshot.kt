@@ -3,7 +3,6 @@ package io.github.aoguai.sesameag.core.state
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
 import io.github.aoguai.sesameag.core.catalog.ItemTier
-import io.github.aoguai.sesameag.core.guard.RpcPacer
 
 /**
  * [LOCAL FEATURE] 状态快照构建：把目录 + 状态 + 指标整理成 dashboard 可直接消费的结构。
@@ -34,16 +33,28 @@ object StatusSnapshot {
             // SWITCH 与 BUSINESS 都参与统计；PARAM 只做参考。
             val switchStates = items.filter { it["kind"] == "SWITCH" || it["kind"] == "BUSINESS" }
             val state = aggregateState(switchStates)
+            // [LOCAL FEATURE] 大项次数必须取「大项级记录」而不是小项求和。
+            // 求和会把「跑了几轮」放大成「轮数 × 启用小项数」：
+            // 蚂蚁森林有十几个启用小项，保护地只有一两个，同样跑 5 轮会显示成 60 次 vs 5 次，
+            // 面板上看起来就像「靠前的大项跑得多、靠后的没跑」。
+            val modelStats = records[ItemKey.model(major.code).toString()]
+            val runCount = modelStats?.runCount?.takeIf { it > 0L }
+                ?: (switchStates.maxOfOrNull { (it["runCount"] as? Long) ?: 0L } ?: 0L)
+            val failCount = modelStats?.failCount?.takeIf { it > 0L }
+                ?: (switchStates.maxOfOrNull { (it["failCount"] as? Long) ?: 0L } ?: 0L)
             // [LOCAL FEATURE] 大项级同样精简：只写面板真正用到的字段。
             val majorOut = linkedMapOf<String, Any?>(
                 "code" to major.code,
                 "name" to major.name,
                 "tier" to major.policy.tier.name,
                 "state" to state,
-                "runCount" to switchStates.sumOf { (it["runCount"] as? Long) ?: 0L },
-                "failCount" to switchStates.sumOf { (it["failCount"] as? Long) ?: 0L },
+                "runCount" to runCount,
+                "failCount" to failCount,
                 "riskCount" to switchStates.sumOf { (it["riskCount"] as? Long) ?: 0L },
-                "lastRunAtMs" to (switchStates.maxOfOrNull { (it["lastRunAtMs"] as? Long) ?: 0L } ?: 0L),
+                "lastRunAtMs" to maxOf(
+                    modelStats?.lastRunAtMs ?: 0L,
+                    switchStates.maxOfOrNull { (it["lastRunAtMs"] as? Long) ?: 0L } ?: 0L,
+                ),
                 "items" to items,
             )
             if (major.policy.wave != 0) majorOut["wave"] = major.policy.wave
@@ -92,7 +103,20 @@ object StatusSnapshot {
                 "blockedCount" to blocked.size,
                 "blocked" to blocked,
                 "moduleHints" to stateSnapshot.moduleRiskHints,
-                "rpcBudget" to RpcPacer.usageSnapshot(),
+                // [LOCAL FEATURE] 无法归因到小项的风控命中：未屏蔽任何东西，
+                // 但必须让面板醒目提示，否则会误以为一切正常。
+                "unattributed" to stateSnapshot.unattributedRisks.map { risk ->
+                    linkedMapOf<String, Any?>(
+                        "atMs" to risk.atMs,
+                        "level" to risk.level,
+                        "code" to risk.code,
+                        "message" to risk.message,
+                        "source" to risk.source,
+                        "count" to risk.count,
+                    )
+                },
+                // [LOCAL FEATURE] 循环继续游标：下一轮从该大项之后开始。
+                "rotationStartModel" to stateSnapshot.rotationStartModel.takeIf { it.isNotBlank() },
             ),
         )
     }

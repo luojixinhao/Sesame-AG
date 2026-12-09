@@ -184,6 +184,9 @@ class AntMember : ModelTask() {
     private var memberPointExchangeFailureCount: Int = 0
     private var memberPointExchangeSuspendedDay: Long = -1L
 
+    /** 服务端明确返回“查询不到配置”时的当日不可用标记，避免把业务不可用当失败反复重试。 */
+    private var memberPointExchangeUnavailableDay: Long = -1L
+
     private val goldTicketTaskBlacklistModule = "黄金票"
     private val beanTaskCenterHandledLimitCodes = setOf(
         "10001013",
@@ -895,6 +898,12 @@ class AntMember : ModelTask() {
                     JSONObject(raw)
                 }
                 if (!ResChecker.checkRes(TAG, "会员积分闪兑列表查询失败:", response)) {
+                    // CONFIG_NOT_EXIST 是服务端明确的业务不可用（不可重试），不是失败：
+                    // 记录当天不可用后立即终止本次拉取，调用方据此降级为“不可用”而非重试。
+                    if (response.optString("resultCode") == "CONFIG_NOT_EXIST") {
+                        markMemberPointExchangeUnavailable()
+                        throw MemberPointExchangeUnavailableException("服务端无会员积分闪兑配置")
+                    }
                     onFailure?.invoke(memberDomainTaskFailureResult(null, response, response.toString(), "queryShandieEntityList", "缺货补兑查询失败"))
                     error("会员积分闪兑列表查询失败")
                 }
@@ -8677,7 +8686,18 @@ class AntMember : ModelTask() {
 
     private fun memberPointExchangeSuspendedToday(): Boolean {
         val today = java.time.LocalDate.now().toEpochDay()
-        synchronized(this) { return memberPointExchangeSuspendedDay == today }
+        synchronized(this) { return memberPointExchangeSuspendedDay == today || memberPointExchangeUnavailableDay == today }
+    }
+
+    /** 服务端明确表示兑换配置不存在：属于业务不可用，当天不再请求，也不计入失败次数。 */
+    private fun markMemberPointExchangeUnavailable() {
+        val today = java.time.LocalDate.now().toEpochDay()
+        synchronized(this) {
+            if (memberPointExchangeUnavailableDay != today) {
+                memberPointExchangeUnavailableDay = today
+                Log.member("会员积分闪兑[服务端无兑换配置]今日不再重试")
+            }
+        }
     }
 
     private fun recordMemberPointExchangeFailure() {
@@ -8761,12 +8781,27 @@ class AntMember : ModelTask() {
                 matchedSelected -> ExchangeReplenishResult.NOT_AVAILABLE
                 else -> ExchangeReplenishResult.NOT_SELECTED
             }
-        }.onFailure {
-            if (it is CancellationException) throw it
-            if (failure == null) onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-                rpc = "replenishMemberPointExchangeByNeed", message = it.message.orEmpty(), raw = it.toString()))
-            Log.printStackTrace(TAG, "replenishMemberPointExchangeByNeed err:", it)
-        }.getOrDefault(ExchangeReplenishResult.RETRY_LATER).also { result ->
+        }.fold(
+            onSuccess = { it },
+            onFailure = { throwable ->
+                if (throwable is CancellationException) throw throwable
+                // 服务端无兑换配置属于业务不可用：不计失败、不打堆栈，直接按“不可用”收尾。
+                if (throwable is MemberPointExchangeUnavailableException) {
+                    ExchangeReplenishResult.NOT_AVAILABLE
+                } else {
+                    if (failure == null) onFailure?.invoke(
+                        TaskFlowActionResult.failure(
+                            TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                            rpc = "replenishMemberPointExchangeByNeed",
+                            message = throwable.message.orEmpty(),
+                            raw = throwable.toString(),
+                        ),
+                    )
+                    Log.printStackTrace(TAG, "replenishMemberPointExchangeByNeed err:", throwable)
+                    ExchangeReplenishResult.RETRY_LATER
+                }
+            },
+        ).also { result ->
             // [LOCAL FEATURE] 连续失败计数用于停止同一失败 RPC 的无限重试。
             when (result) {
                 ExchangeReplenishResult.RETRY_LATER,
@@ -10653,5 +10688,8 @@ class AntMember : ModelTask() {
             false
         }
     }
+
+    /** 会员积分闪兑在服务端没有配置：业务不可用，不属于需要重试或告警的失败。 */
+    private class MemberPointExchangeUnavailableException(message: String) : Exception(message)
 
 }

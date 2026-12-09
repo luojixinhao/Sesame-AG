@@ -541,19 +541,45 @@ abstract class ModelTask : Model() {
                     val executedAtMs = System.currentTimeMillis()
                     val trackable = modelCode != "MainTask"
                     // [LOCAL FEATURE] 小项统计：登记本轮已启用且未被屏蔽的小项。
-                    val participatingItems = if (trackable) runCatching {
+                    val itemRun = if (trackable) runCatching {
                         io.github.aoguai.sesameag.core.guard.ItemRecorder.begin(modelCode)
-                    }.getOrDefault(emptyList()) else emptyList()
+                    }.getOrDefault(io.github.aoguai.sesameag.core.guard.ItemRecorder.Run("", emptyList()))
+                    else io.github.aoguai.sesameag.core.guard.ItemRecorder.Run("", emptyList())
                     // [LOCAL FEATURE] 统一的收尾：失败/取消/成功都走同一处，避免漏记录。
+                    // 必须只收尾一次：业务层往往自行捕获异常并 recordException()，此处不再抛。
+                    var outcomeRecorded = false
+
+                    // [LOCAL FEATURE] 取消（会话失效/离线/停滞超时）不是小项失败：
+                    // 登记发生在模块启动前，按失败结算会把一次「登录超时」放大成上百个小项「失败」，
+                    // 还会把当日已完成的项改回失败。这里走 abort() 只撤销本轮登记。
+                    var aborted = false
                     fun recordOutcome(success: Boolean) {
-                        if (!trackable) return
+                        if (!trackable || outcomeRecorded) return
+                        outcomeRecorded = true
                         val cost = System.currentTimeMillis() - executedAtMs
-                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(modelKey, success, cost)
+                        if (aborted) {
+                            // 大项级计数与小项一起回滚，避免面板「次数」把取消的轮次也算进去。
+                            io.github.aoguai.sesameag.core.state.ItemStateStore.onRunAborted(
+                                modelKey, cost, runToken = itemRun.token,
+                            )
+                            runCatching {
+                                io.github.aoguai.sesameag.core.guard.ItemRecorder.abort(itemRun, cost)
+                            }
+                            return
+                        }
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunEnd(
+                            modelKey, success, cost, runToken = itemRun.token,
+                        )
                         runCatching {
-                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(participatingItems, success, cost)
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(itemRun, success, cost)
                         }
                     }
-                    if (trackable) io.github.aoguai.sesameag.core.state.ItemStateStore.onRunStart(modelKey)
+                    val modelRunToken = itemRun.token
+                    if (trackable) {
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunStart(
+                            modelKey, runToken = modelRunToken,
+                        )
+                    }
                     try {
                         isRunning = true
                         addRunCents()
@@ -574,6 +600,7 @@ abstract class ModelTask : Model() {
                             io.github.aoguai.sesameag.core.guard.ItemContext.setCoroutineFallback(null)
                         }
                     } catch (e: CancellationException) {
+                        aborted = true
                         recordOutcome(success = false)
                         // 取消会直接中断本次 submit，这里补一次 flush 保证已产生的状态落盘。
                         runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.flushPending() }
@@ -589,9 +616,9 @@ abstract class ModelTask : Model() {
                         updateRunningNextExec(-1)
                         io.github.aoguai.sesameag.core.guard.ItemContext.clear()
                     }
-                    if (!report.hasException) {
-                        recordOutcome(success = true)
-                    }
+                    // [LOCAL FEATURE] 业务层普遍自行 catch 后 recordException() 而不抛出，
+                    // 所以这里必须按 report 的真实结果收尾，否则本轮小项会一直停在 PENDING。
+                    recordOutcome(success = !report.hasException)
                     // [LOCAL FEATURE] 写盘节流期间的最新状态在这里补齐（finally 里已 flush 过失败路径）。
                     runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.flushPending() }
                     if (report.hasException) onTaskRunFailure() else consecutiveFailures.set(0)

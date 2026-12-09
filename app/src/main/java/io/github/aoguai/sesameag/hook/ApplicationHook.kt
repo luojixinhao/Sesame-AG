@@ -1344,10 +1344,14 @@ class ApplicationHook {
                         alertSink = { title, message ->
                             runCatching { Notify.sendAlert(title, message) }
                         },
+                        // [LOCAL FEATURE] 会话失效时主动重登：只等冷却不会自愈，
+                        // 旧版本正是靠这条广播把登录态拉回来（真机 12-08 当天完成量 396 的来源）。
+                        reloginSink = {
+                            runCatching { ApplicationHookUtils.reLoginByBroadcast() }
+                                .onFailure { Log.printStackTrace(TAG, "重新登录广播失败", it) }
+                        },
                     )
                     io.github.aoguai.sesameag.core.guard.RiskGovernor.purgeExpired()
-                    io.github.aoguai.sesameag.util.RiskItemSuspender.restoreExpiredIfNeeded()
-                    io.github.aoguai.sesameag.util.RiskItemSuspender.refreshSuspendedItemsField(log = true)
                 }.onFailure { Log.printStackTrace(TAG, "初始化风控状态失败", it) }
                 LocaleSettingsApplier.apply(appContext)
                 Logback.reloadFileLogging(enableCaptureAppender = true)
@@ -1811,6 +1815,12 @@ class ApplicationHook {
             UnifiedScheduler.scheduleLongDelay(20000L, "重新登录") {
                 if (!WorkflowRootGuard.isExecutionAllowed()) {
                     record(TAG, "必需权限或使用协议未就绪，已取消重新登录")
+                    return@scheduleLongDelay
+                }
+                // [LOCAL FEATURE] 重新登录冷却期间不拉起前台：会话已失效，
+                // 提前把界面拽到前台也没有意义，等冷却结束后的重载流程处理。
+                if (ApplicationHookConstants.offlineReason == ApplicationHookConstants.OFFLINE_REASON_RELOGIN) {
+                    record(TAG, "处于重新登录冷却，跳过前台拉起，等待冷却结束后重载配置")
                     return@scheduleLongDelay
                 }
                 if (ApplicationResumeCoordinator.isHostAppForeground()) {

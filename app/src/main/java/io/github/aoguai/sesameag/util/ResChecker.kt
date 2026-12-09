@@ -84,10 +84,6 @@ object ResChecker {
     }
 
     private fun isSilentFailure(info: FailureInfo): Boolean {
-        // [LOCAL FEATURE] 本地限速跳过不是业务失败，静默处理，避免刷屏与误判风控。
-        if (info.resultCode == io.github.aoguai.sesameag.hook.RpcFallbackJsonFactory.PACER_SKIPPED_CODE) {
-            return true
-        }
         if (silentFailureCodes.contains(info.code) || silentFailureKeywords.any { keyword ->
                 info.desc.contains(keyword)
             }) {
@@ -144,8 +140,31 @@ object ResChecker {
             // 而不是回退到整模块或直接丢弃。
             val frames = Thread.currentThread().stackTrace
             val attributedKey = ItemContext.current() ?: ItemCatalog.matchByStack(frames)
+            val callerInfo = getString(frames)
             if (attributedKey != null) {
                 ItemContext.with(attributedKey) { RpcOfflineRisk.enterOfflineIfNeeded(tag, jo) }
+                // [LOCAL FEATURE] 小项"最近异常"：只有能归因到具体小项时才记录，
+                // 避免把一次失败写到整个模块上。只保留最近 3 条（见 ItemState.MAX_ERRORS）。
+                if (!attributedKey.isModelLevel) {
+                    val summary = listOf(
+                        failureInfo.resultDesc,
+                        failureInfo.memo,
+                        failureInfo.desc,
+                    ).firstOrNull { it.isNotBlank() } ?: jo.toString().take(300)
+                    runCatching {
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.addError(
+                            attributedKey,
+                            io.github.aoguai.sesameag.core.state.ItemError(
+                                atMs = System.currentTimeMillis(),
+                                level = "FAILED",
+                                code = failureInfo.code.ifBlank { failureInfo.resultCode },
+                                message = summary.take(300),
+                                rpc = tag.take(200),
+                                source = callerInfo.take(200),
+                            ),
+                        )
+                    }.onFailure { Log.printStackTrace("ItemState", "记录小项异常失败", it) }
+                }
             } else {
                 RpcOfflineRisk.enterOfflineIfNeeded(tag, jo)
             }
@@ -153,9 +172,8 @@ object ResChecker {
                 return false // 返回false，但不打印错误日志
             }
 
-            // 获取调用栈信息以确定错误来源
+            // 调用栈信息已在上面用于归因与异常记录，这里直接复用。
             val stackTrace = frames
-            val callerInfo = getString(stackTrace)
             val key = "$tag|${context.orEmpty().trim()}|${failureInfo.code}"
             val now = System.currentTimeMillis()
             val stat = checkFailedWindowStats.computeIfAbsent(key) {

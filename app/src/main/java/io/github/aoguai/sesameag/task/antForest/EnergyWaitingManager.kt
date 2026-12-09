@@ -1463,7 +1463,9 @@ object EnergyWaitingManager {
                     if (expiredTasks.isNotEmpty() || enableRevalidation) {
                         Log.forest("清理维护完成，当前活跃蹲点${waitingTasks.size}个")
                     }
-                } else {
+                } else if (expiredTasks.isNotEmpty()) {
+                    // [LOCAL FEATURE] 只在真的清掉了东西时记录：无活跃蹲点是常态，
+                    // 每 30 秒打一条会让 record.log 一天多出近 3000 行（真机 12-08 日志爆量）。
                     Log.forest("清理维护完成，当前无活跃蹲点任务")
                 }
             }

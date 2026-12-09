@@ -54,7 +54,7 @@ object DefaultConfigSeeder {
         "BaseModel/exceptionPauseThreshold" to 3,
         "BaseModel/waitWhenException" to 60,
         "BaseModel/setMaxErrorCount" to 8,
-        // 单模块操作间隔：统一 1000ms 起，低于全局限速由 RpcPacer 兜底
+        // 单模块操作间隔：统一 1000ms 起。全局 RPC 节流已移除，间隔完全由各模块自己控制。
         "AntOrchard/executeInterval" to 1000,
         "GoldenBeanTreasure/executeInterval" to 1000,
         // 森林：并发保持保守，重试与间隔抬到最优

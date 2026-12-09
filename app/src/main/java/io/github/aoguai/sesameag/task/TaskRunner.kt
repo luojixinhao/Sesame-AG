@@ -44,7 +44,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 统一任务调度：管理模块执行顺序、并发、超时、取消和执行结果。
@@ -61,16 +60,19 @@ class CoroutineTaskRunner(allModels: List<Model>) {
 
         /** [LOCAL FEATURE] 未在 ItemPolicies 登记的大项统一放到最后一波，保证不被漏跑。 */
         private const val FALLBACK_WAVE = 9
+
+        /**
+         * [LOCAL FEATURE] 该波次及之后的大项固定留在最后，不参与循环继续的旋转。
+         *
+         * 合种/古树/保护地（wave 4）共用森林能量，必须在森林收完能量之后再跑；
+         * 手动任务与 AI 答题（wave 5）依赖用户交互。把它们提前会直接改变业务结果。
+         */
+        private const val PINNED_TAIL_WAVE = 4
     }
 
     private val taskList: List<ModelTask> = allModels.filterIsInstance<ModelTask>()
 
     // 统计数据
-    private val successCount = AtomicInteger(0)
-    private val failureCount = AtomicInteger(0)
-    private val skippedCount = AtomicInteger(0)
-    private val cancelledCount = AtomicInteger(0)
-    private val deferredCount = AtomicInteger(0)
     private val allTasksSucceeded = AtomicBoolean(true)
     private val taskExecutionTimes = ConcurrentHashMap<String, Long>()
     private var runSessionOwnerUserId: String? = null
@@ -87,6 +89,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         rounds: Int = BaseModel.taskExecutionRounds.value ?: 1
     ) = coroutineScope { // 使用 coroutineScope 创建子作用域
         val startTime = System.currentTimeMillis()
+        // 本轮是否真正开跑。没开跑就不写统计行，否则 summary.log 会多出一条
+        // 复制上一轮数字的“幽灵轮次”，面板的任务轮摘要会跟着出现重复条目。
+        var runStarted = false
         val activeSession = AccountSessionCoordinator.currentSession()
         runSessionOwnerUserId = activeSession?.userId
         runSessionEpoch = activeSession?.sessionEpoch ?: 0L
@@ -111,6 +116,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             maxConcurrency = BaseModel.taskMaxConcurrency.value ?: DEFAULT_MAX_CONCURRENCY
             taskConcurrencyLimiter = Semaphore(maxConcurrency)
             Log.record(TAG, "🚀 开始执行任务流程 (并发数: $maxConcurrency)")
+            runStarted = true
             StatusExport.beginRun()
 
             CustomSettings.loadForTaskRunner()
@@ -137,6 +143,20 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 }
                 val round = roundIndex + 1
                 executeRound(round, rounds, status)
+            }
+
+            // [LOCAL FEATURE] 循环继续游标收尾：屏蔽失效后回到默认波次顺序。
+            runCatching { settleRotationCursor() }
+                .onFailure { Log.printStackTrace(TAG, "循环游标收尾失败", it) }
+
+            // [LOCAL FEATURE] 会话可用的正向证据：本轮有任务真正跑成，且结束时没有处于离线。
+            //
+            // 旧条件用的是 allTasksSucceeded（每个大项都必须 SUCCESS）。真机上当天必然有
+            // 风控/额度耗尽导致的失败项，这个条件几乎永远不成立，于是退避档位一路上调到
+            // 1 小时以上、再也降不下来（真机 12-08 小米 8：进离线 3 次，当天成功数 396 → 171）。
+            // “跑成了任务且没进离线”已经足以证明会话可用，据此清零档位。
+            if ((StatusExport.currentRunCounters()["success"] ?: 0) > 0 && !ApplicationHookConstants.isOffline()) {
+                runCatching { ApplicationHookConstants.noteReloginStableRun() }
             }
 
             val finalCheck = runSessionCheck()
@@ -173,8 +193,10 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                     "⏭ ${runSessionCheckDescription(finalSessionCheck)}，跳过下次调度 owner=$runSessionOwnerUserId session=$runSessionEpoch",
                 )
             }
-            printExecutionSummary(startTime, System.currentTimeMillis())
-            StatusExport.endRun()
+            if (runStarted) {
+                printExecutionSummary(startTime, System.currentTimeMillis())
+                StatusExport.endRun()
+            }
         }
     }
 
@@ -208,7 +230,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         }
 
         val excludedCount = taskList.count { it.isEnable() } - tasksToRun.size
-        if (excludedCount > 0) skippedCount.addAndGet(excludedCount)
+        if (excludedCount > 0) StatusExport.recordCount(TaskExecutionOutcome.SKIPPED, excludedCount)
 
         if (energyOnlyMode) {
             Log.record(TAG, "⏸ 当前为只收能量时间【${BaseModel.energyTime.value}】，本轮仅保留蚂蚁森林任务")
@@ -263,6 +285,31 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         Log.record(TAG, "✅ [第 $round/$totalRounds 轮] 结束，耗时: ${roundTime}ms")
     }
 
+    /**
+     * [LOCAL FEATURE] 一轮跑完后收尾循环游标。
+     *
+     * 只有当游标大项已经不再处于风控屏蔽时才清空：屏蔽还在的话保留游标，
+     * 下一轮继续从它之后起跑，避免反复撞同一个被拒模块。
+     */
+    private fun settleRotationCursor() {
+        val cursor = runCatching {
+            io.github.aoguai.sesameag.core.state.ItemStateStore.rotationStartModel()
+        }.getOrDefault("")
+        if (cursor.isBlank()) return
+        // 大项级屏蔽也算「仍在屏蔽中」，不能只看小项记录。
+        val stillHeld = runCatching {
+            val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(cursor)
+            io.github.aoguai.sesameag.core.guard.RiskGovernor.holdingReason(modelKey) != null ||
+                io.github.aoguai.sesameag.core.state.ItemStateStore.holdingItems(cursor).isNotEmpty()
+        }.getOrDefault(false)
+        if (stillHeld) {
+            Log.record(TAG, "↻ 循环继续保留：「$cursor」仍在风控屏蔽中，下一轮从其后开始")
+            return
+        }
+        runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.clearRotationStartModel() }
+        Log.record(TAG, "↻ 循环继续结束：「$cursor」屏蔽已失效，恢复默认波次顺序")
+    }
+
     private fun CoroutineScope.scheduleTaskBatch(
         round: Int,
         totalRounds: Int,
@@ -277,16 +324,18 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         if (batchSessionCheck !is AccountSessionCheck.Current) {
             allTasksSucceeded.set(false)
             logSessionInvalid("batch_${round}_$batchIndex", batchSessionCheck)
-            skippedCount.addAndGet(tasks.size)
+            StatusExport.recordCount(TaskExecutionOutcome.SKIPPED, tasks.size)
             return emptyList()
         }
         if (ApplicationHookConstants.isOffline()) {
-            skippedCount.addAndGet(tasks.size)
+            StatusExport.recordCount(TaskExecutionOutcome.SKIPPED, tasks.size)
             Log.record(TAG, "⏸ [第 $round/$totalRounds 轮][批次 $batchIndex/$totalBatches] 检测到离线模式，跳过批次")
             return emptyList()
         }
 
-        Log.record(
+        // [LOCAL FEATURE] 批次明细降到 debug：正常运行时每轮都会打印，
+        // 开启任务轮次刷新后会把 record.log 迅速刷满（真机日志爆量的主要来源之一）。
+        Log.debug(
             TAG,
             "🧩 [第 $round/$totalRounds 轮][批次 $batchIndex/$totalBatches] ${tasks.joinToString("、") { it.getName().orEmpty() }}"
         )
@@ -297,12 +346,12 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 if (taskSessionCheck !is AccountSessionCheck.Current) {
                     allTasksSucceeded.set(false)
                     Log.record(TAG, "⏸ 任务 ${task.getName()} 因${runSessionCheckDescription(taskSessionCheck)}而中止")
-                    skippedCount.incrementAndGet()
+                    StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
                     return@async
                 }
                 if (ManualTask.isManualRunning) {
                     allTasksSucceeded.set(false)
-                    skippedCount.incrementAndGet()
+                    StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
                     Log.record(TAG, "⏸ 任务 ${task.getName()} 因手动模式启动而中止")
                     return@async
                 }
@@ -330,6 +379,70 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         }.getOrDefault(false)
     }
 
+    /**
+     * [LOCAL FEATURE] 循环继续：把上轮命中风控的大项排到本轮队尾，从它之后的大项起跑。
+     *
+     * 规则：
+     * - 只在可自由排序的波次内旋转（wave < [PINNED_TAIL_WAVE]）；
+     * - 合种/古树/保护地（wave 4）与手动任务（wave 5）固定留在最后：
+     *   它们共用森林能量，提到前面会在森林收能量之前把能量花掉；
+     * - 命中的大项可能已整体屏蔽而不在待跑列表里，此时按波次比较继续向后旋转；
+     * - 屏蔽窗口结束后游标由 [settleRotationCursor] 清空，回到默认顺序。
+     */
+    private fun rotateFromCursor(batches: List<List<ModelTask>>): List<List<ModelTask>> {
+        if (batches.size < 2) return batches
+        val cursor = runCatching {
+            io.github.aoguai.sesameag.core.state.ItemStateStore.rotationStartModel()
+        }.getOrDefault("")
+        if (cursor.isBlank()) return batches
+
+        val stillHeld = runCatching {
+            val modelKey = io.github.aoguai.sesameag.core.catalog.ItemKey.model(cursor)
+            io.github.aoguai.sesameag.core.guard.RiskGovernor.holdingReason(modelKey) != null ||
+                io.github.aoguai.sesameag.core.state.ItemStateStore.holdingItems(cursor).isNotEmpty()
+        }.getOrDefault(false)
+        if (!stillHeld) {
+            runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.clearRotationStartModel() }
+            return batches
+        }
+
+        fun waveOf(task: ModelTask): Int =
+            io.github.aoguai.sesameag.core.catalog.ItemPolicies
+                .major(task.javaClass.simpleName)?.wave ?: FALLBACK_WAVE
+
+        val flat = batches.flatten()
+        val movable = flat.filter { waveOf(it) < PINNED_TAIL_WAVE }
+        val pinned = flat.filter { waveOf(it) >= PINNED_TAIL_WAVE }
+        if (movable.isEmpty()) return batches
+
+        val cursorWave = io.github.aoguai.sesameag.core.catalog.ItemPolicies
+            .major(cursor)?.wave ?: FALLBACK_WAVE
+        val cursorIndex = movable.indexOfFirst { it.javaClass.simpleName == cursor }
+        val rotated = if (cursorIndex >= 0) {
+            movable.drop(cursorIndex + 1) + movable.take(cursorIndex + 1)
+        } else {
+            // 命中的大项已整体屏蔽、不在待跑列表里：按波次把「之后的大项」提到前面。
+            movable.filter { waveOf(it) > cursorWave } + movable.filter { waveOf(it) <= cursorWave }
+        }
+        if (rotated == movable) return batches
+
+        val startName = rotated.firstOrNull()?.getName() ?: return batches
+        Log.record(TAG, "🔄 循环继续：「$cursor」上轮命中风控，本轮从「$startName」开始")
+
+        // 相邻同波次归批，保持原有并发语义。
+        val grouped = mutableListOf<MutableList<ModelTask>>()
+        var previousWave: Int? = null
+        (rotated + pinned).forEach { task ->
+            val wave = waveOf(task)
+            if (wave != previousWave) {
+                grouped.add(mutableListOf())
+                previousWave = wave
+            }
+            grouped.last().add(task)
+        }
+        return grouped
+    }
+
     private fun buildExecutionBatches(tasks: List<ModelTask>): List<List<ModelTask>> {
         if (tasks.isEmpty()) {
             return emptyList()
@@ -344,7 +457,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 .major(task.javaClass.simpleName)?.wave ?: FALLBACK_WAVE
         }.toSortedMap()
 
-        val batches = byWave.values.map { it.toList() }
+        val batches = rotateFromCursor(byWave.values.map { it.toList() })
         if (batches.isEmpty()) {
             return emptyList()
         }
@@ -391,13 +504,13 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         val taskSessionCheck = runSessionCheck()
         if (taskSessionCheck !is AccountSessionCheck.Current) {
             allTasksSucceeded.set(false)
-            skippedCount.incrementAndGet()
+            StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
             Log.record(TAG, "⏸ ${runSessionCheckDescription(taskSessionCheck)}，跳过: $taskName")
             return
         }
 
         if (ApplicationHookConstants.isOffline()) {
-            skippedCount.incrementAndGet()
+            StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
             Log.record(TAG, "⏸ 检测到离线模式，跳过: $taskName")
             return
         }
@@ -405,7 +518,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         TaskCommon.update()
         if (TaskCommon.IS_ENERGY_TIME && task !is AntForest) {
             allTasksSucceeded.set(false)
-            skippedCount.incrementAndGet()
+            StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
             Log.record(TAG, "⏸ 当前为只收能量时间【${BaseModel.energyTime.value}】，跳过: $taskName")
             return
         }
@@ -414,6 +527,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         val limiter = taskConcurrencyLimiter
         var releaseOnReturn = false
         var executionJob: Deferred<TaskExecutionOutcome>? = null
+        // 结果只允许上报一次：recordTaskOutcome 本身出错时 catch 会再进来，
+        // 不加标记会把同一个任务算成两次，摘要的计数就会再次与面板进度卡不一致。
+        var outcomeRecorded = false
         try {
             limiter.acquire()
             releaseOnReturn = true
@@ -421,18 +537,18 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             val acquiredSlotSessionCheck = runSessionCheck()
             if (acquiredSlotSessionCheck !is AccountSessionCheck.Current) {
                 allTasksSucceeded.set(false)
-                skippedCount.incrementAndGet()
+                StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
                 Log.record(TAG, "⏸ 任务 ${task.getName()} 在等待并发槽位后因${runSessionCheckDescription(acquiredSlotSessionCheck)}而中止")
                 return
             }
             if (ManualTask.isManualRunning) {
                 allTasksSucceeded.set(false)
-                skippedCount.incrementAndGet()
+                StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
                 Log.record(TAG, "⏸ 任务 ${task.getName()} 在等待并发槽位后因手动模式启动而中止")
                 return
             }
             if (ApplicationHookConstants.isOffline()) {
-                skippedCount.incrementAndGet()
+                StatusExport.recordCount(TaskExecutionOutcome.SKIPPED)
                 Log.record(TAG, "⏸ 任务 ${task.getName()} 在等待并发槽位后因离线模式启动而中止")
                 return
             }
@@ -441,8 +557,10 @@ class CoroutineTaskRunner(allModels: List<Model>) {
 
             val job = task.startTask(force = false, rounds = 1)
             executionJob = job
-            // 启动后的槽位只随实际 Job 完成而释放，停止等待超时也不能提前释放。
-            job.invokeOnCompletion { limiter.release() }
+            // 启动后的槽位只随实际 Job 完成而释放；只有取消等待超时后才兜底回收，防止整轮永久卡死。
+            val slotReleased = AtomicBoolean(false)
+            val releaseSlot = { if (slotReleased.compareAndSet(false, true)) limiter.release() }
+            job.invokeOnCompletion { releaseSlot() }
             releaseOnReturn = false
             val outcome = try {
                 awaitTaskOutcome(task, job, taskId, timeout)
@@ -450,22 +568,34 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 if (!job.isCompleted) {
                     withContext(NonCancellable) {
                         job.cancel()
-                        check(task.stopTaskAndWait(TASK_STOP_TIMEOUT_MS) && job.isCompleted) {
-                            "任务取消后 ${TASK_STOP_TIMEOUT_MS}ms 内未退出，停止本轮调度并保留并发占用: $taskId"
+                        if (!task.stopTaskAndWait(TASK_STOP_TIMEOUT_MS) || !job.isCompleted) {
+                            // 取消信号未能让任务退出时只记录并回收槽位，不再抛异常打断整轮统计。
+                            allTasksSucceeded.set(false)
+                            Log.error(
+                                TAG,
+                                "⚠️ 任务取消后 ${TASK_STOP_TIMEOUT_MS}ms 内未退出，回收并发槽位并继续本轮: $taskId",
+                            )
+                            releaseSlot()
                         }
                     }
                 }
             }
-            recordTaskOutcome(taskId, startTime, outcome)
+            outcomeRecorded = true
+            recordTaskOutcome(taskId, task.javaClass.simpleName, startTime, outcome)
         } catch (e: CancellationException) {
             allTasksSucceeded.set(false)
-            cancelledCount.incrementAndGet()
+            val time = System.currentTimeMillis() - startTime
+            if (!outcomeRecorded) {
+                StatusExport.recordOutcome(taskId, TaskExecutionOutcome.CANCELLED, time, task.javaClass.simpleName)
+            }
             Log.record(TAG, "⏸ 任务取消: $taskId (${e.message})")
             throw e
         } catch (e: Exception) {
-            val time = System.currentTimeMillis() - startTime
             allTasksSucceeded.set(false)
-            failureCount.incrementAndGet()
+            val time = System.currentTimeMillis() - startTime
+            if (!outcomeRecorded) {
+                StatusExport.recordOutcome(taskId, TaskExecutionOutcome.FAILED, time, task.javaClass.simpleName)
+            }
             Log.error(TAG, "❌ 失败: $taskId (${e.message})")
             if (executionJob != null) throw e
         } finally {
@@ -518,7 +648,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         }
     }
 
-    private fun recordTaskOutcome(taskId: String, startTime: Long, result: TaskExecutionOutcome) {
+    private fun recordTaskOutcome(taskId: String, modelCode: String, startTime: Long, result: TaskExecutionOutcome) {
         val time = System.currentTimeMillis() - startTime
         val outcome = if (result != TaskExecutionOutcome.FAILED &&
             (runSessionCheck() !is AccountSessionCheck.Current || ApplicationHookConstants.isOffline())
@@ -526,28 +656,23 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         if (outcome != TaskExecutionOutcome.SUCCESS) allTasksSucceeded.set(false)
         when (outcome) {
             TaskExecutionOutcome.SUCCESS -> {
-                successCount.incrementAndGet()
                 taskExecutionTimes[taskId] = time
                 Log.record(TAG, "✅ 完成: $taskId (耗时: ${time}ms)")
             }
             TaskExecutionOutcome.FAILED -> {
-                failureCount.incrementAndGet()
                 Log.error(TAG, "❌ 执行失败: $taskId (耗时: ${time}ms)，详见任务错误记录")
             }
             TaskExecutionOutcome.SKIPPED -> {
-                skippedCount.incrementAndGet()
                 Log.record(TAG, "⏭ 未执行: $taskId (耗时: ${time}ms)")
             }
             TaskExecutionOutcome.CANCELLED -> {
-                cancelledCount.incrementAndGet()
                 Log.record(TAG, "⏸ 中断: $taskId (耗时: ${time}ms)")
             }
             TaskExecutionOutcome.DEFERRED -> {
-                deferredCount.incrementAndGet()
                 Log.record(TAG, "⏳ 待续接: $taskId (耗时: ${time}ms)")
             }
         }
-        StatusExport.recordOutcome(taskId, outcome, time)
+        StatusExport.recordOutcome(taskId, outcome, time, modelCode)
     }
 
     private fun scheduleNext() {
@@ -562,11 +687,6 @@ class CoroutineTaskRunner(allModels: List<Model>) {
     }
 
     private fun resetCounters() {
-        successCount.set(0)
-        failureCount.set(0)
-        skippedCount.set(0)
-        cancelledCount.set(0)
-        deferredCount.set(0)
         allTasksSucceeded.set(true)
         taskExecutionTimes.clear()
     }
@@ -604,9 +724,18 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         val totalTime = endTime - startTime
         val avgTime = if (taskExecutionTimes.isNotEmpty()) taskExecutionTimes.values.average() else 0.0
 
+        // [LOCAL FEATURE] 统计行直接取 StatusExport 的本轮计数，与面板「本轮执行进度」同源。
+        // 这里曾维护一套独立的 AtomicInteger：取消、批量跳过等路径的累加点不同，
+        // 同一轮会出现「进度卡片 成功 6/失败 5」而「任务轮摘要 中断 1」对不上的情况。
+        val counters = StatusExport.currentRunCounters()
+
         Log.summary(TAG, "=== 执行统计 (并发模式) ===")
         Log.summary(TAG, "总耗时: ${totalTime}ms")
-        Log.summary(TAG, "成功: ${successCount.get()} | 失败: ${failureCount.get()} | 跳过: ${skippedCount.get()} | 中断: ${cancelledCount.get()} | 待续接: ${deferredCount.get()}")
+        Log.summary(
+            TAG,
+            "成功: ${counters["success"] ?: 0} | 失败: ${counters["failed"] ?: 0} | 跳过: ${counters["skipped"] ?: 0} | " +
+                "中断: ${counters["cancelled"] ?: 0} | 待续接: ${counters["deferred"] ?: 0}"
+        )
         if (taskExecutionTimes.isNotEmpty()) {
             Log.summary(TAG, "平均耗时: %.0fms".format(avgTime))
         }

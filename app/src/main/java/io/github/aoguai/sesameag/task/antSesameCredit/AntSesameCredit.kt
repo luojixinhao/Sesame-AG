@@ -514,6 +514,9 @@ class AntSesameCredit : ModelTask() {
                 "JOIN" -> TaskFlowPhase.SIGNUP_REQUIRED
                 "CHECKIN" -> TaskFlowPhase.READY_TO_COMPLETE
                 "CHECKED" -> TaskFlowPhase.TERMINAL
+                // RESTART 表示服务端把该目标重置为新周期（今日无法继续推进），按终态处理，
+                // 不再落入 UNKNOWN 分支按小时重复告警。
+                "RESTART" -> TaskFlowPhase.TERMINAL
                 else -> TaskFlowPhase.UNKNOWN
             }
             override fun actionKey(item: TaskFlowItem, action: TaskFlowAction): String = "${action.logName}:${item.id}"

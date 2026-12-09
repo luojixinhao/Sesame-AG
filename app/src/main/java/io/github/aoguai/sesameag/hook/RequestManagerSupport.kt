@@ -55,26 +55,6 @@ internal class RpcLogLimiter(private val intervalMs: Long) {
 }
 
 internal object RpcFallbackJsonFactory {
-    /**
-     * [LOCAL FEATURE] 节流软失败的专用返回码。
-     *
-     * 不能用 [build] 的 `I07`：`I07` 被 [io.github.aoguai.sesameag.core.guard.RiskSignal]
-     * 判定为「会话离线」，会让“本地限速跳过”被误当成“服务端风控”，进而触发全局离线。
-     * 这里用一个明确表示“本地未发送”的码，业务层按普通失败处理即可。
-     */
-    const val PACER_SKIPPED_CODE = "LXSELF_PACER_SKIPPED"
-
-    /** 节流跳过：明确告知调用方“本轮没有发请求”，不含任何风控语义。 */
-    fun buildPacerSkipped(method: String?): String = JSONObject().apply {
-        put("success", false)
-        put("memo", "本地限速跳过，本轮未发送请求")
-        put("resultDesc", "本地限速跳过，本轮未发送请求")
-        put("desc", "本地限速跳过，本轮未发送请求")
-        put("resultCode", PACER_SKIPPED_CODE)
-        put("pacerSkipped", true)
-        if (!method.isNullOrBlank()) put("rpcMethod", method)
-    }.toString()
-
     fun buildDailyRiskStop(method: String?): String = JSONObject().apply {
         put("success", false)
         put("resultCode", "I07")
@@ -86,10 +66,18 @@ internal object RpcFallbackJsonFactory {
 
     fun build(reason: String, method: String?): String {
         val message = "$reason，请稍后再试"
-        val currentOfflineReason = ApplicationHookConstants.offlineReason
-        val currentOfflineDetail = ApplicationHookConstants.offlineReasonDetail
-        val currentOfflineUntilMs = ApplicationHookConstants.offlineUntilMs
-        val authLikeSnapshot = ApplicationHookConstants.getLatestAuthLikeOfflineSnapshot()
+        // [LOCAL FEATURE] 只有「确实处于离线」的请求才附带离线来源。
+        //
+        // 旧实现无条件把最近一次 auth_like 快照写进 offlineSourceCode/offlineSourceMessage，
+        // 于是当天只要出现过一次 `code=2000 登录超时`，之后每个本地失败
+        // （`返回数据为空`、`网络或Bridge不可用`、`账号会话已变化`）都会被
+        // RpcOfflineRisk 读成“又一个会话失效”：再次全局离线 → 冷却升级 → 整天空转。
+        // 真机 12-08 小米 8 因此进离线 3 次、当天成功数从 396 掉到 171。
+        val offlineNow = ApplicationHookConstants.isOffline()
+        val currentOfflineReason = if (offlineNow) ApplicationHookConstants.offlineReason else null
+        val currentOfflineDetail = if (offlineNow) ApplicationHookConstants.offlineReasonDetail else null
+        val currentOfflineUntilMs = if (offlineNow) ApplicationHookConstants.offlineUntilMs else 0L
+        val authLikeSnapshot = if (offlineNow) ApplicationHookConstants.getLatestAuthLikeOfflineSnapshot() else null
         return try {
             JSONObject().apply {
                 put("success", false)
@@ -102,18 +90,12 @@ internal object RpcFallbackJsonFactory {
                 }
                 if (!currentOfflineReason.isNullOrBlank()) {
                     put("offlineReason", currentOfflineReason)
-                } else if (authLikeSnapshot != null) {
-                    put("offlineReason", "auth_like")
                 }
                 if (!currentOfflineDetail.isNullOrBlank()) {
                     put("offlineReasonDetail", currentOfflineDetail)
-                } else if (authLikeSnapshot != null && authLikeSnapshot.detail.isNotBlank()) {
-                    put("offlineReasonDetail", authLikeSnapshot.detail)
                 }
                 if (currentOfflineUntilMs > 0L) {
                     put("offlineUntilMs", currentOfflineUntilMs)
-                } else if (authLikeSnapshot?.active == true && authLikeSnapshot.untilMs > 0L) {
-                    put("offlineUntilMs", authLikeSnapshot.untilMs)
                 }
                 if (authLikeSnapshot != null) {
                     if (authLikeSnapshot.method.isNotBlank()) {

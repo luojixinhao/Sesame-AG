@@ -16,6 +16,9 @@ import kotlinx.coroutines.withTimeout
  */
 object CoroutineUtils {
 
+    /** 等待切片上限：保证 stopTask 的退出窗口内至少能复查一次取消状态。 */
+    private const val CANCEL_CHECK_SLICE_MS = 500L
+
     /**
      * 兼容性延迟方法（同步版本）
      *
@@ -29,9 +32,17 @@ object CoroutineUtils {
         val report = TaskExecutionReport.current()
         report?.ensureCurrent()
         report?.recordActivity(millis)
+        // 分段等待：取消信号一到达就退出，避免一次 15 秒退避把 stopTask 的 5 秒退出窗口撑爆。
         try {
             runBlocking((report?.context ?: EmptyCoroutineContext) + (report?.executionJob ?: EmptyCoroutineContext)) {
-                delay(millis)
+                var remaining = millis
+                while (remaining > 0L) {
+                    // delay 已能感知 Job 取消；主动复查覆盖线程中断等非协程路径。
+                    report?.ensureCurrent()
+                    val slice = minOf(remaining, CANCEL_CHECK_SLICE_MS)
+                    delay(slice)
+                    remaining -= slice
+                }
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -41,12 +52,17 @@ object CoroutineUtils {
         } catch (e: Exception) {
             // 协程暂停异常时由传统线程暂停承接同一 millis 请求；正常路径不会重复执行此等待。
             Log.printStackTrace("协程延迟异常,已尝试降级到 Thread.sleep()", e)
-            report?.ensureCurrent()
-            try {
-                Thread.sleep(millis)
-            } catch (ie: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw ie
+            var remaining = millis
+            while (remaining > 0L) {
+                report?.ensureCurrent()
+                val slice = minOf(remaining, CANCEL_CHECK_SLICE_MS)
+                try {
+                    Thread.sleep(slice)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw ie
+                }
+                remaining -= slice
             }
         }
         report?.ensureCurrent()

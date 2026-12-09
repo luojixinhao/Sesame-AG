@@ -64,6 +64,8 @@ data class ItemTodayCounters(
  * @param blockReason 屏蔽原因（服务端 resultCode 或 `backoff`）
  * @param blockDays 服务端声明的天数（若有），仅用于展示
  * @param intervalMs 当前间隔基线，0 表示由波次决定
+ * @param runCount 真实执行轮数：同一次大项执行内多次登记只算 1 次
+ * @param failCount 真实失败轮数：同一次大项执行内多次登记只算 1 次
  */
 data class ItemState(
     val key: ItemKey,
@@ -85,6 +87,8 @@ data class ItemState(
     val dependsOn: List<String> = emptyList(),
     val today: ItemTodayCounters = ItemTodayCounters(),
     val errors: List<ItemError> = emptyList(),
+    /** 本次执行令牌：用于把同一次大项执行的重复登记折叠成 1 次。 */
+    val runToken: String = "",
 ) {
     /** 是否处于屏蔽/暂停窗口内。 */
     fun isHolding(nowMs: Long): Boolean = when {

@@ -6830,13 +6830,19 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     val forestPropVOList = propListPayload.optJSONArray("forestPropVOList")
                     if (forestPropVOList != null && forestPropVOList.length() > 0) {
                         val propJo = forestPropVOList.getJSONObject(0)
-                        val giveConfigId =
-                            propJo.getJSONObject("giveConfigVO").getString("giveConfigId")
-                        val propName = propJo.getJSONObject("propConfigVO").getString("propName")
+                        // 部分道具没有赠送配置，属于正常业务状态，按“本道具不可赠”跳过而不是抛异常。
+                        val giveConfigVo = propJo.optJSONObject("giveConfigVO")
+                        if (giveConfigVo == null) {
+                            Log.forest("赠送道具跳过[${propJo.optString("propName")}无赠送配置]")
+                            return
+                        }
+                        val giveConfigId = giveConfigVo.optString("giveConfigId")
+                        val propName = propJo.optJSONObject("propConfigVO")?.optString("propName")
+                            ?: propJo.optString("propName")
                         val propGroup = propJo.optString("propGroup")
-                        val propId = propJo.getJSONArray("propIdList").getString(0)
-                        if (propGroup.isBlank()) {
-                            Log.error(TAG, "赠送道具失败: 缺少propGroup")
+                        val propId = propJo.optJSONArray("propIdList")?.optString(0).orEmpty()
+                        if (propGroup.isBlank() || giveConfigId.isBlank() || propId.isBlank()) {
+                            Log.forest("赠送道具跳过[$propName]缺少必要字段")
                             return
                         }
                         val giveResultPayload = unwrapResData(JSONObject(
