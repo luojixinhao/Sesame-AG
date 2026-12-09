@@ -46,6 +46,31 @@ object RiskSignal {
         "访问受限", "訪問受限", "访问被拒绝", "訪問被拒絕", "访问异常", "訪問異常",
     )
 
+    /**
+     * [LOCAL FEATURE] 本地包装出来的失败文案，不构成服务端风控。
+     *
+     * `RpcFallbackJsonFactory.build` 会把本地的网络/空响应/会话问题拼成
+     * `「…，请稍后再试」` 且 `resultCode=I07`。旧逻辑把这类文案里的 `访问受限`
+     * 当成硬阻断，于是**一次**共用查询接口被拒，就会把整个小项按小时冻结。
+     */
+    private val LOCAL_FAILURE_MARKERS = listOf("请稍后再试", "离线模式")
+
+    /**
+     * [LOCAL FEATURE] 本次响应是否是「本地包装的失败」，而非服务端真实信号。
+     *
+     * `RpcFallbackJsonFactory` 会把网络/空响应拼成 `resultCode=I07` + `…请稍后再试`。
+     * 这类响应既不是风控，也不能算作会话失效的证据：真机上网络抖动一次就可能让
+     * 多个大项都返回它，若计入证据会把「网络差」误升级成「会话掉线」。
+     */
+    fun isLocalFailure(
+        code: String,
+        message: String,
+    ): Boolean {
+        val safeCode = code.trim().ifBlank { extractCodeFromText(message) }
+        if (safeCode != "I07") return false
+        return LOCAL_FAILURE_MARKERS.any { message.contains(it) }
+    }
+
     /** 频控。 */
     private val FREQUENCY_CODES = setOf(
         "PLUGIN_FREQUENCY_INTERCEPT",
@@ -69,11 +94,41 @@ object RiskSignal {
     private val OFFLINE_CODES = setOf("I07", "2000")
     private val OFFLINE_KEYWORDS = listOf("离线模式", "登录超时", "请重新登录")
 
+    /**
+     * [LOCAL FEATURE] “重新登录”类会话信号。
+     *
+     * 与普通离线的区别：会话已失效，光等离线冷却不会自愈，必须等一段时间后重载宿主会话。
+     * 只按文案判定：I07/2000 也被离线包装复用，不能仅凭返回码认定会话失效。
+     */
+    private val RELOGIN_KEYWORDS = listOf("登录超时", "请重新登录", "重新登录")
+
+    /** 是否为“重新登录”类会话信号。 */
+    fun isReloginSignal(message: String): Boolean =
+        message.isNotBlank() && RELOGIN_KEYWORDS.any { message.contains(it) }
+
     /** 文案暗示整模块受限。 */
     private val MODULE_WIDE_PATTERNS = listOf(
         Regex("暂时无法使用(蚂蚁森林|芭芭农场|蚂蚁庄园|蚂蚁新村|神奇海洋|芝麻信用|蚂蚁森林合种)"),
         Regex("无法使用(蚂蚁森林|芭芭农场|蚂蚁庄园|蚂蚁新村|神奇海洋)"),
     )
+
+    /**
+     * [LOCAL FEATURE] 从描述串里回捞返回码。
+     *
+     * 离线包装会把原始响应拼成 `method=… code=… msg=… reason=…` 丢进描述串，
+     * 结构化 code 字段此时是空的。不回捞的话，面板上的风控条目永远没有 code，
+     * 用户拿到“来源”也无从判断到底是被限流、验证还是会话失效。
+     */
+    private val CODE_IN_TEXT_PATTERN = Regex("""(?:^|\s)code=([^\s|,;]+)""")
+
+    fun extractCodeFromText(text: String): String =
+        CODE_IN_TEXT_PATTERN.find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+    /** [LOCAL FEATURE] 从描述串里回捞 RPC 方法名，作为可归因的“来源”。 */
+    private val METHOD_IN_TEXT_PATTERN = Regex("""(?:^|\s)(?:method|rpc)=([^\s|,;]+)""")
+
+    fun extractMethodFromText(text: String): String =
+        METHOD_IN_TEXT_PATTERN.find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
 
     private val DAY_PATTERN = Regex("""(\d+)\s*天(?:后|後)?(?:再试|可|才能|后)""")
     private val HOUR_PATTERN = Regex("""(\d+)\s*(?:小时|小時|h)(?:后|後)?(?:再试|可|才能|后)""")
@@ -87,13 +142,22 @@ object RiskSignal {
     private const val MIN_BLOCK_MS = 1L * MINUTE_MS
     private const val MAX_BLOCK_MS = 30L * DAY_MS
 
-    /** 退避阶梯（用于无天数的惩罚）。 */
+    /**
+     * 退避阶梯（用于无天数的惩罚）。
+     *
+     * [LOCAL FEATURE] 阶梯必须按「一轮任务的分钟级尺度」设计，不能按小时。
+     * 真机 12-08 证据：`AntForest/collectEnergy` 一次 HARD_BLOCK 就被屏蔽 8 小时 48 分，
+     * 当天森林 78 个小项完成数停在 0；`battleForFriends`、`enableGameCenter` 同样被按小时冻结。
+     * 这些信号绝大多数是**共用查询接口**被限流（`queryCombineBiz`、`queryPropList`…），
+     * 等几分钟就能恢复，按小时屏蔽直接把整天任务停掉——完成量必然比老版本少。
+     * 现在改为 5→10→20→40→60 分钟，仍能对反复命中的小项逐级拉长，但不会停摆整日。
+     */
     private val BACKOFF_LADDER_MS = longArrayOf(
-        1 * HOUR_MS,
-        2 * HOUR_MS,
-        4 * HOUR_MS,
-        8 * HOUR_MS,
-        24 * HOUR_MS,
+        5 * MINUTE_MS,
+        10 * MINUTE_MS,
+        20 * MINUTE_MS,
+        40 * MINUTE_MS,
+        60 * MINUTE_MS,
     )
 
     /**
@@ -110,11 +174,17 @@ object RiskSignal {
         nowMs: Long = System.currentTimeMillis(),
         priorRiskCount: Int = 0,
     ): RiskVerdict {
-        val safeCode = code.trim()
+        // [LOCAL FEATURE] 部分调用点只能拿到拼好的描述串（如离线包装里的
+        // `method=xxx code=2000 msg=登录超时`），结构化 code 为空。
+        // 这里从文案里回捞一次，否则风控命中的码会一直是空，面板无法给出精确归因。
+        val safeCode = code.trim().ifBlank { extractCodeFromText(message) }
         val safeMessage = message.trim()
+        // [LOCAL FEATURE] 本地包装的失败文案只表示“这次没发出去/没拿到”，
+        // 不能升级成服务端惩罚或硬阻断：真机 12-08 有小项因此被冻结 8 小时 48 分。
+        val localFailure = safeCode == "I07" && LOCAL_FAILURE_MARKERS.any { safeMessage.contains(it) }
 
         // 1. 惩罚：优先看返回码，再看文案。
-        if (safeCode in PUNISH_CODES || PUNISH_KEYWORDS.any { safeMessage.contains(it) }) {
+        if (!localFailure && (safeCode in PUNISH_CODES || PUNISH_KEYWORDS.any { safeMessage.contains(it) })) {
             val parsed = parsePunishDuration(safeMessage, nowMs)
             val days = if (parsed > 0) {
                 ((parsed + DAY_MS - 1) / DAY_MS).toInt()
@@ -136,19 +206,23 @@ object RiskSignal {
             )
         }
 
-        // 2. 验证。
+        // 2. 会话离线必须排在验证/硬阻断之前。
+        // [LOCAL FEATURE] 真机日志里出现过 `code=2000 msg=登录超时，请重新登录。 reason=访问受限`：
+        // 会话已失效，等待和重试都不会自愈，唯一恢复路径是重载会话。
+        // 若让硬阻断关键词先行命中，就会被判成 HARD_BLOCK，从而既不进入全局离线、
+        // 又因为共用接口无法归因到单个小项而彻底不处理，请求持续被拒绝。
+        if (safeCode in OFFLINE_CODES || OFFLINE_KEYWORDS.any { safeMessage.contains(it) }) {
+            return RiskVerdict(RiskLevel.OFFLINE, safeCode, safeMessage)
+        }
+
+        // 3. 验证。
         if (safeCode in VERIFY_CODES || VERIFY_KEYWORDS.any { safeMessage.contains(it, ignoreCase = true) }) {
             return RiskVerdict(RiskLevel.VERIFY, safeCode, safeMessage, moduleWide = isModuleWide(safeMessage))
         }
 
-        // 3. 硬阻断。
-        if (HARD_BLOCK_KEYWORDS.any { safeMessage.contains(it) }) {
+        // 4. 硬阻断。
+        if (!localFailure && HARD_BLOCK_KEYWORDS.any { safeMessage.contains(it) }) {
             return RiskVerdict(RiskLevel.HARD_BLOCK, safeCode, safeMessage, moduleWide = isModuleWide(safeMessage))
-        }
-
-        // 4. 会话离线。
-        if (safeCode in OFFLINE_CODES || OFFLINE_KEYWORDS.any { safeMessage.contains(it) }) {
-            return RiskVerdict(RiskLevel.OFFLINE, safeCode, safeMessage)
         }
 
         // 5. 频控。

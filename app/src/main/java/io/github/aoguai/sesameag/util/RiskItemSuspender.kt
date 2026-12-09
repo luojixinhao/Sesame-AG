@@ -1,25 +1,21 @@
 package io.github.aoguai.sesameag.util
 
-import io.github.aoguai.sesameag.data.Config
-import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
-import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
-import io.github.aoguai.sesameag.model.modelFieldExt.TextModelField
-import io.github.aoguai.sesameag.util.maps.UserMap
-import org.json.JSONObject
 
 /**
- * [LOCAL FEATURE] 风控项自动屏蔽
+ * [LOCAL FEATURE] 风控来源归因。
  *
- * 风控命中时自动关闭命中的配置小项一段时间，并在到期后恢复原值。
- * 屏蔽状态按账号持久化，既修改配置文件（设置页可见关闭），也在运行时二次拦截。
+ * 这里只保留「RPC 方法名 / 调用栈 → 具体小项」的解析能力，供 [io.github.aoguai.sesameag.core.guard.RiskGovernor]
+ * 精确屏蔽命中项。
+ *
+ * 旧实现的屏蔽记录（`riskItemSuspendRecords`，默认 24 小时，且会写配置）已整体移除：
+ * 时长统一由 [io.github.aoguai.sesameag.core.guard.RiskSignal] 的分钟级阶梯决定，
+ * 屏蔽状态统一落在 `lxself-state.json`。真机 12-08 Note11 证据：旧路径把一次 1009
+ * 记成 17 小时，RiskGovernor 算出的 5→60 分钟退避被覆盖，命中一次就停一整天。
  */
 object RiskItemSuspender {
     private const val TAG = "风控屏蔽"
-    private const val STORE_KEY = "riskItemSuspendRecords"
-    private const val DEFAULT_SUSPEND_MS = 24L * 60 * 60 * 1000L
-    private const val SYNC_INTERVAL_MS = 60_000L
 
     /** 少数命名不一致的来源显式登记，优先级高于自动推断。 */
     private val explicitTargets = listOf(
@@ -44,139 +40,6 @@ object RiskItemSuspender {
         "sesamecredit" to "AntSesameCredit",
         "zhima" to "AntSesameCredit",
     ).sortedByDescending { it.first.length }
-
-    @Volatile
-    private var lastUnresolvedLogAtMs: Long = 0L
-    private const val UNRESOLVED_LOG_INTERVAL_MS = 60_000L
-
-    private data class Record(
-        val modelCode: String,
-        val fieldCode: String,
-        val untilMs: Long,
-        val originalValue: Boolean,
-        val source: String,
-        val detail: String,
-    ) {
-        fun toJson(): JSONObject = JSONObject()
-            .put("modelCode", modelCode)
-            .put("fieldCode", fieldCode)
-            .put("untilMs", untilMs)
-            .put("originalValue", originalValue)
-            .put("source", source)
-            .put("detail", detail)
-
-        companion object {
-            fun fromJson(value: Any?): Record? {
-                val json = value as? JSONObject ?: return null
-                val modelCode = json.optString("modelCode")
-                val fieldCode = json.optString("fieldCode")
-                if (modelCode.isBlank() || fieldCode.isBlank()) return null
-                return Record(
-                    modelCode = modelCode,
-                    fieldCode = fieldCode,
-                    untilMs = json.optLong("untilMs", 0L),
-                    originalValue = json.optBoolean("originalValue", true),
-                    source = json.optString("source"),
-                    detail = json.optString("detail"),
-                )
-            }
-        }
-    }
-
-    @Volatile
-    private var records: Map<String, Record> = emptyMap()
-
-    @Volatile
-    private var lastSyncAtMs: Long = 0L
-
-    private fun currentUserId(): String? =
-        AccountSessionCoordinator.currentUserId()?.takeIf { it.isNotBlank() }
-            ?: UserMap.currentUid?.takeIf { it.isNotBlank() }
-
-    private fun currentStore(): UserDataStore? = currentUserId()?.let(UserDataStoreManager::getInstance)
-
-    private fun loadRecords(): Map<String, Record> {
-        val raw = currentStore()?.get(STORE_KEY, String::class.java) ?: return emptyMap()
-        if (raw.isBlank()) return emptyMap()
-        return runCatching {
-            val root = JSONObject(raw)
-            buildMap {
-                root.keys().forEach { key ->
-                    Record.fromJson(root.opt(key))?.let { put(key, it) }
-                }
-            }
-        }.getOrElse { error ->
-            Log.printStackTrace(TAG, "读取风控屏蔽记录失败", error)
-            emptyMap()
-        }
-    }
-
-    private fun saveRecords(value: Map<String, Record>) {
-        val store = currentStore() ?: return
-        val root = JSONObject()
-        value.forEach { (key, record) -> root.put(key, record.toJson()) }
-        runCatching { store.put(STORE_KEY, root.toString()) }
-            .onFailure { Log.printStackTrace(TAG, "保存风控屏蔽记录失败", it) }
-    }
-
-    private fun findField(modelCode: String, fieldCode: String): BooleanModelField? =
-        Model.getModelConfigMap()[modelCode]?.fields?.get(fieldCode) as? BooleanModelField
-
-    private fun fieldLabel(record: Record): String =
-        findField(record.modelCode, record.fieldCode)?.name?.takeIf { it.isNotBlank() }
-            ?: "${record.modelCode}.${record.fieldCode}"
-
-    /** 用于日志与“当前风控屏蔽项”只读配置项：小项名称 + 所属模块 + 恢复时间。 */
-    private fun formatActive(now: Long = System.currentTimeMillis()): String {
-        val source = if (lastSyncAtMs == 0L) loadRecords() else records
-        val active = source.values
-            .filter { it.untilMs > now }
-            .sortedBy { it.untilMs }
-        if (active.isEmpty()) return "无"
-        return active.joinToString("\n") { record ->
-            "${fieldLabel(record)} [${record.modelCode}.${record.fieldCode}] → ${TimeUtil.getCommonDate(record.untilMs)} 恢复（来源：${record.source}）"
-        }
-    }
-
-    /** [LOCAL FEATURE] 当前生效的屏蔽项，供状态导出与 dashboard 使用。 */
-    data class SuspendedItem(
-        val modelCode: String,
-        val fieldCode: String,
-        val label: String,
-        val untilMs: Long,
-        val source: String,
-        val detail: String,
-    )
-
-    fun activeItems(now: Long = System.currentTimeMillis()): List<SuspendedItem> {
-        val source = if (lastSyncAtMs == 0L) loadRecords() else records
-        return source.values
-            .filter { it.untilMs > now }
-            .sortedBy { it.untilMs }
-            .map {
-                SuspendedItem(
-                    modelCode = it.modelCode,
-                    fieldCode = it.fieldCode,
-                    label = fieldLabel(it),
-                    untilMs = it.untilMs,
-                    source = it.source,
-                    detail = it.detail,
-                )
-            }
-    }
-
-    /**
-     * 刷新当前屏蔽清单的展示文本。
-     *
-     * [LOCAL FEATURE] 不再写入配置字段 `BaseModel.riskSuspendedItems`，也不再持久化配置：
-     * 屏蔽清单是运行时状态，dashboard 直接从 `lxself-state.json` 读取；设置页通过
-     * [activeItems] 只读展示。这样避免状态污染配置，也避免触发外部镜像。
-     */
-    fun refreshSuspendedItemsField(log: Boolean = false): String {
-        val text = formatActive()
-        if (log) Log.record(TAG, "当前风控屏蔽项[$text]")
-        return text
-    }
 
     private fun normalized(text: String): String =
         text.lowercase().replace(Regex("[^a-z0-9\u4e00-\u9fa5]"), "")
@@ -224,8 +87,8 @@ object RiskItemSuspender {
             Thread.currentThread().stackTrace.forEach { frame ->
                 matchFieldByText(modelCode, normalized(frame.methodName))?.let { return it }
             }
-            // 无法定位具体小项时，回退屏蔽模块总开关，确保下次运行不再触发同一模块的风控。
-            if (findField(modelCode, "enable") != null) return modelCode to "enable"
+            // [LOCAL FEATURE] 无法定位到具体小项时不再回退屏蔽模块总开关：
+            // 那会让一个功能的失败拖停整个模块，用户要求只停命中项、其余任务继续。
         }
 
         // 来源只有模块 TAG 时，用调用栈中的方法名定位具体小项，避免误伤整个模块。
@@ -239,116 +102,23 @@ object RiskItemSuspender {
         return null
     }
 
-    private fun persistConfig() {
-        // [LOCAL FEATURE] 已停用：风控屏蔽不再写配置（配置只允许人工修改）。
-        // 保留空实现以兼容可能存在的旧调用点。
-    }
-
     /**
-     * 风控命中时调用。返回 true 表示本次命中已归因到某个配置小项并执行屏蔽。
-     */
-    fun onRiskDetected(
-        source: String,
-        code: String,
-        message: String,
-    ): Boolean {
-        if (BaseModel.riskItemSuspendEnabled.value != true) return false
-        // 首次命中前先加载已有记录，避免 saveRecords 只写新记录而覆盖其它屏蔽项。
-        if (lastSyncAtMs == 0L) {
-            records = loadRecords()
-            lastSyncAtMs = System.currentTimeMillis()
-        }
-        val target = resolveTarget(source)
-        if (target == null) {
-            val now = System.currentTimeMillis()
-            if (now - lastUnresolvedLogAtMs >= UNRESOLVED_LOG_INTERVAL_MS) {
-                lastUnresolvedLogAtMs = now
-                Log.record(TAG, "命中风控但未能归因到配置小项，本次不屏蔽 | source=$source code=$code")
-            }
-            return false
-        }
-        val (modelCode, fieldCode) = target
-        val field = findField(modelCode, fieldCode) ?: return false
-        if (field.value != true) return false
-
-        val now = System.currentTimeMillis()
-        val key = "$modelCode|$fieldCode"
-        if (records[key]?.let { it.untilMs > now } == true) return false
-
-        val hours = BaseModel.riskItemSuspendHours.value?.toLong()?.takeIf { it > 0L } ?: 24L
-        val durationMs = (hours * 3_600_000L).takeIf { it > 0L } ?: DEFAULT_SUSPEND_MS
-        val record = Record(
-            modelCode = modelCode,
-            fieldCode = fieldCode,
-            untilMs = now + durationMs,
-            originalValue = true,
-            source = source,
-            detail = "$code ${message.take(120)}".trim(),
-        )
-        val updated = records.toMutableMap().apply { put(key, record) }
-        saveRecords(updated)
-        records = updated
-        // [LOCAL FEATURE] 不再写配置：屏蔽改为写入 lxself-state.json，
-        // 设置页的开关始终等于用户自己的选择。
-        runCatching {
-            io.github.aoguai.sesameag.core.state.ItemStateStore.block(
-                key = io.github.aoguai.sesameag.core.catalog.ItemKey(modelCode, fieldCode),
-                untilMs = record.untilMs,
-                reason = code.ifBlank { "suspend" },
-                source = source,
-            )
-        }.onFailure { Log.printStackTrace(TAG, "写入风控屏蔽状态失败", it) }
-
-        Log.record(
-            TAG,
-            "命中风控，已屏蔽「${field.name}」[$modelCode.$fieldCode] 至 ${TimeUtil.getCommonDate(record.untilMs)} | $source | ${record.detail}",
-        )
-        runCatching {
-            Notify.sendAlert(
-                "功能被服务端限制",
-                "${field.name} 已暂停，${durationMs / 3_600_000L} 小时后自动恢复（配置未修改）",
-            )
-        }
-        refreshSuspendedItemsField()
-        // 不在此处重载配置：重载会清除离线状态。统一等待离线冷却到期后由看门狗重载。
-        return true
-    }
-
-    /**
-     * 旧实现的字段强制关闭逻辑已彻底移除：配置只读，屏蔽只写状态。
-     */
-    fun enforceForModel(modelCode: String) {
-        // 配置只读：不变更任何字段。实际跳过由 RiskGovernor 在 ModelTask.check() 中判断。
-        if (lastSyncAtMs == 0L) restoreExpiredIfNeeded()
-    }
-
-    /**
-     * 到期清理屏蔽记录。
+     * [LOCAL FEATURE] 把来源精确解析成小项键，供风控治理统一屏蔽。
      *
-     * [LOCAL FEATURE] 不再把开关写回 `true`：屏蔽只存在于状态文件里，
-     * 到期只需清状态，用户的配置从未被改动，因此无需“恢复”。
+     * 返回 null 表示无法定位到具体小项（调用方应放弃屏蔽，避免连坐整个模块）。
      */
-    fun restoreExpiredIfNeeded() {
-        val now = System.currentTimeMillis()
-        if (lastSyncAtMs != 0L && now - lastSyncAtMs < SYNC_INTERVAL_MS) return
-        lastSyncAtMs = now
+    fun resolveItemKey(source: String): io.github.aoguai.sesameag.core.catalog.ItemKey? {
+        // [LOCAL FEATURE] 先用目录里显式登记的 rpcHints 精确匹配：
+        // 共用查询接口（如 `alipay.antforest.forest.h5.queryCombineBiz`）在方法名里
+        // 看不出具体小项，只有 rpcHints 才能把它对上号。
+        io.github.aoguai.sesameag.core.catalog.ItemCatalog
+            .matchByToken(source)
+            ?.takeUnless { it.isModelLevel }
+            ?.let { return it }
 
-        val stored = loadRecords()
-        val active = mutableMapOf<String, Record>()
-        val expired = mutableListOf<Record>()
-        stored.forEach { (key, record) ->
-            if (record.untilMs > now) active[key] = record else expired.add(record)
-        }
-
-        if (expired.isNotEmpty()) {
-            saveRecords(active)
-            records = active
-            expired.forEach { record ->
-                Log.record(TAG, "风控屏蔽到期，解除 [${record.modelCode}.${record.fieldCode}]（配置未改动）")
-            }
-        } else {
-            records = active
-        }
-        refreshSuspendedItemsField(log = expired.isNotEmpty())
+        val (modelCode, fieldCode) = resolveTarget(source) ?: return null
+        // 大项总开关不是"具体小项"，屏蔽它等于停整个模块。
+        if (fieldCode == "enable") return null
+        return io.github.aoguai.sesameag.core.catalog.ItemKey(modelCode, fieldCode)
     }
 }

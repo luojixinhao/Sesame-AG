@@ -118,7 +118,7 @@ object ItemPolicies {
         val switchAndParam = buildMap {
         // ---------- 基础 ----------
         putAll(params("BaseModel",
-            "checkInterval", "offlineCooldown", "riskItemSuspendHours", "taskExecutionRounds",
+            "checkInterval", "offlineCooldown", "taskExecutionRounds",
             "taskMaxConcurrency", "taskOrderMode", "taskOrderPriority", "taskTimeout",
             "modelSleepTime", "execAtTimeList", "wakenAtTimeList", "energyTime",
             "timedTaskModel", "waitWhenException", "exceptionPauseThreshold",
@@ -214,11 +214,34 @@ object ItemPolicies {
         putAll(consume("GoldenBeanTreasure", "goldenBeanMallExchange"))
 
         // ---------- 蚂蚁新村 ----------
-        putAll(onceDaily("AntStall", "stallAutoTask", "roadmap", "stallDonate"))
+        // 摆摊/收摊/新村任务共用 `com.alipay.antstall.shop.list`，方法名本身无法区分，
+        // 所以调用点用 ItemContext 显式标注归属；这里的 rpcHints 只覆盖各自动作独有的接口。
+        putAll(onceDaily("AntStall", "roadmap", "stallDonate"))
         putAll(consume("AntStall",
-            "stallAutoOpen", "stallAutoClose", "stallAutoTicket", "stallThrowManure",
+            "stallAutoTicket", "stallThrowManure",
             "stallInviteShop", "stallAllowOpenReject", "stallInviteRegister", "stallAssistFriend",
         ))
+        put(
+            "AntStall/stallAutoTask",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.ONCE_DAILY, onceDaily = true,
+                rpcHints = listOf("antstall.task.list", "antiep.finishTask", "antiep.receiveTaskAward"),
+            ),
+        )
+        put(
+            "AntStall/stallAutoOpen",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.user.shop.open", "antstall.user.shop.oneKeyInviteOpenShop"),
+            ),
+        )
+        put(
+            "AntStall/stallAutoClose",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.user.shop.close"),
+            ),
+        )
         putAll(params("AntStall",
             "stallOpenType", "stallOpenList", "stallSelfOpenTime", "stallTicketType",
             "stallTicketList", "stallThrowManureType", "stallThrowManureList",

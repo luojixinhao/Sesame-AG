@@ -56,6 +56,11 @@ object AntStallRpcCall {
 
     /**
      * @brief 获取商店列表
+     *
+     * 该接口被摆摊、收摊、新村任务三处共用，光看方法名无法判断命中风控的是哪个小项。
+     * 调用方必须用 [ItemContext.with] 包住整个业务动作（含随后的响应校验），
+     * 否则风控只能记成“未归因”，无法屏蔽到具体小项。
+     *
      * @return 响应字符串
      */
     fun shopList(): String {

@@ -305,6 +305,9 @@ class AntSports : ModelTask() {
     private var syncStepHookLogged: Boolean = false
     private val syncStepInProgress = AtomicBoolean(false)
 
+    /** 宿主未提供该类时只提示一次；免得多轮调度重复打印完整堆栈。 */
+    private val missingSyncStepClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     // 配置字段
     internal lateinit var walk: BooleanModelField
     private lateinit var walkPathTheme: ChoiceModelField
@@ -1668,8 +1671,14 @@ class AntSports : ModelTask() {
         )
 
         for (className in candidateClassNames) {
+            if (className in missingSyncStepClasses) continue
             val rpcManagerClass = runCatching { loader.loadClass(className) }
-                .onFailure { Log.printStackTrace(TAG, "主动同步类加载失败[class=$className]", it) }
+                .onFailure {
+                    // 宿主版本不含该类是常态，一轮只记一条；完整堆栈仅在首次尝试时保留。
+                    if (missingSyncStepClasses.add(className)) {
+                        Log.sports("主动同步类在当前宿主不存在，后续不再尝试[class=$className]")
+                    }
+                }
                 .getOrNull() ?: continue
             val syncMethods = findSyncStepMethods(rpcManagerClass)
             if (syncMethods.isEmpty()) {

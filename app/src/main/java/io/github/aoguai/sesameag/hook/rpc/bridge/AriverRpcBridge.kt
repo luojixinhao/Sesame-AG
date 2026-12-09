@@ -207,40 +207,83 @@ class AriverRpcBridge : RpcBridge {
             }
         }
 
+    /**
+     * [LOCAL FEATURE] 解析本次 RPC 是否应被小项级风控屏蔽。
+     *
+     * @return 命中的屏蔽小项；未命中或无法精确到小项时返回 null（交给大项级检查）。
+     */
+    private fun resolveBlockedItem(requestMethod: String?): io.github.aoguai.sesameag.core.catalog.ItemKey? {
+        val context = io.github.aoguai.sesameag.core.guard.ItemContext.current()
+        // 显式上下文已精确到小项时直接用，避免再猜。
+        if (context != null && !context.isModelLevel) {
+            return context.takeIf { io.github.aoguai.sesameag.core.guard.RiskGovernor.isHolding(it) }
+        }
+        val guessed = requestMethod
+            ?.takeIf { it.isNotBlank() }
+            ?.let { io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByToken(it) }
+            ?: return null
+        if (guessed.isModelLevel) return null
+        return guessed.takeIf { io.github.aoguai.sesameag.core.guard.RiskGovernor.isHolding(it) }
+    }
+
     private fun handleAuthLikeError(
         rpcEntity: RpcEntity,
         methodName: String?,
+        code: String,
+        message: String,
         reason: String,
         offlineDetail: String = reason,
         count: Int,
     ): RpcEntity? {
         maxErrorCount.set(0)
         val wasOffline = io.github.aoguai.sesameag.hook.ApplicationHookConstants.offline
-        val cooldownMs = offlineCooldownMs()
-        // [LOCAL FEATURE] 风控归因到具体配置小项并自动屏蔽；无法归因时由 Suspender 记录原因。
-        if (!wasOffline) {
-            runCatching {
-                io.github.aoguai.sesameag.util.RiskItemSuspender.onRiskDetected(
-                    methodName ?: "rpc",
-                    "",
-                    offlineDetail,
-                )
-            }.onFailure { Log.printStackTrace(TAG, "风控项归因失败", it) }
-        }
+        // [LOCAL FEATURE] 统一交给 RiskGovernor 分级 + 决策：
+        // 验证/硬阻断/单次会话超时都只屏蔽命中的小项，其余任务继续跑（用户要求）。
+        //
+        // 必须传服务端原始 code/message，不能用 offlineDetail：
+        // 后者是这里拼给日志看的描述串，其中的 `reason=访问受限` 是本地标签而非服务端文案。
+        // 真机 12-07 因此把 `code=2000 msg=登录超时` 判成 HARD_BLOCK，随后既没暂停也没恢复。
+        // 真机 12-08 Note11 反向踩坑：单个 `orchardIndex` 的 2000 被判成全局离线，
+        // 每轮只跑到农场就被打断，全天停在「成功 0 / 失败 1 / 中断 2」。
+        // 现在是否进入离线由 RiskGovernor 回填的 needsGlobalOffline 决定（多证据才升级），
+        // 这里不再自行 enterOffline，避免绕过治理判定。
+        val verdict = runCatching {
+            io.github.aoguai.sesameag.core.guard.RiskGovernor.onSignal(
+                source = methodName ?: "rpc",
+                code = code,
+                message = message,
+            )
+        }.onFailure { Log.printStackTrace(TAG, "风控分级失败", it) }.getOrNull()
+        val needsGlobalOffline = verdict?.needsGlobalOffline == true
+        // [LOCAL FEATURE] 风控归因已由上面的 RiskGovernor 统一完成（分级 + 阶梯退避 + 只写状态）。
+        // 旧 RiskItemSuspender.onRiskDetected 必须删除：它按 riskItemSuspendHours（默认 24 小时）
+        // 重新屏蔽一次，会把 RiskGovernor 算出的分钟级退避覆盖成整天。
+        // 真机 12-08 Note11 证据：`AntSports/sportsTasks`、`AntMember/memberTask` 被 1009 计成
+        // 「17 小时」，远超 RiskSignal 的 5→60 分钟阶梯，等于命中一次就停一整天。
         // 常驻标题与离线告警统一由 enterOffline 单点驱动，此处不再重复设置/发送
-        if (!wasOffline) {
-            io.github.aoguai.sesameag.hook.ApplicationHookConstants.enterOffline(
-                cooldownMs,
-                "auth_like",
-                offlineDetail,
+        if (!wasOffline && !needsGlobalOffline && verdict?.isRisk == true) {
+            Log.record(
+                TAG,
+                "命中${verdict.level}，已屏蔽命中项并继续其余任务 | $offlineDetail",
             )
         }
 
         val shouldTryRelogin =
             BaseModel.timeoutRestart.value == true &&
                 shouldNotifyNow(lastReloginAtMs, reloginIntervalMs)
+        val isRelogin = io.github.aoguai.sesameag.core.guard.RiskSignal.isReloginSignal(offlineDetail)
         if (!wasOffline && shouldTryRelogin) {
-            Log.record(TAG, "尝试重新登录")
+            // [LOCAL FEATURE] 恢复主动重新登录广播。
+            //
+            // 上一版把 isRelogin 也挡在这里，只留“等冷却”。但真机上会话掉线后
+            // **干等不会自愈**：老版本正是靠这条广播把登录态拉回来，当天完成量才稳定在 396。
+            // 只等冷却的结果是 12-08 进离线 3 次、当天成功数掉到 171。
+            // 广播本身有 10 秒最小间隔，不会形成风暴；它只触发宿主重新登录，
+            // 不切换前台（前台位置由 ApplicationResumeCoordinator 快照保证）。
+            Log.record(
+                TAG,
+                if (isRelogin) "检测到重新登录，发送重新登录广播并等待冷却重载" else "尝试重新登录",
+            )
             io.github.aoguai.sesameag.hook.ApplicationHookUtils
                 .reLoginByBroadcast()
         }
@@ -463,6 +506,16 @@ class AriverRpcBridge : RpcBridge {
                         captureNote = "blocked_by_offline"
                         return@dispatch false
                     }
+                    // [LOCAL FEATURE] 小项级风控屏蔽：只拦当前正在执行的这个小项，
+                    // 同模块的其它功能与其它大项照常请求。
+                    // 归因优先用显式上下文，其次按本次 RPC 方法名反查；
+                    // 只有确实定位到具体小项时才拦截，大项级交由 ModelTask.check() 整项跳过。
+                    val blockedItem = resolveBlockedItem(requestMethod)
+                    if (blockedItem != null) {
+                        captureNote = "blocked_by_item_risk:$blockedItem"
+                        rpcEntity.settingsRefresh?.failed = true
+                        return@dispatch false
+                    }
                     if (!WorkflowRootGuard.isExecutionAllowed()) {
                         Log.record(TAG, "必需权限或使用协议未就绪，已拒绝 RPC 请求")
                         rpcEntity.settingsRefresh?.failed = true
@@ -623,8 +676,13 @@ class AriverRpcBridge : RpcBridge {
                         val code = RpcOfflineRisk.extractCode(rawResponse)
                         val message = RpcOfflineRisk.extractMessage(rawResponse)
                         handleAuthLikeError(
-                            rpcEntity, requestMethod, "硬阻塞: $code/$message",
-                            buildOfflineDetail(requestMethod, code, message, "访问受限"), count,
+                            rpcEntity = rpcEntity,
+                            methodName = requestMethod,
+                            code = code,
+                            message = message,
+                            reason = "硬阻塞: $code/$message",
+                            offlineDetail = buildOfflineDetail(requestMethod, code, message, "访问受限"),
+                            count = count,
                         )
                         // 保留本次真实响应，不依赖随后 I07 包装中的全局历史来源。
                         return rpcEntity
@@ -674,6 +732,8 @@ class AriverRpcBridge : RpcBridge {
                             return handleAuthLikeError(
                                 rpcEntity = rpcEntity,
                                 methodName = methodName,
+                                code = errorCode,
+                                message = errorMessage,
                                 reason = "访问受限: $errorCode/$errorMessage",
                                 offlineDetail = buildOfflineDetail(methodName, errorCode, errorMessage, "访问受限"),
                                 count = count,
@@ -684,6 +744,8 @@ class AriverRpcBridge : RpcBridge {
                             return handleAuthLikeError(
                                 rpcEntity = rpcEntity,
                                 methodName = methodName,
+                                code = errorCode,
+                                message = errorMessage,
                                 reason = "登录超时: $errorCode/$errorMessage",
                                 count = count,
                             )

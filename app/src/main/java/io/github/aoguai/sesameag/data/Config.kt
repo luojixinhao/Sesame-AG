@@ -158,13 +158,11 @@ class Config private constructor() {
             "DefaultConfigSeeder",           // 首次生成时套用「默认全开 + 最优间隔」
             "Config",                        // 自身内部调用
             "ConfigPort",                    // 配置端口（设置页桥接）
-            "RiskItemSuspender",             // 兼容期：旧风控屏蔽（仅设置页手动触发路径）
         )
 
         /** 运行期禁止写配置的自动化来源；命中时直接拒绝。 */
         private val CONFIG_WRITE_DENYLIST = listOf(
             "RiskGovernor",
-            "RpcPacer",
             "ItemStateStore",
             "MetricStore",
             "RpcRecorder",

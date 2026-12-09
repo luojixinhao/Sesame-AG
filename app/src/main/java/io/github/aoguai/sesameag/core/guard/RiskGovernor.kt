@@ -31,6 +31,21 @@ object RiskGovernor {
         )
     }
 
+    /**
+     * [LOCAL FEATURE] 判定「会话真的掉线」所需的证据。
+     *
+     * 真机 12-08 Note11 证据：`com.alipay.antfarm.orchardIndex` 单独返回
+     * `code=2000 登录超时，请重新登录`，而同一轮里金豆夺宝刚刚正常完成——
+     * 说明这是**单个接口**被拒，不是整机会话失效。旧实现把单个 2000 直接升级成全局离线，
+     * 于是每轮只跑到农场就被 `stopAllTask` 打断，全天 `成功 0 / 失败 1 / 中断 2`。
+     *
+     * 现在只有「窗口内多个不同大项都报会话失效」才升级全局离线；
+     * 单个大项的信号按小项退避处理，并主动重登，其余任务继续。
+     */
+    private const val SESSION_EVIDENCE_WINDOW_MS = 5 * 60_000L
+
+    private const val SESSION_EVIDENCE_MODELS = 2
+
     @Volatile
     private var offlineSink: OfflineSink? = null
 
@@ -38,12 +53,36 @@ object RiskGovernor {
     @Volatile
     private var alertSink: ((title: String, message: String) -> Unit)? = null
 
+    /** 真正触发重新登录的回调；由外层注入，冷却期内也允许调用（内部自带限频）。 */
+    @Volatile
+    private var reloginSink: (() -> Unit)? = null
+
+    private val sessionEvidence = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     fun install(
         offlineSink: OfflineSink?,
         alertSink: ((String, String) -> Unit)?,
+        reloginSink: (() -> Unit)? = null,
     ) {
         this.offlineSink = offlineSink
         this.alertSink = alertSink
+        this.reloginSink = reloginSink
+    }
+
+    /** 会话恢复后清空证据，避免上一次的命中把下一次也带进全局离线。 */
+    @JvmStatic
+    fun clearSessionEvidence() {
+        sessionEvidence.clear()
+    }
+
+    /** 记录一个大项的会话失效，返回窗口内命中的不同大项数量。 */
+    private fun noteSessionEvidence(
+        model: String,
+        now: Long,
+    ): Int = synchronized(sessionEvidence) {
+        sessionEvidence.entries.removeAll { now - it.value > SESSION_EVIDENCE_WINDOW_MS }
+        sessionEvidence[model.ifBlank { "unknown" }] = now
+        sessionEvidence.size
     }
 
     /**
@@ -64,8 +103,7 @@ object RiskGovernor {
         val priorRiskCount = key?.let { ItemStateStore.recordOf(it)?.riskCount?.toInt() } ?: 0
         val verdict = RiskSignal.classify(response, priorRiskCount = priorRiskCount)
         if (!verdict.isRisk) return verdict
-        handle(source, key, verdict)
-        return verdict
+        return handle(source, key, verdict)
     }
 
     /** 直接按码/文案处理（无 JSON 时使用）。 */
@@ -80,30 +118,115 @@ object RiskGovernor {
         val priorRiskCount = key?.let { ItemStateStore.recordOf(it)?.riskCount?.toInt() } ?: 0
         val verdict = RiskSignal.classify(code, message, priorRiskCount = priorRiskCount)
         if (!verdict.isRisk) return verdict
-        handle(source, key, verdict)
-        return verdict
+        return handle(source, key, verdict)
     }
 
+    /** 处理一次已判级的信号，返回回填了「是否升级全局离线」的判定。 */
     private fun handle(
         source: String,
         key: ItemKey?,
         verdict: RiskVerdict,
-    ) {
+    ): RiskVerdict {
         val now = System.currentTimeMillis()
-        val target = key ?: run {
-            // 无归属：只记日志，不屏蔽任何东西。
-            Log.error(TAG, "命中风控但无法归因 | ${verdict.level} code=${verdict.code} | $source")
-            return
+        // [LOCAL FEATURE] 只屏蔽确实定位到的小项。
+        // 大项级 key 表示"只知道是哪个模块、不知道是哪个功能"，此时屏蔽会连带停掉同模块其它功能，
+        // 与"命中项停掉、其余任务继续"冲突；先尝试按 source 精确到字段，仍不行才放弃。
+        val target = key?.takeUnless { it.isModelLevel }
+            ?: io.github.aoguai.sesameag.util.RiskItemSuspender.resolveItemKey(source)
+
+        // [LOCAL FEATURE] 会话级信号（登录超时 / 2000 / I07）不再一律全局离线。
+        //
+        // 真机 12-08 Note11：`orchardIndex` 单个接口返回 `2000 登录超时`，而同一轮里
+        // 金豆夺宝刚刚正常完成——这不是整机会话失效。旧实现直接 `stopAllTask`，
+        // 每轮只跑到农场就被打断，全天停在「成功 0 / 失败 1 / 中断 2」，一个业务小项都没做成。
+        //
+        // 现在的判定：
+        // - 先在大项窗口内收集证据：同一大项的单次 2000 只按小项退避 + 主动重登，其余任务继续；
+        // - 窗口内多个不同大项都报会话失效，才说明宿主会话真的掉了，升级为全局离线等重载。
+        if (verdict.level == RiskLevel.OFFLINE) {
+            // [LOCAL FEATURE] 已处于离线时，所有请求都会被本地包装成 `I07/离线模式`。
+            // 那只是我们自己的离线态回声，不是新证据：既不能计入证据，也不能再去屏蔽小项，
+            // 否则一次全局离线会把所有碰到的小项全部按“会话超时”屏蔽一遍。
+            val alreadyOffline = runCatching { offlineSink?.isOffline() == true }.getOrDefault(false)
+            if (alreadyOffline) return verdict
+            // [LOCAL FEATURE] 本地包装的 I07（网络/空响应，文案带「请稍后再试」）不是服务端信号：
+            // 网络抖动时多个大项会同时返回它，若计入证据会把「网不好」误升级成「会话掉线」。
+            if (RiskSignal.isLocalFailure(verdict.code, verdict.message)) {
+                Log.record(
+                    TAG,
+                    "本地失败（非会话失效），不进入离线、不屏蔽 | $source | ${verdict.message.take(120)}",
+                )
+                return verdict
+            }
+            val model = target?.model ?: io.github.aoguai.sesameag.core.catalog.ItemCatalog
+                .matchByToken(source)?.model.orEmpty()
+            val evidence = noteSessionEvidence(model, now)
+            // 先尝试真实重登：冷却期内干等不会自愈，旧版本正是靠这条广播把登录态拉回来。
+            runCatching { reloginSink?.invoke() }
+                .onFailure { Log.printStackTrace(TAG, "触发重新登录失败", it) }
+            if (evidence >= SESSION_EVIDENCE_MODELS) {
+                target?.let { ItemStateStore.addError(it, errorOf(now, source, verdict)) }
+                enterGlobalOffline(source, verdict)
+                return verdict.copy(offlineEscalated = true)
+            }
+            if (target == null) {
+                Log.error(
+                    TAG,
+                    "会话失效信号（单个大项），未升级为全局离线 | $source code=${verdict.code} | " +
+                        "msg=${verdict.message.take(120)}",
+                )
+                runCatching {
+                    ItemStateStore.noteUnattributedRisk(
+                        level = verdict.level.name,
+                        code = verdict.code,
+                        message = verdict.message,
+                        source = source,
+                    )
+                }.onFailure { Log.printStackTrace(TAG, "记录未归因风控失败", it) }
+                return verdict
+            }
+            // 落到具体的那个小项上退避，不拖停其它大项。
+            val backoffMs = RiskSignal.backoffMs(
+                ItemStateStore.recordOf(target)?.riskCount?.toInt() ?: 0,
+            )
+            ItemStateStore.block(
+                key = target,
+                untilMs = now + backoffMs,
+                reason = verdict.code.ifBlank { "session_timeout" },
+                source = source,
+                error = errorOf(now, source, verdict),
+            )
+            val untilText = TimeUtil.getCommonDate(now + backoffMs)
+            Log.record(
+                TAG,
+                "会话失效（仅命中「${displayName(target)}」）[$target]，已屏蔽至 $untilText，" +
+                    "其余任务继续 | code=${verdict.code} | ${verdict.message.take(120)}",
+            )
+            if (!target.isModelLevel) {
+                runCatching { ItemStateStore.setRotationStartModel(target.model) }
+                    .onFailure { Log.printStackTrace(TAG, "写入循环游标失败", it) }
+            }
+            return verdict
         }
 
-        val error = ItemError(
-            atMs = now,
-            level = verdict.level.name,
-            code = verdict.code,
-            message = verdict.message.take(300),
-            rpc = source.take(200),
-            source = source.take(200),
-        )
+        if (target == null) {
+            Log.error(
+                TAG,
+                "命中风控但无法归因到具体小项，本次不屏蔽 | ${verdict.level} code=${verdict.code} | $source",
+            )
+            // [LOCAL FEATURE] 不停任何东西，但必须让 dashboard 醒目提示，
+            // 否则用户只会看到"一切正常"，实际同类请求一直被服务端拒绝。
+            runCatching {
+                ItemStateStore.noteUnattributedRisk(
+                    level = verdict.level.name,
+                    code = verdict.code,
+                    message = verdict.message,
+                    source = source,
+                )
+            }.onFailure { Log.printStackTrace(TAG, "记录未归因风控失败", it) }
+            return verdict
+        }
+        val error = errorOf(now, source, verdict)
 
         when (verdict.level) {
             RiskLevel.PUNISH -> {
@@ -149,19 +272,42 @@ object RiskGovernor {
 
             RiskLevel.VERIFY,
             RiskLevel.HARD_BLOCK,
-            RiskLevel.OFFLINE,
             -> {
+                // [LOCAL FEATURE] 验证/硬阻断只屏蔽命中的小项，不再拖停整个工作流。
+                // 用户要求：所有任务都要跑，命中风控的项停掉，其余继续。
+                // 时长走阶梯退避（1h→2h→4h→8h→24h），同一小项反复命中会逐级拉长。
+                val backoffMs = RiskSignal.backoffMs(
+                    ItemStateStore.recordOf(target)?.riskCount?.toInt() ?: 0,
+                )
                 ItemStateStore.block(
                     key = target,
-                    untilMs = 0L,
+                    untilMs = now + backoffMs,
                     reason = verdict.code.ifBlank { verdict.level.name },
                     source = source,
                     error = error,
                 )
-                enterGlobalOffline(source, verdict)
+                val untilText = TimeUtil.getCommonDate(now + backoffMs)
+                Log.record(
+                    TAG,
+                    "命中${verdict.level}，已屏蔽「${displayName(target)}」[$target]（至 $untilText），" +
+                        "其余任务继续 | code=${verdict.code} | ${verdict.message.take(120)}",
+                )
+                alertSink?.invoke(
+                    "功能被服务端限制",
+                    "${displayName(target)} 已暂停至 $untilText，其它任务继续执行",
+                )
             }
 
+            RiskLevel.OFFLINE -> Unit
+
             RiskLevel.NORMAL -> Unit
+        }
+
+        // [LOCAL FEATURE] 循环继续：命中的小项已屏蔽，下一个执行轮次从下一大项起跑，
+        // 不再把时间耗在确定被拒的模块上。
+        if (!target.isModelLevel) {
+            runCatching { ItemStateStore.setRotationStartModel(target.model) }
+                .onFailure { Log.printStackTrace(TAG, "写入循环游标失败", it) }
         }
 
         // 服务端暗示整模块受限：只给 dashboard 提示，不改配置。
@@ -174,7 +320,21 @@ object RiskGovernor {
                     "$hint（仅提示，未修改配置）",
             )
         }
+        return verdict
     }
+
+    private fun errorOf(
+        now: Long,
+        source: String,
+        verdict: RiskVerdict,
+    ): ItemError = ItemError(
+        atMs = now,
+        level = verdict.level.name,
+        code = verdict.code,
+        message = verdict.message.take(300),
+        rpc = source.take(200),
+        source = source.take(200),
+    )
 
     private fun enterGlobalOffline(
         source: String,
@@ -187,7 +347,9 @@ object RiskGovernor {
             if (verdict.code.isNotBlank()) append(" code=").append(verdict.code)
             if (verdict.message.isNotBlank()) append(" msg=").append(verdict.message.take(200))
         }
-        Log.error(TAG, "命中风控/验证，进入离线 | $detail")
+        // detail 里带“登录超时/请重新登录”时，enterOffline 会自动切到 relogin 冷却，
+        // 到期后重载配置恢复，而不是一直等用户手动回到目标应用。
+        Log.error(TAG, "会话失效，进入离线等待重新登录 | $detail")
         sink.enterOffline(0L, "auth_like", detail)
     }
 

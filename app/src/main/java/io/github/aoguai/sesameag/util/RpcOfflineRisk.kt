@@ -3,7 +3,6 @@ package io.github.aoguai.sesameag.util
 import io.github.aoguai.sesameag.core.guard.RiskGovernor
 import io.github.aoguai.sesameag.core.guard.RiskLevel
 import io.github.aoguai.sesameag.core.guard.RiskSignal
-import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import org.json.JSONObject
 
 object RpcOfflineRisk {
@@ -114,25 +113,13 @@ object RpcOfflineRisk {
             return false
         }
         // [LOCAL FEATURE] 新治理：分级判定 + 按文案定时长 + 只写状态（配置不动）。
-        // 旧 RiskItemSuspender 会关闭配置小项，与“配置只能人工修改”冲突，这里改为状态屏蔽。
-        val verdict = runCatching { RiskGovernor.onSignal(source, code, message) }
+        // 旧 RiskItemSuspender 会关闭配置小项，与“配置只能手工修改”冲突，这里改为状态屏蔽。
+        //
+        // 是否升级为全局离线由 RiskGovernor 内部按证据判定并自行落状态：
+        // 单个大项的 2000 只屏蔽命中项，只有多个大项同时失效才全局暂停。
+        // 这里只负责把信号交给治理层，不再自己决定离线，否则单个接口超时又会停掉整轮任务。
+        runCatching { RiskGovernor.onSignal(source, code, message) }
             .onFailure { Log.printStackTrace(TAG, "风控治理失败", it) }
-            .getOrNull()
-        if (verdict == null || !verdict.needsGlobalOffline) {
-            // 惩罚/频控不需要全局离线；已经由 RiskGovernor 落到状态里。
-            return true
-        }
-        if (!ApplicationHookConstants.isOffline()) {
-            val detail = buildDetail(source, code, message)
-            // 风控/验证(含滑块)命中时显式落错误日志，保留触发响应的原始线索，
-            // 避免仅静默进入离线模式而在日志中查不到任何风控痕迹。
-            Log.error(TAG, "命中风控/验证拦截，进入离线 | $detail")
-            ApplicationHookConstants.enterOffline(
-                ApplicationHookConstants.getOfflineCooldownMs(),
-                "auth_like",
-                detail,
-            )
-        }
         return true
     }
 
@@ -173,21 +160,4 @@ object RpcOfflineRisk {
             jsonObject.optString("message"),
         ).filter { it.isNotBlank() }
             .joinToString(" | ")
-
-    private fun buildDetail(
-        source: String,
-        code: String,
-        message: String,
-    ): String =
-        buildString {
-            append(source)
-            if (code.isNotBlank()) {
-                append(" code=")
-                append(code)
-            }
-            if (message.isNotBlank()) {
-                append(" msg=")
-                append(message.take(300))
-            }
-        }
 }

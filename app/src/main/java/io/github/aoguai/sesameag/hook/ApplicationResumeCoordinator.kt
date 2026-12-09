@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.hook
 import io.github.aoguai.sesameag.data.General
 import io.github.aoguai.sesameag.hook.keepalive.PersistentReconcileMode
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
+import io.github.aoguai.sesameag.hook.status.StatusExport
 import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.util.CommandUtil
@@ -20,6 +21,14 @@ internal object ApplicationResumeCoordinator {
     private const val TARGET_APP_FOREGROUND_KEY = "targetAppForeground"
     private const val RELOAD_VERIFY_DELAY_MS: Long = 15_000L
 
+    /**
+     * 重载校验最多复核几次。
+     *
+     * 重载本身不会立刻执行一轮（要等下一次调度），15 秒校验很可能落在“本轮还没开始”上，
+     * 所以允许多看几个周期；超过上限后按实际结果判定，避免无限等待。
+     */
+    private const val RELOAD_VERIFY_MAX_ATTEMPTS: Int = 4
+
     @Volatile
     private var hostAppWentBackground = false
 
@@ -34,6 +43,38 @@ internal object ApplicationResumeCoordinator {
 
     @Volatile
     private var lastReOpenAppLaunchAtMs: Long = 0L
+
+    /**
+     * [LOCAL FEATURE] 进入离线时的目标应用前后台快照。
+     *
+     * 重载会调用 [reset] 清空前台标志，等真要杀进程重启时已经无从判断，
+     * 所以在会话掉线那一刻先记下来，重启时按它决定是否回到前台。
+     */
+    @Volatile
+    private var foregroundSnapshotAtEnter: Boolean? = null
+
+    @Volatile
+    private var foregroundSnapshotAtMs: Long = 0L
+
+    /** 记录当前前后台位置，供稍后的进程重启还原。 */
+    fun rememberTargetAppForeground(now: Long = System.currentTimeMillis()) {
+        val foreground = runCatching { isHostAppForeground() }.getOrDefault(false)
+        foregroundSnapshotAtEnter = foreground
+        foregroundSnapshotAtMs = now
+        record(TAG, "记录目标应用前后台快照 foreground=$foreground")
+    }
+
+    /**
+     * 取用前后台快照。
+     *
+     * @param maxAgeMs 超过该时限的快照视为过期，避免用很久以前的位置决定是否抢前台
+     */
+    fun consumeTargetAppForegroundSnapshot(maxAgeMs: Long = 30L * 60_000L): Boolean? {
+        val snapshot = foregroundSnapshotAtEnter ?: return null
+        foregroundSnapshotAtEnter = null
+        val age = System.currentTimeMillis() - foregroundSnapshotAtMs
+        return if (age in 0..maxAgeMs) snapshot else null
+    }
 
     fun reset() {
         hostAppWentBackground = false
@@ -132,6 +173,9 @@ internal object ApplicationResumeCoordinator {
             "login_timeout",
             "network_error_threshold",
             "rpc_error_threshold" -> true
+            // [LOCAL FEATURE] “重新登录”必须等满 5 分钟冷却：会话已失效，
+            // 用户回到前台也不代表会话恢复，提前重载只会再撞一次风控。
+            ApplicationHookConstants.OFFLINE_REASON_RELOGIN -> false
             else -> false
         }
         if (!shouldRecover) return false
@@ -150,12 +194,17 @@ internal object ApplicationResumeCoordinator {
             }
             ApplicationHookConstants.setOffline(false)
             UnifiedScheduler.cancelNamedTask("重新登录")
+            // 重新开始校验链：上一轮排队中的复核属于更早的离线周期，不能在这里继续追加重启。
+            repeat(RELOAD_VERIFY_MAX_ATTEMPTS + 1) { attempt ->
+                UnifiedScheduler.cancelNamedTask("风控重载校验#$attempt")
+            }
             ApplicationHook.lastExecTime = 0
 
             val statusMsg = when {
                 reloadConfig -> "✅ 风控冷却结束，正在重载配置并重启任务"
                 reason == "auth_like" -> "✅ 验证已解除，恢复执行"
                 reason == "system_busy" -> "✅ 已解除系统繁忙/验证态，恢复执行"
+                reason == ApplicationHookConstants.OFFLINE_REASON_RELOGIN -> "✅ 重新登录冷却结束，恢复执行"
                 reason == "login_timeout" -> "✅ 登录已恢复，继续执行"
                 else -> "✅ 离线已解除，恢复执行"
             }
@@ -181,7 +230,7 @@ internal object ApplicationResumeCoordinator {
                 // [LOCAL FEATURE] 冷却到期直接重载配置；重载后仍没有任务在跑时按配置重启目标应用。
                 val started = ApplicationHook.restartWorkflow("risk_offline_reload")
                 record(TAG, "风控恢复：已请求重载配置 started=$started")
-                scheduleReloadVerification(started)
+                scheduleReloadVerification(started, reason)
             } else {
                 ApplicationHookCore.requestExecution(
                     ApplicationHookConstants.TriggerInfo(
@@ -212,36 +261,134 @@ internal object ApplicationResumeCoordinator {
         return true
     }
 
-    /** [LOCAL FEATURE] 重载配置后确认任务是否真的恢复；未恢复且开启“超时重启”时重启目标应用。 */
-    private fun scheduleReloadVerification(restartReturned: Boolean) {
-        UnifiedScheduler.scheduleLongDelay(RELOAD_VERIFY_DELAY_MS, "风控重载校验") {
+    /**
+     * [LOCAL FEATURE] 重载配置后确认任务是否真的恢复。
+     *
+     * “会话需重新登录”（`relogin_required`）**不是账号退出，而是宿主进程里的会话失效**：
+     * 登出标志没变、用户打开支付宝也看不到登录页，但进程内所有 RPC 都返回
+     * `2000/登录超时，请重新登录。`，只有重建进程才会拿到新会话（真机 12-09 四台设备整天 2 秒空转即为此）。
+     *
+     * 因此校验不能只看「本地是否已退出离线」——重载一定会把离线标志清掉，
+     * 真正要看的是**重载后这一轮有没有跑成**（成功后失败计数都不为 0）。
+     * 一轮都没有正向结果，说明会话仍失效，这时才升级为重建进程（等价于用户手动结束支付宝再打开）。
+     */
+    private fun scheduleReloadVerification(
+        restartReturned: Boolean,
+        offlineReason: String? = null,
+        verifyAttempt: Int = 0,
+        reloadAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val sessionLost = offlineReason == ApplicationHookConstants.OFFLINE_REASON_RELOGIN
+        // 任务名带序号：`scheduleLongDelay` 会先按名字取消同名任务，
+        // 在回调里重排同名任务会把自己取消掉，复核链会断在这里。
+        UnifiedScheduler.scheduleLongDelay(RELOAD_VERIFY_DELAY_MS, "风控重载校验#$verifyAttempt") {
             val running = ApplicationHook.mainTask?.isRunning == true
+            // 重载可能刚好在跑一轮：此刻下结论会把“正在恢复”误判成失败，等下一轮再判。
             if (running) {
                 record(TAG, "风控恢复：重载后任务已恢复")
+                // 只有真正跑起来才算恢复成功，退避档位才会在稳定运行一段时间后清零。
+                ApplicationHookConstants.noteReloginRecoverySuccess()
                 return@scheduleLongDelay
             }
-            record(TAG, "风控恢复：重载后任务仍未恢复 restart=$restartReturned")
-            if (BaseModel.timeoutRestart.value != true) {
-                record(TAG, "风控恢复：未开启“超时重启”，跳过重启目标应用")
+            val runStartedAtMs = StatusExport.currentRunStartedAtMs()
+            val counters = StatusExport.currentRunCounters()
+            val freshRun = runStartedAtMs >= reloadAtMs
+            val progressed = freshRun &&
+                ((counters["success"] ?: 0) > 0 || (counters["failed"] ?: 0) > 0)
+            if (progressed) {
+                record(TAG, "风控恢复：重载后本轮已跑出结果（成功=${counters["success"] ?: 0} 失败=${counters["failed"] ?: 0}），视为恢复成功")
+                ApplicationHookConstants.noteReloginRecoverySuccess()
+                return@scheduleLongDelay
+            }
+            // 重载后这一轮还没开始（调度还没触发）：此刻不能说失败，再等一个周期复核。
+            if (!freshRun && !ApplicationHookConstants.isOffline() && verifyAttempt < RELOAD_VERIFY_MAX_ATTEMPTS) {
+                record(TAG, "风控恢复：重载后本轮尚未开始，等待复核(${verifyAttempt + 1}/$RELOAD_VERIFY_MAX_ATTEMPTS)")
+                scheduleReloadVerification(restartReturned, offlineReason, verifyAttempt + 1, reloadAtMs)
+                return@scheduleLongDelay
+            }
+            val offline = ApplicationHookConstants.isOffline()
+            record(
+                TAG,
+                "风控恢复：重载后未跑出任何结果（离线=$offline 本轮已开始=$freshRun）" +
+                    " restart=$restartReturned reason=${offlineReason ?: "null"}",
+            )
+            // [LOCAL FEATURE] 每次恢复失败都加一档冷却，避免 force-stop 重启把失败计数清零后
+            // 又回到 5 分钟循环（真机 12-08 一天空转上百轮即由此产生）。
+            val nextCooldownMs = ApplicationHookConstants.noteReloginRecoveryFailure()
+            record(
+                TAG,
+                "风控恢复：连续失败档位=${ApplicationHookConstants.reloginFailureStreak()}，" +
+                    "下次冷却 ${nextCooldownMs / 60_000} 分钟",
+            )
+            // [LOCAL FEATURE] 会话失效（2000/登录超时）与普通 RPC 超时不同：
+            // 进程内的登录态已经坏了，重载配置、拉起界面都拿不回来，只有重建进程才会重新握手。
+            // 用户手动「结束支付宝再打开」之所以立刻恢复，就是这条路径。
+            // 旧逻辑在“本地已退出离线”时直接判定恢复成功，于是每轮 2 秒撞 2000 → 重载 → 再撞，整天空转。
+            // 这里改成：确认什么都没跑成之后，才升级为进程重建（等价于手动杀进程），
+            // 并且不再受 `timeoutRestart` 开关约束（那个开关是给普通 RPC 超时用的）。
+            if (!sessionLost && BaseModel.timeoutRestart.value != true) {
+                record(TAG, "风控恢复：非会话失效且未开启“超时重启”，跳过重启目标应用")
+                return@scheduleLongDelay
+            }
+            // 已经进入长退避时不再重启进程：重启会清空内存状态，却清不掉服务端的限制，
+            // 只会把同一轮失败重放一遍。
+            if (nextCooldownMs > ApplicationHookConstants.RELOGIN_COOLDOWN_MS) {
+                record(TAG, "风控恢复：已进入长退避，跳过重启目标应用，等待会话自行恢复")
                 return@scheduleLongDelay
             }
             forceRestartTargetApp()
         }
     }
 
+    /**
+     * 结束并重启目标应用。
+     *
+     * [LOCAL FEATURE] 保持原来的前后台位置：
+     * - 原本在前台：拉起登录 Activity，用户回到刚才的界面；
+     * - 原本在后台：只启动宿主服务重建进程，不启动 Activity，避免把用户从其它应用抢走。
+     */
     private fun forceRestartTargetApp() {
         val context = ApplicationHook.appContext ?: return
-        record(TAG, "风控恢复：重载未能拉起任务，强制结束并重启目标应用")
-        updateRunningStatus("风控恢复：重启目标应用")
+        // 优先用进入离线时记录的位置：重载会清空前台标志，那时已无从判断。
+        // 只有快照过期或被用户重新带回前台时，才退回当前状态。
+        val restoreForeground =
+            consumeTargetAppForegroundSnapshot()
+                ?: runCatching { isHostAppForeground() }.getOrDefault(false)
+        record(TAG, "风控恢复：重载未能拉起任务，重启目标应用（原前台=$restoreForeground）")
+        updateRunningStatus(if (restoreForeground) "风控恢复：重启目标应用" else "风控恢复：后台重建目标应用")
         GlobalThreadPools.execute {
-            // 多行命令由 ShellManager 逐行顺序执行：Shizuku 执行器不走 shell，不能用 ; 或 sleep。
+            // force-stop 会终结当前进程，两行必须在同一条命令里交给模块命令服务执行，
+            // 否则第二行永远发不出来。多行由 ShellManager 逐行顺序执行，不能用 ; 或 sleep。
+            val userId = android.os.Process.myUserHandle().hashCode()
+            val foregroundCommand =
+                "am start --user $userId -n ${General.PACKAGE_NAME}/${General.CURRENT_USING_ACTIVITY}"
+            val backgroundCommand =
+                // 后台：启动宿主前台服务重建进程并让 Hook 完成初始化，不会切换前台界面。
+                "am start-foreground-service --user $userId -n " +
+                    "${General.PACKAGE_NAME}/${General.CURRENT_USING_SERVICE}"
             val command =
-                "am force-stop --user 0 ${General.PACKAGE_NAME}\n" +
-                    "am start -n ${General.PACKAGE_NAME}/${General.CURRENT_USING_ACTIVITY}"
+                "am force-stop --user $userId ${General.PACKAGE_NAME}\n" +
+                    if (restoreForeground) foregroundCommand else backgroundCommand
             val result = runCatching { CommandUtil.executeCommand(context, command) }
-                .onFailure { Log.printStackTrace(TAG, "强制重启目标应用失败", it) }
+                .onFailure { Log.printStackTrace(TAG, "重启目标应用失败", it) }
                 .getOrNull()
-            record(TAG, "风控恢复：强制重启目标应用命令已提交 result=${result ?: "null"}")
+            record(
+                TAG,
+                "风控恢复：重启目标应用命令已提交 foreground=$restoreForeground result=${result ?: "null"}",
+            )
+
+            // [LOCAL FEATURE] 后台重建失败时降级为拉起前台：部分机型不允许后台启动前台服务，
+            // 此时宁可让界面回到前台，也不能让任务一直停着。
+            if (!restoreForeground && result == null) {
+                record(TAG, "风控恢复：后台重建未成功，降级为拉起前台")
+                val fallback = runCatching {
+                    CommandUtil.executeCommand(context, foregroundCommand)
+                }.onFailure { Log.printStackTrace(TAG, "降级拉起前台失败", it) }.getOrNull()
+                record(TAG, "风控恢复：降级拉起前台已提交 result=${fallback ?: "null"}")
+            }
+            if (restoreForeground || result == null) {
+                recordReOpenAppLaunch()
+            }
         }
     }
 

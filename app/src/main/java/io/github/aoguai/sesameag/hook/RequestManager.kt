@@ -2,8 +2,6 @@ package io.github.aoguai.sesameag.hook
 
 import android.Manifest
 import androidx.annotation.RequiresPermission
-import io.github.aoguai.sesameag.core.guard.ItemContext
-import io.github.aoguai.sesameag.core.guard.RpcPacer
 import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
 import io.github.aoguai.sesameag.hook.rpc.bridge.RpcBridge
@@ -167,9 +165,13 @@ object RequestManager {
      * 处理失败逻辑：计数、报警、熔断
      */
     private fun handleFailure(method: String, reason: String) {
-        val currentCount = errorCount.incrementAndGet()
-        // 假设 BaseModel 有个方法获取这个配置，或者直接用常量
         val maxCount = BaseModel.setMaxErrorCount.value ?: 8
+        // 已进入离线说明熔断已经生效，此后的失败不再累加计数、也不再重复告警，
+        // 避免日志出现 9/8、10/8 这类越界值并持续刷屏。
+        if (ApplicationHookConstants.shouldBlockRpc()) {
+            return
+        }
+        val currentCount = errorCount.incrementAndGet()
 
         Log.error(TAG, "RPC 失败 ($currentCount/$maxCount) | Method: $method | Reason: $reason")
 
@@ -184,6 +186,15 @@ object RequestManager {
             )
             // 立即尝试一次恢复（告警由 enterOffline 单点发送）
             handleOfflineRecovery()
+        }
+    }
+
+    /** 离线恢复后重新开始累计；否则一次熔断会让后续每个失败都立刻再次触发。 */
+    @JvmStatic
+    fun resetFailureCounter() {
+        if (errorCount.get() > 0) {
+            errorCount.set(0)
+            Log.record(TAG, "RPC 错误计数已重置")
         }
     }
 
@@ -266,15 +277,17 @@ object RequestManager {
             return RpcFallbackJsonFactory.build(blocked.reason, method)
         }
 
-        // [LOCAL FEATURE] 全局限速与每日预算。
-        // 采用“等够了再发”：必要时在此阻塞到最小间隔，不会跳过请求，
-        // 因此业务层永远看不到节流造成的失败（真机验证确认过旧方案会让整轮失败）。
-        RpcPacer.beforeRequest(ItemContext.currentModel())
+        // [LOCAL FEATURE] 全局 RPC 节流已移除。
+        //
+        // 旧实现要求任意两次 RPC 间隔 1.0–2.2 秒（同大项再加 400ms），且是阻塞等待。
+        // 真机 12-08 实测代价：小米 8 单轮从老版本的 77 秒拉长到 3,156,261ms（52 分钟），
+        // 期间会话过期又触发 relogin 离线，整天排在后半段的大项根本没机会执行
+        // （森林 78 个小项完成 0、面板今日成功数 396 → 171）。
+        // 各业务本身的查询/收取间隔已足够拉开节奏，全局再压一层只会把一轮拖到跨小时。
 
         val outcome = executeRpcOnce(method, identity) { bridge ->
             bridge.requestString(rpcEntity, normalizeTryCount(tryCount), retryInterval)
         }
-        RpcPacer.afterRequest(ItemContext.currentModel(), outcome is RpcRequestOutcome.Success)
 
         return when (outcome) {
             is RpcRequestOutcome.Success -> outcome.body

@@ -39,7 +39,6 @@ class BaseModel : Model() {
         modelFields.addField(checkInterval) // 执行间隔时间
         modelFields.addField(offlineCooldown) // 离线冷却时间
         modelFields.addField(riskItemSuspendEnabled) // 风控项自动屏蔽
-        modelFields.addField(riskItemSuspendHours) // 风控项屏蔽时长
         // [LOCAL FEATURE] 不再提供 riskSuspendedItems 配置字段：
         // 屏蔽清单是运行时状态，写入 lxself-state.json，面板与设置页只读展示。
         modelFields.addField(taskExecutionRounds) // 轮数
@@ -140,14 +139,12 @@ class BaseModel : Model() {
          */
         val riskItemSuspendEnabled: BooleanModelField =
             BooleanModelField("riskItemSuspendEnabled", "风控项自动屏蔽", true).withDesc(
-                "命中风控/验证时，自动关闭触发该风控的配置小项一段时间，强制重载配置后继续运行其余任务；到期自动恢复原开关。",
+                "命中风控/验证时，自动屏蔽触发该风控的配置小项一段时间，其余任务继续运行；到期自动恢复。屏蔽只改状态，不改配置。",
             )
 
-        /** [LOCAL FEATURE] 风控项自动屏蔽时长（小时）。按小时整数保存，避免换算毫秒时超出 Int 范围。 */
-        val riskItemSuspendHours: IntegerModelField =
-            IntegerModelField("riskItemSuspendHours", "风控屏蔽时长(小时)", 24, 1, 24 * 30).withDesc(
-                "命中风控后自动关闭对应小项的时长，默认 24 小时；到期自动恢复用户原开关。",
-            )
+        // [LOCAL FEATURE] `riskItemSuspendHours` 已移除：
+        // 屏蔽时长统一由 RiskSignal 的阶梯决定（5→10→20→40→60 分钟，服务端声明天数时按天），
+        // 而旧字段是「命中一次固定 24 小时」，真机 12-08 Note11 因此出现 17 小时的 1009 屏蔽。
 
         /** [LOCAL FEATURE] 风控屏蔽态已移出配置：清单由 lxself-state.json 提供，配置里不再保留该字段。 */
 

@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.task.youthPrivilege
 
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.ModelFields
 import io.github.aoguai.sesameag.model.ModelGroup
@@ -33,6 +34,7 @@ class YouthPrivilege : ModelTask() {
         const val STATUS_COMPLETE = "COMPLETE"
         const val STATUS_PROCESSING = "PROCESSING"
         const val STATUS_TO_APPLY = "TO_APPLY"
+        const val STATUS_NONE = "NONE"
         const val ACTION_SIGNUP = "SIGNUP"
         const val ACTION_DO_NOTHING = "DO_NOTHING"
         const val ACTION_COMPLETE = "COMPLETE"
@@ -189,6 +191,11 @@ class YouthPrivilege : ModelTask() {
     private fun handleCheckIn() {
         if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE)) {
             Log.youthPrivilege("青春特权今日签到已确认，跳过重复签到查询")
+            return
+        }
+        // 离线/熔断期间查询必然返回同一失败，直接退出，避免同一错误在本轮被反复记录。
+        if (ApplicationHookConstants.isOffline()) {
+            Log.youthPrivilege("青春特权签到[离线模式，本轮跳过]")
             return
         }
         val model = JSONObject(YouthPrivilegeRpcCall.queryCheckInModel())
@@ -412,6 +419,8 @@ class YouthPrivilege : ModelTask() {
                 item.type == "FEEDS" && item.status == "FINISH" -> TaskFlowPhase.TERMINAL
                 item.type == "FEEDS" && item.status == STATUS_PROCESSING -> TaskFlowPhase.SIGNUP_COMPLETE
                 item.status == STATUS_COMPLETE || item.actionType == ACTION_DO_NOTHING -> TaskFlowPhase.TERMINAL
+                // NONE 是服务端给出的“当前无可用状态”，不是未识别值：按业务动作跳过，不再按未知状态告警。
+                item.status == STATUS_NONE -> TaskFlowPhase.BUSINESS_ACTION
                 item.type != TASK_TYPE_BROWSER -> TaskFlowPhase.UNKNOWN
                 item.status == STATUS_PROCESSING || item.actionType == ACTION_COMPLETE -> TaskFlowPhase.SIGNUP_COMPLETE
                 item.status == STATUS_TO_APPLY || item.actionType == ACTION_SIGNUP -> TaskFlowPhase.SIGNUP_REQUIRED
@@ -611,7 +620,13 @@ class YouthPrivilege : ModelTask() {
                 } else {
                     "本轮不重复触发，保留后续查询"
                 }
-                Log.error(TAG, "青春体验金领取失败，$retryMessage code=${response.optString("resultCode")} needRetry=${response.opt("needRetry")} raw=$response")
+                // 服务端明确标记不重试（如 21005 非目标用户）属于业务状态，降级为业务日志。
+                val noRetry = response.has("needRetry") && !response.isNull("needRetry") && !response.optBoolean("needRetry")
+                if (noRetry) {
+                    Log.youthPrivilege("青春体验金暂不可领[$retryMessage] code=${response.optString("resultCode")}")
+                } else {
+                    Log.error(TAG, "青春体验金领取失败，$retryMessage code=${response.optString("resultCode")} needRetry=${response.opt("needRetry")} raw=$response")
+                }
             }
             val afterDaily = queryAwards(month = false)
             val afterMonthly = queryAwards(month = true)

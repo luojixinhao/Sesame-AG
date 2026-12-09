@@ -23,16 +23,25 @@ import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 object ItemRecorder {
     private const val TAG = "ItemRecorder"
 
+    /** 本次登记的参与小项及其执行令牌，供 [end] 结算时复用。 */
+    data class Run(
+        val token: String,
+        val items: List<ItemKey>,
+    )
+
     /**
      * 大项开始时登记本轮参与的小项。
      *
-     * @return 本轮参与的小项键列表，用于结束时收尾
+     * @return 本轮参与的小项与执行令牌，用于结束时收尾
      */
     @JvmStatic
-    fun begin(modelCode: String): List<ItemKey> {
-        val major = ItemCatalog.major(modelCode) ?: return emptyList()
-        val config = Model.getModelConfigMap()[modelCode] ?: return emptyList()
+    fun begin(modelCode: String): Run {
+        val major = ItemCatalog.major(modelCode) ?: return Run("", emptyList())
+        val config = Model.getModelConfigMap()[modelCode] ?: return Run("", emptyList())
         val participating = mutableListOf<ItemKey>()
+        // [LOCAL FEATURE] 一次大项执行共用一个令牌，小项计数才能按「执行轮数」而非
+        // 「轮数 × 启用小项数」累加（真机曾出现单日 8668 次，实际只有百来轮）。
+        val token = "${modelCode}#${System.currentTimeMillis()}#${System.nanoTime()}"
 
         major.items.forEach { item ->
             if (!item.isSwitch) return@forEach
@@ -56,32 +65,60 @@ object ItemRecorder {
             ) {
                 return@forEach
             }
-            ItemStateStore.onRunStart(item.key)
+            // [LOCAL FEATURE] 每日一次性小项今日已完成就不再登记。
+            // `onRunStart` 会把状态重置成 PENDING，若照常登记，后面只要这一轮被取消或失败，
+            // 已经做完的小项就会被改回「失败」（真机 12-09：森林 07:22 完成，07:27 一轮取消后 53 项变失败）。
+            if (doneTodayOnceDaily(item.key)) return@forEach
+            ItemStateStore.onRunStart(item.key, runToken = token)
             participating += item.key
         }
-        return participating
+        return Run(token, participating)
     }
+
+    /** 每日一次性小项今日是否已完成。 */
+    private fun doneTodayOnceDaily(key: ItemKey): Boolean =
+        ItemCatalog.item(key)?.policy?.onceDaily == true && ItemStateStore.isDoneToday(key)
 
     /**
      * 大项结束时收尾。
      *
-     * @param keys [begin] 返回的小项
+     * @param run [begin] 返回的小项与令牌
      * @param success 大项整体是否成功
      * @param totalDurationMs 大项总耗时；按小项数量均摊
      */
     @JvmStatic
     fun end(
-        keys: List<ItemKey>,
+        run: Run,
         success: Boolean,
         totalDurationMs: Long,
     ) {
+        val keys = run.items
         if (keys.isEmpty()) return
         val perItem = (totalDurationMs / keys.size).coerceAtLeast(0L)
         keys.forEach { key ->
-            // 每日一次性小项若当日已完成，保留 DONE 而不是被成功收尾覆盖。
-            val done = ItemStateStore.isDoneToday(key)
-            if (success && done) return@forEach
-            ItemStateStore.onRunEnd(key, success, perItem)
+            // 每日一次性小项在本次执行中被业务标记为完成后，不能被收尾改写回失败。
+            // （真机 12-09：森林 07:22 完成，07:27 那一轮取消结算后 53 项变回「失败」。）
+            if (doneTodayOnceDaily(key)) return@forEach
+            ItemStateStore.onRunEnd(key, success, perItem, runToken = run.token)
+        }
+    }
+
+    /**
+     * [LOCAL FEATURE] 整轮没能跑完时的收尾（会话失效/离线/停滞超时导致取消）。
+     *
+     * 与 [end] 的区别：取消不是小项失败。这里只撤销本轮登记，不写失败，
+     * 避免一次「登录超时」把该大项下上百个已登记小项全判成「失败」。
+     */
+    @JvmStatic
+    fun abort(
+        run: Run,
+        totalDurationMs: Long,
+    ) {
+        val keys = run.items
+        if (keys.isEmpty()) return
+        val perItem = (totalDurationMs / keys.size).coerceAtLeast(0L)
+        keys.forEach { key ->
+            ItemStateStore.onRunAborted(key, perItem, runToken = run.token)
         }
     }
 

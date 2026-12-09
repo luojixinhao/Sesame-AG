@@ -91,6 +91,10 @@ object StatusExport {
     // 单行截断：个别行带完整 RPC 响应，单行可达数 KB；截断只影响展示，不丢关键信息。
     private const val RECORD_LOG_LINE_MAX = 400
     private const val RECORD_LOG_CACHE_MS = 60_000L
+    // 任务轮摘要取 summary.log：每轮固定 4 行统计，不含业务日志噪音。
+    // 10 轮 × 4 行 + 分隔行，留足余量。
+    private const val RUN_SUMMARY_LINES = 120
+    private const val RUN_SUMMARIES_KEEP = 10
     // [LOCAL FEATURE] 存储服务断连后的重连间隔，避免心跳期间反复绑定。
     private const val STORAGE_RECONNECT_INTERVAL_MS = 5 * 60_000L
 
@@ -132,6 +136,12 @@ object StatusExport {
 
     private val recordLogTailAt = AtomicLong(0L)
 
+    // 任务轮摘要（summary.log）与 record.log 共用同一套缓存节流。
+    @Volatile
+    private var runSummaryCache: List<String> = emptyList()
+
+    private val runSummaryAt = AtomicLong(0L)
+
     // [LOCAL FEATURE] 存储服务断连后的重连节流状态。
     private val storageReconnectQueued = AtomicBoolean(false)
 
@@ -142,13 +152,23 @@ object StatusExport {
         val outcome: String,
         val durationMs: Long,
         val atMs: Long,
+        /** 大项代码（ModelTask 的 simpleName），供面板准确对应大项；显示名可能与目录名不同（如「海洋」vs「神奇海洋」）。 */
+        val modelCode: String = "",
     )
 
     private data class RunState(
         val startedAtMs: Long = 0L,
         val finishedAtMs: Long = 0L,
         val tasks: Map<String, TaskResult> = emptyMap(),
+        /**
+         * 本轮各结果的累计次数。按「执行次数」累加而不是按任务名去重：
+         * 多轮模式下同一任务跑多次，summary.log 的统计行也记多次，两边口径必须一致。
+         */
+        val counters: Map<String, Int> = emptyCounters(),
     )
+
+    private fun emptyCounters(): LinkedHashMap<String, Int> =
+        linkedMapOf("success" to 0, "failed" to 0, "skipped" to 0, "cancelled" to 0, "deferred" to 0)
 
     private val runState = AtomicReference(RunState())
 
@@ -169,6 +189,7 @@ object StatusExport {
         taskId: String,
         outcome: TaskExecutionOutcome,
         durationMs: Long,
+        modelCode: String = "",
     ) {
         val name = taskId.substringBefore("-R").ifBlank { taskId }
         val now = System.currentTimeMillis()
@@ -176,13 +197,45 @@ object StatusExport {
         TaskExecutionStats.record(userId, name, outcome)
         runState.updateAndGet { current ->
             val tasks = LinkedHashMap(current.tasks)
-            tasks[name] = TaskResult(outcome.name, durationMs, now)
-            current.copy(tasks = tasks)
+            tasks[name] = TaskResult(outcome.name, durationMs, now, modelCode)
+            current.copy(tasks = tasks, counters = current.counters.bump(outcome))
         }
         // [LOCAL FEATURE] 失败/中断/待续接即时落盘，便于 dashboard 及时反映问题；
         // 成功沿用 15 秒节流。写入方式已改为原地覆盖（保持 inode），频率不影响同步。
         requestWrite("task_${outcome.name}", immediate = outcome != TaskExecutionOutcome.SUCCESS)
     }
+
+    /**
+     * [LOCAL FEATURE] 只记次数、不落任务结果的本轮事件。
+     *
+     * 用于「还没启动就被跳过」「启动前被取消/异常打断」这类没有执行结果的任务：
+     * 它们不进 `lastRun.tasks`（面板仍显示「本轮排队中」），但必须计入本轮统计，
+     * 否则 `summary.log` 的统计行会和面板进度卡对不上。
+     */
+    fun recordCount(
+        outcome: TaskExecutionOutcome,
+        count: Int = 1,
+    ) {
+        if (count <= 0) return
+        runState.updateAndGet { current ->
+            val key = outcome.counterKey()
+            current.copy(counters = current.counters + (key to current.counters.getValue(key) + count))
+        }
+    }
+
+    private fun Map<String, Int>.bump(outcome: TaskExecutionOutcome): Map<String, Int> {
+        val key = outcome.counterKey()
+        return this + (key to getValue(key) + 1)
+    }
+
+    private fun TaskExecutionOutcome.counterKey(): String =
+        when (this) {
+            TaskExecutionOutcome.SUCCESS -> "success"
+            TaskExecutionOutcome.FAILED -> "failed"
+            TaskExecutionOutcome.SKIPPED -> "skipped"
+            TaskExecutionOutcome.CANCELLED -> "cancelled"
+            TaskExecutionOutcome.DEFERRED -> "deferred"
+        }
 
     fun endRun() {
         val previous = runState.getAndUpdate { current ->
@@ -387,6 +440,8 @@ object StatusExport {
             // [LOCAL FEATURE] 风控屏蔽列表、record.log 尾部与业务指标（兼容旧面板）
             "riskSuspended" to suspendedItems(),
             "recordLogTail" to recordLogTail(),
+            // [LOCAL FEATURE] 最近 10 轮任务执行统计（summary.log），供 dashboard 合并展示
+            "runSummaryLines" to runSummaryLines(),
             "metrics" to buildMetrics(activeUserId),
             // [LOCAL FEATURE] 每个功能的累计执行次数（含失败）
             "taskStats" to TaskExecutionStats.snapshot(activeUserId),
@@ -475,9 +530,9 @@ object StatusExport {
 
     private fun suspendedItems(): List<Map<String, Any?>> =
         runCatching {
-            // [LOCAL FEATURE] 优先读新状态文件（lxself-state.json）；旧 RiskItemSuspender
-            // 记录仅作为兼容兜底，保证升级过渡期面板不空窗。
-            val fromState = io.github.aoguai.sesameag.core.state.ItemStateStore.snapshot()
+            // [LOCAL FEATURE] 屏蔽清单只有一个来源：`lxself-state.json`。
+            // 旧 RiskItemSuspender 的 24 小时记录已移除，避免面板同时出现两套时长的条目。
+            io.github.aoguai.sesameag.core.state.ItemStateStore.snapshot()
                 .items.values
                 .mapNotNull { record ->
                     val key = io.github.aoguai.sesameag.core.catalog.ItemKey.parse(record.key) ?: return@mapNotNull null
@@ -491,22 +546,7 @@ object StatusExport {
                         "detail" to record.blockReason.take(MAX_ERROR_LENGTH),
                     )
                 }
-            if (fromState.isNotEmpty()) {
-                fromState.take(MAX_SUSPENDED_ITEMS)
-            } else {
-                RiskItemSuspender.activeItems()
-                    .take(MAX_SUSPENDED_ITEMS)
-                    .map { item ->
-                        linkedMapOf<String, Any?>(
-                            "model" to item.modelCode,
-                            "field" to item.fieldCode,
-                            "label" to item.label,
-                            "untilMs" to item.untilMs,
-                            "source" to item.source.take(MAX_ERROR_LENGTH),
-                            "detail" to item.detail.take(MAX_ERROR_LENGTH),
-                        )
-                    }
-            }
+                .take(MAX_SUSPENDED_ITEMS)
         }.getOrDefault(emptyList())
 
     /** 通过模块存储服务读取 record.log 尾部，避免每分钟重复跨进程读取。 */
@@ -522,6 +562,37 @@ object StatusExport {
             .takeLast(RECORD_LOG_LINES)
         recordLogTailAt.set(now)
         return recordLogTailCache
+    }
+
+    /**
+     * [LOCAL FEATURE] 最近若干轮任务执行的统计行，取自 summary.log。
+     *
+     * record.log 里每轮统计只占 4 行，其余全是业务日志，100 行尾部往往只够 1 轮；
+     * summary.log 只有调度与执行统计，读 120 行即可稳定拿到 10 轮以上。
+     * 这里只负责取原始行，合并成一行由 dashboard 完成。
+     */
+    private fun runSummaryLines(): List<String> {
+        val now = System.currentTimeMillis()
+        if (now - runSummaryAt.get() < RECORD_LOG_CACHE_MS) return runSummaryCache
+        val text = CommandUtil.readLogTail("summary", RUN_SUMMARY_LINES) ?: return runSummaryCache
+        val lines = text.lineSequence()
+            .filter { it.isNotBlank() }
+            .map { if (it.length > RECORD_LOG_LINE_MAX) it.take(RECORD_LOG_LINE_MAX) + "…" else it }
+            .toList()
+        // 从后往前找 RUN_SUMMARIES_KEEP 个「总耗时」起点，再按原顺序返回这一段。
+        var start = lines.size
+        var found = 0
+        var i = lines.lastIndex
+        while (i >= 0 && found < RUN_SUMMARIES_KEEP) {
+            if (lines[i].contains("总耗时:")) {
+                start = i
+                found++
+            }
+            i--
+        }
+        runSummaryCache = if (found == 0) emptyList() else lines.subList(start, lines.size).toList()
+        runSummaryAt.set(now)
+        return runSummaryCache
     }
 
     private fun configuredAccountSummaries(activeUserId: String?): List<Map<String, Any?>> =
@@ -585,22 +656,29 @@ object StatusExport {
                 .map { linkedMapOf<String, Any?>("name" to it.key, "untilMs" to it.value) }
         }.getOrDefault(emptyList())
 
+    /**
+     * [LOCAL FEATURE] 本轮计数，供 `summary.log` 打印。
+     *
+     * dashboard 的「本轮执行进度」读的就是这份数据（`lastRun.counters`）。任务轮摘要过去由
+     * TaskRunner 自己维护一套 AtomicInteger，两边的累加点不同（协程取消等路径只加了那边），
+     * 同一轮会显示成两套数字。现在统一从这里取，面板两块必然一致。
+     */
+    fun currentRunCounters(): Map<String, Int> = runState.get().counters
+
+    /**
+     * 本轮开始时间（0 表示本次进程里还没跑过任何一轮）。
+     *
+     * 会话恢复校验要用它区分「重载后新跑的一轮」和「上一轮的旧计数」：
+     * `currentRunCounters()` 在 `beginRun()` 之前返回的仍是上一轮的结果。
+     */
+    fun currentRunStartedAtMs(): Long = runState.get().startedAtMs
+
     private fun buildLastRun(run: RunState): Map<String, Any?> {
-        val counters = linkedMapOf("success" to 0, "failed" to 0, "skipped" to 0, "cancelled" to 0, "deferred" to 0)
-        run.tasks.values.forEach { task ->
-            when (task.outcome) {
-                TaskExecutionOutcome.SUCCESS.name -> counters["success"] = counters.getValue("success") + 1
-                TaskExecutionOutcome.FAILED.name -> counters["failed"] = counters.getValue("failed") + 1
-                TaskExecutionOutcome.SKIPPED.name -> counters["skipped"] = counters.getValue("skipped") + 1
-                TaskExecutionOutcome.CANCELLED.name -> counters["cancelled"] = counters.getValue("cancelled") + 1
-                TaskExecutionOutcome.DEFERRED.name -> counters["deferred"] = counters.getValue("deferred") + 1
-            }
-        }
         return linkedMapOf(
             "startedAtMs" to run.startedAtMs,
             "finishedAtMs" to run.finishedAtMs,
             "running" to (run.startedAtMs > 0L && run.finishedAtMs == 0L),
-            "counters" to counters,
+            "counters" to run.counters,
             "tasks" to
                 run.tasks.entries
                     .sortedBy { it.value.atMs }
@@ -611,6 +689,7 @@ object StatusExport {
                             "outcome" to task.outcome,
                             "durationMs" to task.durationMs,
                             "atMs" to task.atMs,
+                            "model" to task.modelCode.takeIf { it.isNotBlank() },
                         )
                     },
         )

@@ -156,6 +156,9 @@ class AntFarm : ModelTask() {
     private val specialFoodUnitProduce: MutableMap<String, Double> = linkedMapOf()
     internal var specialFoodCuisineSnapshot: JSONArray? = null
 
+    /** 道具使用的明确业务状态码：篱笆已生效、当日上限、冷却中，不属于故障。 */
+    private val farmToolBusinessLimitCodes = setOf("722", "3D16")
+
     /**
      * 标记农场是否已满（用于雇佣小鸡逻辑）
      */
@@ -5788,7 +5791,12 @@ modelFields.addField(
                     Log.farm("加速卡触发系统上限(resultCode=3D16)，已记录为当日限制")
                 }
                 onFailure?.invoke(farmResourceFailure("useFarmTool", jo))
-                Log.error(TAG, "使用道具失败 type=$toolType code=$resultCode msg=$memo raw=$s")
+                // 722 = 篱笆已生效、3D16 = 当日上限等，都是明确的业务状态而非故障。
+                if (resultCode in farmToolBusinessLimitCodes) {
+                    Log.farm("使用道具受限🎭[$toolType][$resultCode] $memo")
+                } else {
+                    Log.error(TAG, "使用道具失败 type=$toolType code=$resultCode msg=$memo raw=$s")
+                }
                 return FarmToolUseResult.FAILED
             }
         } catch (e: CancellationException) {
@@ -8222,10 +8230,15 @@ modelFields.addField(
                 return TaskFlowActionResult.success(refreshAfterAction = true)
             }
             val classification = classifyFarmRpcFailure(responseJo)
-            Log.error(
-                TAG,
-                "NPC小鸡雇佣失败: ${formatFarmHighRiskFailure("hireNpc", responseJo, classification)}",
-            )
+            // 雇佣冷却 / 小鸡数量上限是正常业务状态，按普通信息输出，避免按小时刷 error。
+            if (classification == TaskRpcFailureType.BUSINESS_LIMIT) {
+                Log.farm("NPC小鸡🤖[${config.nickName}暂不可雇佣] ${extractFarmRpcMessage(responseJo)}")
+            } else {
+                Log.error(
+                    TAG,
+                    "NPC小鸡雇佣失败: ${formatFarmHighRiskFailure("hireNpc", responseJo, classification)}",
+                )
+            }
             return buildFarmTaskFailureResult(responseJo, config.animalId, config.nickName, "hireNpc", "AntFarmRpcCall.hireNpcAnimal")
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
