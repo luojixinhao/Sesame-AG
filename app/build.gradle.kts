@@ -25,7 +25,7 @@ abstract class BuildTagValueSource : ValueSource<String, ValueSourceParameters.N
             SimpleDateFormat("yyyyMMddHHmm", Locale.CHINA).apply {
                 timeZone = TimeZone.getTimeZone("GMT+8")
             }
-        return "lx" + formatter.format(Date())
+        return "lxS" + formatter.format(Date())
     }
 }
 
@@ -85,14 +85,15 @@ android {
                     timeZone = TimeZone.getTimeZone("GMT+8")
                 }.format(Date())
 
-        // [LOCAL FEATURE] 版本内显示与 APK 命名共用的构建时间标记：lx<yyyyMMddHHmm>
+        // [LOCAL FEATURE] 版本内显示与 APK 命名共用的构建时间标记：lxS<yyyyMMddHHmm>
+        // 前缀 lxS 用于区分 luojixinhao.Sesame-AG 主线的 lx 标记。
         // 未显式传入 -PbuildTag 时由 ValueSource 每次构建重新生成，避免配置缓存复用旧时间。
         // 显式传入的值必须是合法标记；未展开的 shell 变量（如字面量 "$stamp"）一律忽略，
         // 否则 APK 内版本展示会直接出现 "$stamp"。
-        val buildTagPattern = Regex("""^lx\d{12}$""")
+        val buildTagPattern = Regex("""^lxS\d{12}$""")
         val rawBuildTag = providers.gradleProperty("buildTag").orNull?.trim().orEmpty()
         if (rawBuildTag.isNotEmpty() && !buildTagPattern.matches(rawBuildTag)) {
-            logger.warn("[buildTag] 忽略非法构建标记 \"$rawBuildTag\"（需形如 lx202612041045），改用当前构建时间")
+            logger.warn("[buildTag] 忽略非法构建标记 \"$rawBuildTag\"（需形如 lxS202612041045），改用当前构建时间")
         }
         val buildTag =
             providers.gradleProperty("buildTag")
