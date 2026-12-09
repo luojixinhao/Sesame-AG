@@ -50,7 +50,7 @@ $env:CI = "true"
 
 ### APK 产物命名规范
 
-打包完成后，APK 产物应按以下格式重命名：
+本分支（`luojixinhao.Sesame-AG.lxSelf`）的产物命名格式与主线 `luojixinhao.Sesame-AG` 完全一致，仅把构建时间标记中的 `lx` 改为 `lxS`：
 
 ```
 Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
@@ -59,12 +59,12 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 - `abi`：`armeabi-v7a`、`arm64-v8a`、`x86`、`x86_64` 或 `universal`
 - `buildType`：`debug` 或 `release`
 - `版本号`：当前 git tag 中的版本码，例如 `4430`
-- `构建时间标记`：构建时的中国时区时间 `lx<yyyyMMddHHmm>`，由 Gradle `buildTag` 属性或构建时当前时间生成，与 APK 内部版本展示使用同一个值
-- `版本名`：当前 git tag 中的版本名，例如 `0.2.8`
+- `构建时间标记`：构建时的中国时区时间 `lxS<yyyyMMddHHmm>`（主线用 `lx`，本分支用 `lxS`），由 Gradle `buildTag` 属性或构建时当前时间生成，与 APK 内部版本展示使用同一个值
+- `版本名`：当前 git tag 中的版本名，例如 `0.3.0`
 
-示例：`Sesame-AG-arm64-v8a-release-4430(lx202611282254)-0.2.8.apk`
+示例：`Sesame-AG-arm64-v8a-debug-4446(lxS202612071948)-0.3.0.apk`
 
-如需固定标记，构建时传入 `-PbuildTag=lx<yyyyMMddHHmm>`；未传入时由构建脚本按当前时间生成。模块首页版本会展示为 `0.2.8 (4430,lx202611282254)`。
+如需固定标记，构建时传入 `-PbuildTag=lxS<yyyyMMddHHmm>`；未传入时由构建脚本按当前时间生成。模块首页版本会展示为 `0.3.0 (4446,lxS202612071948)`。
 
 重命名后的产物统一复制到仓库根目录的 `dist/`（该目录内 `*.apk` 已被 `.gitignore` 排除，不提交）；`app/build/outputs/apk/` 只作为构建中间产物，不作为交付位置。
 
@@ -101,19 +101,20 @@ Sesame-AG-<abi>-<buildType>-<版本号>(<构建时间标记>)-<版本名>.apk
 
 | 功能 | 说明 | 主要文件 / 入口 |
 | --- | --- | --- |
-| 风控项自动屏蔽 | 命中风控/验证后自动关闭触发该风控的配置小项（默认 24 小时，可调）。支持 RPC 方法名/包名归因、来源字符串归因与调用栈兜底；无法定位具体小项时回退屏蔽该模块总开关，确保下次运行不再触发同一模块。 | `util/RiskItemSuspender.kt`、`util/RpcOfflineRisk.kt`（`enterOfflineIfNeeded`）、`hook/rpc/bridge/AriverRpcBridge.kt`（`handleAuthLikeError`）、`task/ModelTask.kt`（`check`）、`hook/ApplicationHook.kt`（`initHandler`）、`model/BaseModel.kt`（`riskItemSuspendEnabled`、`riskItemSuspendHours`） |
-| 风控屏蔽项查询 | 命中日志输出配置小项中文名称；设置页“基础 → 当前风控屏蔽项”只读展示当前被屏蔽小项与恢复时间；初始化/到期变更时写日志。 | `util/RiskItemSuspender.kt`（`fieldLabel`、`formatActive`、`refreshSuspendedItemsField`）、`model/BaseModel.kt`（`riskSuspendedItems`） |
+| 风控项自动屏蔽 | 命中风控/验证后屏蔽触发该风控的小项，时长统一由 `RiskSignal` 的分钟级阶梯决定（5→10→20→40→60 分钟；服务端声明天数时按天）。支持 RPC 方法名/包名归因与调用栈兜底；无法定位具体小项时只记「未归因风控」并上报警示，不再回退屏蔽模块总开关。屏蔽只写 `lxself-state.json`，不改配置。 | `util/RiskItemSuspender.kt`（`resolveItemKey`）、`util/RpcOfflineRisk.kt`（`enterOfflineIfNeeded`）、`hook/rpc/bridge/AriverRpcBridge.kt`（`handleAuthLikeError`）、`task/ModelTask.kt`（`check`）、`hook/ApplicationHook.kt`（`initHandler`）、`model/BaseModel.kt`（`riskItemSuspendEnabled`） |
+| 会话失效不拖停整轮 | `2000`/`I07`/「登录超时」先按小项退避并主动发重登广播，其余大项继续执行；只有 5 分钟窗口内**多个不同大项**都报会话失效，才升级为全局离线等重载（证据由 `RiskGovernor` 判定并回填到 `RiskVerdict.offlineEscalated`，调用方不得自行 `enterOffline`）。真机 12-08 红米 Note11：单个 `orchardIndex` 的 2000 曾让每轮只跑到农场就被 `stopAllTask`，全天停在「成功 0 / 失败 1 / 中断 2」。 | `core/guard/RiskGovernor.kt`（`noteSessionEvidence`、`SESSION_EVIDENCE_MODELS`、`reloginSink`）、`core/guard/RiskVerdict.kt`（`needsGlobalOffline`）、`util/RpcOfflineRisk.kt`、`hook/rpc/bridge/AriverRpcBridge.kt`（`handleAuthLikeError`）、`hook/ApplicationHookConstants.kt`（`exitOffline` 清理证据） |
+| 风控屏蔽项查询 | 屏蔽清单只读展示当前被屏蔽小项、原因与恢复时间，数据源统一为 `lxself-state.json`（旧 `RiskItemSuspender` 记录与 `riskSuspendedItems` 配置字段已移除）；初始化/到期变更时写日志。 | `core/state/ItemStateStore.kt`（`snapshot`、`purgeExpired`）、`hook/status/StatusExport.kt`（`suspendedItems`）、`core/guard/RiskGovernor.kt` |
 | 只读文本兼容修复 | 设置页 `decodeJsonString` 对普通文本原样展示，JSON 解析失败不再抛异常，避免 `READ_TEXT` 字段导致闪退。 | `ui/screen/AccountSettingsScreen.kt`（`decodeJsonString`） |
 | 离线自动恢复看门狗 | 进入离线后，冷却到期由看门狗自动重载配置并恢复任务，不再依赖目标应用 `onResume`；解决“目标应用已在前台导致重登录被跳过、离线状态永久不解除、只能杀进程”的卡死。 | `hook/ApplicationHookConstants.kt`（`ensureOfflineRecoveryWatchdog`）、`hook/ApplicationHook.kt`（`reOpenApp` 前台补恢复）、`hook/ApplicationHookEntry.kt`（`risk_offline_reload`） |
 | 风控定时重载/重启 | 离线冷却到期后直接重载配置并重启任务；15 秒后仍未恢复且开启“超时重启”时，通过 Shell 强制结束并重新拉起目标应用。冷却分钟数即“离线冷却(分钟)”（0 时跟随执行间隔）。Shizuku 执行器基于 `Runtime.exec(String)`，不解释 `;`/`&&`/`sleep`，重启命令改为多行由 ShellManager 顺序执行。 | `hook/ApplicationResumeCoordinator.kt`（`tryRecoverOffline`、`scheduleReloadVerification`、`forceRestartTargetApp`）、`service/ShellManager.kt`（`exec` 多行顺序执行） |
 | 会员积分兑换失败保护 | 会员积分兑换连续失败 3 次后，当日不再重复请求同一失败 RPC，避免“闪兑第 1 页失败或中断”每轮刷屏。 | `task/antMember/AntMember.kt`（`replenishMemberPointExchangeByNeed`） |
-| 构建时间标记 | APK 文件名与模块首页/更多页/诊断日志中的版本统一追加 `lx<yyyyMMddHHmm>`。 | `app/build.gradle.kts`（`buildTag`、`BUILD_TAG`）、`ui/screen/card/ModuleStatusCard.kt`、`ui/screen/content/MoreContent.kt`、`util/ModuleDiagnostics.kt`、`CONTRIBUTING.md`（“APK 产物命名规范”） |
+| 构建时间标记 | APK 文件名与模块首页/更多页/诊断日志中的版本统一追加 `lxS<yyyyMMddHHmm>`（主线为 `lx`，本分支限定 `lxS`）。 | `app/build.gradle.kts`（`buildTag`、`BUILD_TAG`）、`ui/screen/card/ModuleStatusCard.kt`、`ui/screen/content/MoreContent.kt`、`util/ModuleDiagnostics.kt`、`CONTRIBUTING.md`（“APK 产物命名规范”） |
 | 状态导出 dashboard | 目标进程定期将运行状态经模块命令服务的 Root 通道直接覆盖写入主用户（user 0）`Download/sesame-AG/status/status-<账号>.json`，供电脑端 Syncthing 同步；Root 不可用时回退到目标应用所在用户的 MediaStore 导出。由 `tools/sesame-status-dashboard.html` 本地读取；包含风控屏蔽列表、record.log 最后 100 行（经模块存储服务读取，60 秒缓存）以及业务指标（森林今日获得(服务端)/收取/帮助/浇水/被收/当前能量、农场今日施肥次数/今日获得肥料/肥料余额、家庭今日与累计亲密度、会员/商家积分、芝麻粒、金豆）。业务指标持久化到 DataStore，进程重启不归零；dashboard 明确区分“服务端”与“本模块/模块记录”来源。另含按功能的执行次数统计，分为“今日”（按本地日期跨天清零）与“累计”（跨天与重启保留）两组，各含总次数/成功/失败/跳过/中断/待续接。 | `hook/status/StatusExport.kt`、`hook/status/RuntimeMetrics.kt`、`hook/status/TaskExecutionStats.kt`、`storage/StoreLogs.kt`（`readTail`）、`service/CommandService.kt`、`aidl/io/github/aoguai/sesameag/ICommandService.aidl`（`readLogTail`）、`util/CommandUtil.kt`、`util/RiskItemSuspender.kt`（`activeItems`）、`task/antForest/AntForest.kt`、`task/antOrchard/AntOrchard.kt`、`task/antOrchard/OrchardHomeGameTask.kt`、`task/antFarm/AntFarmFamily.kt`、`task/antMember/AntMemberRpcCall.kt`、`task/antSesameCredit/AntSesameCreditRpcCall.kt`、`task/goldenBean/GoldenBeanTreasureSupport.kt`、`tools/sesame-status-dashboard.html` |
 | 开机自动拉起目标应用 | 设备重启（`BOOT_COMPLETED`）后，在完成持久调度重排的同时按开关直接拉起目标应用，避免一直等到下一个定时点；开关默认开启，模块总开关关闭时不拉起，且需要 Root / Shizuku 执行器在重启后可用。 | `model/BaseModel.kt`（`bootLaunchTargetApp`）、`hook/keepalive/PersistentLaunchPolicy.kt`（`isBootLaunchEnabled`）、`hook/keepalive/SystemWakeScheduler.kt`（`launchTargetOnBoot`）、`hook/keepalive/ScheduleReconcileReceiver.kt`（`launchTargetOnBootIfEnabled`） |
 | 外部配置双向镜像 | 开启“基础 → 外部配置自动载入”后，`Download/sesame-AG/status/config-<账号>.json` 与内部 `config/<账号>/config_v2.json` 保持同一份内容（逐字镜像，不是导出交换包）：① 内部变更（设置页保存、风控屏蔽、任务统计等）→ 写入外部文件，内部写入时经 `StoreAccess.observe` 立即镜像，另有 15 秒轮询兜底；② 外部变更（电脑端编辑、Syncthing 同步）→ 原子覆盖内部并 `restartWorkflow("external_config_reload")`；③ 两侧都变时以外部为准。用「上次同步基线哈希」区分谁变了，写入内部期间抑制观察器避免回声死循环，两侧内容已一致时不写文件也不重启任务。文件读写经模块命令服务 Root 通道完成，内容以 `ParcelFileDescriptor` 跨 Binder 传输（上限 8 MB）。特权命令优先走 `ShellManager`（su / Shizuku 皆可），仅在执行器不可用时回退直连 su；Shizuku 走 `Runtime.exec(String)` 不解释引号与 `&&`，因此只下发多行简单命令、路径不带空格。非法 JSON 只在日志提示一次且不生效；开关关闭时不镜像。 | `hook/ExternalConfigWatcher.kt`、`hook/ApplicationHook.kt`（`initHandler` 启动、`destroyHandlerInternal` 停止）、`model/BaseModel.kt`（`externalConfigWatchEnabled`）、`service/CommandService.kt`（`readStatusConfig`、`writeStatusConfig`、`readStatusConfigAsRoot`、`writeStatusConfigAsRoot`）、`aidl/io/github/aoguai/sesameag/ICommandService.aidl`、`util/CommandUtil.kt`（`readStatusConfig`、`writeStatusConfig`） |
 | 状态导出与 Syncthing 协作 | 状态文件（含外部配置镜像）**必须原地覆盖**：内容先落到模块缓存，再由特权通道 `cp -f` 覆盖同名文件，**保持目标 inode 不变**。不能用「写 `.tmp` → `mv` 覆盖」——Android 16+/17（含 HyperOS）的 FUSE 上 rename 会换掉 inode，Syncthing 扫描时「路径 stat」与「句柄 stat」拿到不同元数据，报 `hashing: file changed during hashing`，文件长期无法上传、电脑端停在旧版本。**实测对照（10.31.30.80）**：`mv` 覆盖在 10s/60s 间隔下每次扫描 100% 失败；`cp -f` 原地覆盖同样间隔 0 失败，inode 保持 680466 不变。注意这与刷新频率无关，调大间隔不能解决。另：内容无实质变化时不重写（`updatedAt`/`reason`/`updatedAtText` 不计入指纹，超 5 分钟强制心跳）。 | `hook/status/StatusExport.kt`（`snapshotFingerprint`、`lastWrittenFingerprint`）、`service/CommandService.kt`（`copyInPlace`、`writeStatusExportAsRoot`、`writeStatusConfigAsRoot`） |
-| APK 产物命名规范 | 按 ABI、构建类型、版本号、构建时间标记与版本名命名打包产物。 | `CONTRIBUTING.md`（“APK 产物命名规范”） |
-| 外部掉线看护（自动任务 App） | 应用自身闹钟被系统清理后无法自救（实测 MIUI `LockScreenClean` 会在锁屏清理时 force-stop 支付宝并连带取消模块已排的 AlarmManager 闹钟），改由“自动任务”App 每分钟执行 `checkAlive-Task.sh` 兜底：按 Android 用户判断进程（多用户设备上 `pidof` 会同时返回主用户与分身，只看包名会漏判分身）、按账号定位状态心跳文件，异常时脚本内直接拉起；支付宝在前台时不打扰；10 分钟起步、最长 60 分钟退避。任务名统一为 `支-掉线看护-<TAG>`，已在 6098 / 7201 / 7914 / 3070 / 3787（`.6` 分身）共五个实例部署。配套 AutoTask 侧修复见 `luojixinhao.AutoTask` 的 `docs/10-task-sync.md`。 | `tools/autotask/checkAlive-Task.sh`、`tools/autotask/tasks/*.xtsk`、`tools/autotask/README.md` |
+| APK 产物命名规范 | 与主线一致：`Sesame-AG-<abi>-<buildType>-...`；本分支仅把构建时间标记前缀由 `lx` 改为 `lxS`。 | `CONTRIBUTING.md`（“APK 产物命名规范”） |
+| 外部掉线看护（自动任务 App） | 应用自身闹钟被系统清理后无法自救（实测 MIUI `LockScreenClean` 会在锁屏清理时 force-stop 支付宝并连带取消模块已排的 AlarmManager 闹钟），改由“自动任务”App 每分钟执行 `checkAlive-Task.sh` 兜底：按 Android 用户判断进程（多用户设备上 `pidof` 会同时返回主用户与分身，只看包名会漏判分身）、按账号定位心跳文件 `lxself-status-<账号>.json`（旧版模块 `status-<账号>.json` 兜底），异常时脚本内直接拉起；支付宝在前台时不打扰；10 分钟起步、最长 60 分钟退避。注意文件名随 0.3.0 的 `lxself-` 前缀隔离一起改过，脚本仍读旧名会把健康实例误判为“心跳未更新”并每小时强杀支付宝。任务名统一为 `支-掉线看护-<TAG>`，已在 6098 / 7201 / 7914 / 3070 / 3787（`.6` 分身）共五个实例部署。配套 AutoTask 侧修复见 `luojixinhao.AutoTask` 的 `docs/10-task-sync.md`。 | `tools/autotask/checkAlive-Task.sh`、`tools/autotask/tasks/*.xtsk`、`tools/autotask/README.md` |
 
 新增小项若来源字符串无法自动归因，可在 `RiskItemSuspender.explicitTargets` 中补充“来源前缀 → 模块.字段”映射，并在上表对应行同步更新。
 
