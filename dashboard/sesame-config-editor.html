@@ -1,0 +1,4251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sesame-AG lxSelf 配置编辑器</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e6e8ee;
+    --muted: #98a0b0;
+    --green: #3fb950;
+    --gray: #6e7681;
+    --red: #f85149;
+    --dark-red: #b62324;
+    --orange: #d29922;
+    --blue: #58a6ff;
+    --chip: #222835;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  code { background: var(--chip); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+
+  .toolbar {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    margin-bottom: 12px; padding: 12px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px;
+  }
+  .toolbar input[type=file] { color: var(--muted); font-size: 12px; }
+  .btn {
+    background: var(--chip); color: var(--text); border: 1px solid var(--line);
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px;
+  }
+  .btn:hover { border-color: var(--blue); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; border-color: var(--line); }
+  .btn-primary { background: #1f6feb; border-color: #1f6feb; }
+  .btn-primary:hover { background: #388bfd; border-color: #388bfd; }
+  .btn-danger { border-color: var(--dark-red); color: #ff9a94; }
+  .btn-danger:hover { border-color: var(--red); }
+  .hint { color: var(--muted); font-size: 12px; }
+  .grow { flex: 1; }
+
+  .layout { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 14px; align-items: start; }
+  @media (max-width: 900px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+
+  /* 左侧模型导航，等价于 APP 设置页的模块列表 */
+  .nav {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 6px; position: sticky; top: 12px; max-height: calc(100vh - 32px); overflow: auto;
+  }
+  .nav-item {
+    display: flex; gap: 8px; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 12.5px;
+  }
+  .nav-item:hover { background: var(--panel-2); }
+  .nav-item.active { background: #1f6feb; }
+  .nav-item .meta { color: var(--muted); font-size: 11px; }
+  .nav-item.active .meta { color: #d6e6ff; }
+  .nav-group { color: var(--gray); font-size: 11px; padding: 10px 10px 4px; font-weight: 600; }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px; margin-bottom: 12px;
+  }
+  .panel-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .panel-title { font-size: 15px; font-weight: 650; }
+  .panel-sub { color: var(--muted); font-size: 12px; }
+
+  /* 字段行：左侧名称+说明，右侧控件，与 APP 设置页一致 */
+  .field {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 300px);
+    gap: 10px 18px; align-items: center;
+    padding: 9px 0; border-bottom: 1px solid rgba(42,47,58,.6);
+  }
+  .field:last-child { border-bottom: none; }
+  .field.changed { background: rgba(210,153,34,.08); box-shadow: inset 3px 0 0 var(--orange); }
+  .field-label { min-width: 0; }
+  .field-name { font-size: 12.8px; }
+  .field-desc { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .field-key { color: var(--gray); font-size: 11px; margin-top: 2px; font-family: ui-monospace, Consolas, monospace; }
+  .field-control { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+  @media (max-width: 720px) {
+    .field { grid-template-columns: minmax(0, 1fr); }
+    .field-control { justify-content: flex-start; }
+  }
+
+  input[type=text], input[type=number], select, textarea {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 9px; font-size: 12.5px; min-width: 0; width: 100%;
+    font-family: inherit;
+  }
+  input[type=number] { width: 110px; text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus {
+    outline: none; border-color: var(--blue);
+  }
+  textarea { resize: vertical; min-height: 34px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  select { max-width: 260px; }
+
+  /* 开关：与 APP 的 Switch 行为一致 */
+  .switch { position: relative; display: inline-block; width: 42px; height: 23px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch .slider {
+    position: absolute; inset: 0; background: #3a4150; border-radius: 999px;
+    cursor: pointer; transition: background .15s;
+  }
+  .switch .slider::before {
+    content: ""; position: absolute; width: 17px; height: 17px; left: 3px; top: 3px;
+    background: #e6e8ee; border-radius: 50%; transition: transform .15s;
+  }
+  .switch input:checked + .slider { background: var(--green); }
+  .switch input:checked + .slider::before { transform: translateX(19px); }
+  .switch input:disabled + .slider { opacity: .45; cursor: not-allowed; }
+
+  .readonly { color: var(--muted); font-size: 12px; text-align: right; word-break: break-all; }
+  .badge {
+    display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
+    background: var(--chip); color: var(--muted); border: 1px solid var(--line);
+  }
+  .badge.warn { color: var(--orange); border-color: #5a4517; }
+  .badge.err  { color: #ff9a94; border-color: var(--dark-red); }
+
+  .empty {
+    border: 1px dashed var(--line); border-radius: 10px; padding: 26px;
+    text-align: center; color: var(--muted);
+  }
+
+  .drawer-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none;
+    align-items: center; justify-content: center; padding: 24px; z-index: 40;
+  }
+  .drawer-mask.open { display: flex; }
+  .drawer {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    width: min(760px, 100%); max-height: 86vh; display: flex; flex-direction: column;
+  }
+  .drawer-head { padding: 14px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; }
+  .drawer-title { font-size: 14px; font-weight: 650; }
+  .drawer-body { padding: 14px 16px; overflow: auto; }
+  .drawer-foot { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; justify-content: flex-end; }
+
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 60;
+    background: var(--panel-2); border: 1px solid var(--line); border-left: 4px solid var(--blue);
+    border-radius: 8px; padding: 10px 14px; max-width: 460px; font-size: 12.5px;
+    opacity: 0; transform: translateY(8px); transition: opacity .18s, transform .18s;
+    pointer-events: none; white-space: pre-wrap;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.ok { border-left-color: var(--green); }
+  .toast.warn { border-left-color: var(--orange); }
+  .toast.err { border-left-color: var(--red); }
+
+  .diff-list { display: flex; flex-direction: column; gap: 6px; }
+  .diff-row { display: grid; grid-template-columns: 180px minmax(0,1fr); gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(42,47,58,.6); }
+  .diff-key { color: var(--muted); font-size: 12px; word-break: break-all; }
+  .diff-vals { font-size: 12px; font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+  .diff-old { color: #ff9a94; }
+  .diff-new { color: #7ee787; }
+</style>
+</head>
+<body>
+
+<h1>Sesame-AG lxSelf 配置编辑器</h1>
+<div class="sub">
+  载入 <code>lxself-config-*.json</code> 后按 APP 设置页的方式修改，保存即写回同一个文件。
+  APP 改的是设备内部配置，这里改的是同步目录里的外部配置。
+</div>
+
+<div class="toolbar">
+  <input type="file" id="fileInput" accept=".json,application/json" multiple hidden />
+  <input type="file" id="dirInput" webkitdirectory directory multiple hidden />
+  <button class="btn btn-primary" id="btnOpen">打开配置文件</button>
+  <button class="btn" id="btnOpenDir">打开同步目录</button>
+  <button class="btn" id="btnSave" disabled>保存到文件</button>
+  <button class="btn" id="btnDownload" disabled>另存副本</button>
+  <button class="btn btn-danger" id="btnDiscard" disabled>撤销修改</button>
+  <span class="grow"></span>
+  <span class="hint" id="status">未载入配置</span>
+</div>
+
+<div id="pickedFiles" class="toolbar" style="display:none;"></div>
+
+<div id="root">
+  <div class="empty">
+    点击「打开配置文件」选择 <code>lxself-config-*.json</code>（浏览器会授权写入，保存时直接覆盖原文件），<br>
+    或「打开同步目录」直接选 Syncthing 根目录（如 <code>E:\__SyncTmp</code>），由页面列出所有设备配置。
+  </div>
+</div>
+
+<div class="drawer-mask" id="mask">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div class="drawer-title" id="drawerTitle">编辑</div>
+      <span class="grow"></span>
+      <span class="hint" id="drawerHint"></span>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-foot">
+      <button class="btn" id="btnDrawerReset">恢复默认</button>
+      <span class="grow"></span>
+      <button class="btn" id="btnDrawerCancel">取消</button>
+      <button class="btn btn-primary" id="btnDrawerOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+
+/* ---------- 字段元数据（由 make_config_schema.py 从 Kotlin 源码生成并内嵌） ---------- */
+
+/* BEGIN CONFIG_SCHEMA */
+const CONFIG_SCHEMA = {
+ "generatedBy": "dashboard/make_config_schema.py",
+ "groupOrder": [
+  "BASE",
+  "FOREST",
+  "FOREST_PATROL",
+  "DODO",
+  "FARM",
+  "STALL",
+  "ORCHARD",
+  "GOLDEN_BEAN",
+  "SPORTS",
+  "MEMBER",
+  "MYBANK",
+  "SESAME_CREDIT",
+  "OTHER"
+ ],
+ "models": [
+  {
+   "code": "BaseModel",
+   "name": "基础",
+   "group": "BASE",
+   "groupName": "基础",
+   "enableField": {
+    "code": "enable",
+    "name": "启用模块"
+   },
+   "fields": {
+    "stayAwake": {
+     "code": "stayAwake",
+     "name": "保持唤醒",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "manualTriggerAutoSchedule": {
+     "code": "manualTriggerAutoSchedule",
+     "name": "手动触发目标应用运行",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "checkInterval": {
+     "code": "checkInterval",
+     "name": "执行间隔(分钟)",
+     "type": "MULTIPLY_INTEGER",
+     "default": 50,
+     "min": 1,
+     "max": 720,
+     "multiple": 60000
+    },
+    "offlineCooldown": {
+     "code": "offlineCooldown",
+     "name": "离线冷却(分钟,0=随执行间隔)",
+     "type": "MULTIPLY_INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 1440,
+     "multiple": 60000,
+     "desc": "用于离线恢复判断的冷却时长；0 跟随执行间隔，至少 3 分钟。到期不自动解除离线，需完成验证或处理异常后返回目标应用。"
+    },
+    "riskItemSuspendEnabled": {
+     "code": "riskItemSuspendEnabled",
+     "name": "风控项自动屏蔽",
+     "type": "BOOLEAN",
+     "default": true
+    },
+    "taskExecutionRounds": {
+     "code": "taskExecutionRounds",
+     "name": "任务执行轮数",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 1,
+     "max": 99
+    },
+    "taskMaxConcurrency": {
+     "code": "taskMaxConcurrency",
+     "name": "任务并发数",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 1,
+     "max": 3
+    },
+    "taskOrderMode": {
+     "code": "taskOrderMode",
+     "name": "模块执行顺序",
+     "type": "CHOICE",
+     "options": [
+      "默认排序（独立模块随机）",
+      "手动优先级"
+     ],
+     "desc": "默认保留依赖顺序，仅独立模块随机；手动模式可调整全部自动模块顺序，可能减少联动收益。"
+    },
+    "taskOrderPriority": {
+     "code": "taskOrderPriority",
+     "name": "模块顺序",
+     "type": "SELECT_AND_COUNT",
+     "desc": "手动优先级模式生效：正整数越小越优先；未设置的模块随后入队，同值保持默认顺序。并发时独立模块可提前补位；需严格顺序请将任务并发数设为 1。"
+    },
+    "taskTimeout": {
+     "code": "taskTimeout",
+     "name": "连续无活动超时(分钟)",
+     "type": "MULTIPLY_INTEGER",
+     "default": 10,
+     "min": 1,
+     "max": 1440,
+     "multiple": 60000
+    },
+    "execAtTimeList": {
+     "code": "execAtTimeList",
+     "name": "定时执行",
+     "type": "TIME_POINT_LIST",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "自动执行的时间点列表。关闭后仅保留轮询间隔调度。"
+    },
+    "wakenAtTimeList": {
+     "code": "wakenAtTimeList",
+     "name": "定时唤醒",
+     "type": "TIME_POINT_LIST",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "自动唤醒目标应用的时间点列表，适合凌晨或关键时段提前拉起进程。"
+    },
+    "allowPersistentForegroundLaunch": {
+     "code": "allowPersistentForegroundLaunch",
+     "name": "允许系统调度前台拉起目标应用",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "bootLaunchTargetApp": {
+     "code": "bootLaunchTargetApp",
+     "name": "开机自动拉起目标应用",
+     "type": "BOOLEAN",
+     "default": true
+    },
+    "onceDailyActionShortCircuit": {
+     "code": "onceDailyActionShortCircuit",
+     "name": "每日单次动作当天跳过",
+     "type": "BOOLEAN",
+     "default": true
+    },
+    "energyTime": {
+     "code": "energyTime",
+     "name": "只收能量时间",
+     "type": "TIME_WINDOW_LIST",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "命中该时间段时，只保留蚂蚁森林等能量相关任务。"
+    },
+    "modelSleepTime": {
+     "code": "modelSleepTime",
+     "name": "模块休眠时间",
+     "type": "TIME_WINDOW_LIST",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "命中该时间段时暂停常规任务执行。"
+    },
+    "timedTaskModel": {
+     "code": "timedTaskModel",
+     "name": "辅助等待模式",
+     "type": "CHOICE",
+     "options": [
+      "🤖系统计时",
+      "📦程序计时"
+     ],
+     "desc": "系统计时使用普通等待；程序计时可配合“保持唤醒”使用。"
+    },
+    "timeoutRestart": {
+     "code": "timeoutRestart",
+     "name": "超时重启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "exceptionPauseThreshold": {
+     "code": "exceptionPauseThreshold",
+     "name": "连续失败挂起阈值(次)",
+     "type": "INTEGER",
+     "default": 3,
+     "min": 0,
+     "max": 10,
+     "desc": "任务连续执行异常达到该次数后自动挂起一段「异常等待时间」；填 0 关闭连续失败自动挂起。"
+    },
+    "waitWhenException": {
+     "code": "waitWhenException",
+     "name": "异常等待时间(分钟)",
+     "type": "MULTIPLY_INTEGER",
+     "default": 60,
+     "min": 0,
+     "max": 1440,
+     "multiple": 60000,
+     "desc": "任务触发服务端限流或连续失败等异常保护后的挂起时长；填 0 表示异常后不额外挂起。"
+    },
+    "errNotify": {
+     "code": "errNotify",
+     "name": "开启异常通知",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "setMaxErrorCount": {
+     "code": "setMaxErrorCount",
+     "name": "异常次数阈值",
+     "type": "INTEGER",
+     "default": 8
+    },
+    "debugMode": {
+     "code": "debugMode",
+     "name": "开启RPC抓包",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "externalConfigWatchEnabled": {
+     "code": "externalConfigWatchEnabled",
+     "name": "外部配置自动载入",
+     "type": "BOOLEAN",
+     "default": true
+    },
+    "logTotalSizeCapMb": {
+     "code": "logTotalSizeCapMb",
+     "name": "日志归档总容量上限(MB)",
+     "type": "INTEGER",
+     "default": 256,
+     "min": 1
+    },
+    "batteryPerm": {
+     "code": "batteryPerm",
+     "name": "检查模块电池优化豁免",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "recordLog": {
+     "code": "recordLog",
+     "name": "总览 | 记录 record 日志",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "runtimeLog": {
+     "code": "runtimeLog",
+     "name": "记录 runtime 日志",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "showToast": {
+     "code": "showToast",
+     "name": "气泡提示",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "toastPerfix": {
+     "code": "toastPerfix",
+     "name": "气泡前缀",
+     "type": "STRING",
+     "default": ""
+    },
+    "defaultCityCode": {
+     "code": "defaultCityCode",
+     "name": "默认城市代码",
+     "type": "STRING",
+     "default": ""
+    },
+    "languageSimplifiedChinese": {
+     "code": "languageSimplifiedChinese",
+     "name": "只显示中文并设置时区",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "enableOnGoing": {
+     "code": "enableOnGoing",
+     "name": "运行通知不可左滑删除",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "sendHookData": {
+     "code": "sendHookData",
+     "name": "启用Hook数据转发",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "sendHookDataUrl": {
+     "code": "sendHookDataUrl",
+     "name": "Hook数据转发地址",
+     "type": "STRING",
+     "default": "http://127.0.0.1:9527/hook"
+    },
+    "customRpcScheduleEnable": {
+     "code": "customRpcScheduleEnable",
+     "name": "自定义RPC | 配置文件定时执行(慎用)",
+     "type": "BOOLEAN",
+     "default": false
+    }
+   }
+  },
+  {
+   "code": "AntForest",
+   "name": "蚂蚁森林",
+   "group": "FOREST",
+   "groupName": "森林",
+   "enableField": {
+    "code": "enable",
+    "name": "开启蚂蚁森林"
+   },
+   "fields": {
+    "collectEnergy": {
+     "code": "collectEnergy",
+     "name": "收集能量 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "收取自己、好友及可访问 PK 森友的绿色能量球。"
+    },
+    "batchRobEnergy": {
+     "code": "batchRobEnergy",
+     "name": "收集能量 | 一键收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后在好友、PK好友页面收取多个成熟能量球时优先使用一键收取 RPC。"
+    },
+    "takeLookEnergy": {
+     "code": "takeLookEnergy",
+     "name": "收集能量 | 是否启用找能量",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后使用找能量接口；关闭时直接按现有流程继续好友与 PK 好友主页遍历。"
+    },
+    "pkEnergy": {
+     "code": "pkEnergy",
+     "name": "能量PK榜 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后在赛季期间补充访问能量 PK 榜森友并收取可见能量。"
+    },
+    "energyPvpChallenge": {
+     "code": "energyPvpChallenge",
+     "name": "能量挑战赛 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动查询 1V1 能量挑战赛状态，并领取已结算的能量和勋章奖励。"
+    },
+    "energyPvpQuiz": {
+     "code": "energyPvpQuiz",
+     "name": "能量挑战赛 | 每日竞猜",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动答题，并按题目要求消耗能量浇公益林。"
+    },
+    "whackMoleMode": {
+     "code": "whackMoleMode",
+     "name": "6秒拼手速 | 开启",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "关闭",
+      "开启"
+     ],
+     "desc": "开启后按服务端返回的地鼠列表执行一次 6 秒拼手速。",
+     "asSwitch": true
+    },
+    "whackMoleTime": {
+     "code": "whackMoleTime",
+     "name": "6秒拼手速 | 执行时间",
+     "type": "TIME_POINT",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "限制 6 秒拼手速开始执行的时间；填 -1 关闭时间触发限制。"
+    },
+    "energyRain": {
+     "code": "energyRain",
+     "name": "能量雨 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后自动进入能量雨并收集当天可用机会。"
+    },
+    "energyRainTime": {
+     "code": "energyRainTime",
+     "name": "能量雨 | 执行时间",
+     "type": "TIME_POINT",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "限制能量雨开始时间；填 -1 关闭时间触发限制。"
+    },
+    "CollectSelfEnergyType": {
+     "code": "CollectSelfEnergyType",
+     "name": "收集能量 | 自家能量策略",
+     "type": "CHOICE",
+     "options": [
+      "所有",
+      "大于阈值",
+      "小于阈值"
+     ],
+     "desc": "选择自家单个能量球的收取策略。需开启“收集能量 | 开启”。"
+    },
+    "CollectSelfEnergyThreshold": {
+     "code": "CollectSelfEnergyThreshold",
+     "name": "收集能量 | 自家能量阈值(g)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 10000,
+     "desc": "自家能量策略选择阈值模式时使用；达到该克数才收取。"
+    },
+    "robExpandCardLimt": {
+     "code": "robExpandCardLimt",
+     "name": "收好友N倍卡 | 额外能量领取阈值(g)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 1,
+     "max": 100000,
+     "desc": "当 N 倍卡产生的可领取额外能量达到该克数时才自动领取，避免零碎收益。"
+    },
+    "CollectBombEnergyLimit": {
+     "code": "CollectBombEnergyLimit",
+     "name": "能量炸弹卡 | 收取阈值(g)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 100000,
+     "desc": "好友挂炸弹卡时，单个能量球达到该值才尝试收取；0 表示不额外放宽。"
+    },
+    "dontCollectList": {
+     "code": "dontCollectList",
+     "name": "收集能量 | 不收好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "这些好友不参与自动收取能量。"
+    },
+    "giveEnergyRainList": {
+     "code": "giveEnergyRainList",
+     "name": "能量雨 | 赠送好友",
+     "type": "FRIEND_SELECTION",
+     "desc": "把当天可赠送的能量雨机会优先赠送给这些好友。"
+    },
+    "energyRainChance": {
+     "code": "energyRainChance",
+     "name": "能量雨 | 使用机会道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后自动使用能量雨机会道具，机会当天有效且不跨天累计。"
+    },
+    "collectWateringBubble": {
+     "code": "collectWateringBubble",
+     "name": "浇水金球 | 收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取浇水金球、复活金球和保护回赠能量。"
+    },
+    "doubleCard": {
+     "code": "doubleCard",
+     "name": "双击卡 | 消耗类型",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "配置双击卡的自动使用策略。"
+    },
+    "doubleCountLimit": {
+     "code": "doubleCountLimit",
+     "name": "双击卡 | 使用次数",
+     "type": "INTEGER",
+     "default": 6,
+     "desc": "每天最多使用双击卡的次数。"
+    },
+    "doubleCardTime": {
+     "code": "doubleCardTime",
+     "name": "双击卡 | 使用时间/范围",
+     "type": "TIME_TRIGGER",
+     "default": "-1",
+     "desc": "仅在这些时间点或允许时间段内尝试使用双击卡；支持 HHmm、HHmm-HHmm，填 -1 关闭。"
+    },
+    "DoubleCardConstant": {
+     "code": "DoubleCardConstant",
+     "name": "双击卡 | 自动兑换限时卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "背包没有双击卡时，允许按“活力值 | 兑换列表”中已勾选且名称命中的项自动补货。需同时开启“活力值 | 开启兑换”。"
+    },
+    "bubbleBoostCard": {
+     "code": "bubbleBoostCard",
+     "name": "时光加速器 | 消耗类型",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "配置时光加速器的自动使用策略。"
+    },
+    "bubbleBoostTime": {
+     "code": "bubbleBoostTime",
+     "name": "时光加速器 | 使用时间/禁用时段",
+     "type": "TIME_TRIGGER",
+     "default": "-1",
+     "desc": "按这些时间点尝试使用加速卡，并可用 !HHmm-HHmm 配置禁止窗口；未到时间会挂定时任务。"
+    },
+    "shieldCard": {
+     "code": "shieldCard",
+     "name": "能量保护罩 | 消耗类型",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "配置能量保护罩的自动使用策略。"
+    },
+    "shieldCardConstant": {
+     "code": "shieldCardConstant",
+     "name": "能量保护罩 | 自动兑换限时卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "背包没有保护罩时，允许按“活力值 | 兑换列表”中已勾选且名称命中的项自动补货。需同时开启“活力值 | 开启兑换”。"
+    },
+    "shieldRenewThresholdHours": {
+     "code": "shieldRenewThresholdHours",
+     "name": "能量保护罩 | 续用阈值(小时)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 168,
+     "desc": "保护罩剩余不足7天时可延期；低于此小时数时正常续用，库存会在正常续用前过期时提前使用临期卡。"
+    },
+    "energyBombCardType": {
+     "code": "energyBombCardType",
+     "name": "能量炸弹卡 | 消耗类型",
+     "type": "CHOICE",
+     "default": "若开启了保护罩，则不会使用炸弹卡",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "配置能量炸弹卡的自动使用策略；开启保护罩时不会使用炸弹卡。"
+    },
+    "robExpandCard": {
+     "code": "robExpandCard",
+     "name": "收好友N倍卡 | 消耗类型",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "按使用目标和降倍限制选择收好友N倍卡；仅限时模式不使用或补兑非限时卡。"
+    },
+    "robExpandCardGoal": {
+     "code": "robExpandCardGoal",
+     "name": "收好友N倍卡 | 使用目标",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "倍率优先",
+      "时长优先"
+     ],
+     "desc": "倍率优先：先选择更高的生效倍率，同倍率下选择更长时长。时长优先：先选择更长的生效时长，时长相同时选择更高倍率。两者都遵守使用时间、提前用卡天数和降倍限制；效果相同时优先减少临期损失，再减少用卡数量。"
+    },
+    "robExpandCardDowngrade": {
+     "code": "robExpandCardDowngrade",
+     "name": "收好友N倍卡 | 降倍限制",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "不允许降倍",
+      "允许本轮中途降倍",
+      "允许跨日低倍率"
+     ],
+     "desc": "不允许降倍：每一步都不能低于上一步的倍率。\\n\\n允许本轮中途降倍：只有库存和今日剩余次数能安排恢复时，才允许先降倍；规划结束时不得低于本轮开始的倍率。恢复仍需服务端确认，失败即停止，可能暂留低倍率。\\n\\n允许跨日低倍率：允许本轮以较低倍率结束，后续按最新库存重新选择。"
+    },
+    "robExpandCardTime": {
+     "code": "robExpandCardTime",
+     "name": "收好友N倍卡 | 使用时间/范围",
+     "type": "TIME_TRIGGER",
+     "default": "-1",
+     "desc": "仅在这些时间点或允许时间段内使用非限时收好友N倍卡。同一时间点可完成一批规划用卡；时间段结束即停止。支持 HHmm、HHmm-HHmm，填 -1 关闭非限时卡使用。"
+    },
+    "robExpandCardReplaceRemainDays": {
+     "code": "robExpandCardReplaceRemainDays",
+     "name": "收好友N倍卡 | 提前用卡剩余天数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 365,
+     "desc": "当前生效时间小于等于该天数时，才允许提前使用非临期卡；0 表示等当前效果结束。每张确认后重新判断，时长充足就保留库存。当前无生效卡、处理临期卡及本轮降倍后的必要恢复不受此天数限制，仍须满足使用时间和降倍限制。"
+    },
+    "robExpandCardForceReplaceExpireDays": {
+     "code": "robExpandCardForceReplaceExpireDays",
+     "name": "收好友N倍卡 | 临期优先天数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 365,
+     "desc": "背包中的卡距离过期不超过该天数时，可在当前生效时长充足时参与选卡，但不能绕过使用目标和降倍限制。只判断同款仅剩一张且到期时间明确的卡；0 关闭临期处理。这里判断背包过期时间，不是用卡后的生效时长。"
+    },
+    "stealthCard": {
+     "code": "stealthCard",
+     "name": "隐身卡 | 消耗类型",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "所有道具",
+      "限时道具"
+     ],
+     "desc": "配置隐身卡的自动使用策略。"
+    },
+    "stealthCardConstant": {
+     "code": "stealthCardConstant",
+     "name": "隐身卡 | 自动兑换限时卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "背包没有隐身卡时，允许按“活力值 | 兑换列表”中已勾选且名称命中的项自动补货。需同时开启“活力值 | 开启兑换”。"
+    },
+    "wateringEnabled": {
+     "code": "wateringEnabled",
+     "name": "浇水 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后统一控制普通浇水、随机浇水任务和回浇；关闭后不影响浇水金球、保护回赠和复活金球收取及任务领奖。"
+    },
+    "waterFriendEnergyFirst": {
+     "code": "waterFriendEnergyFirst",
+     "name": "浇水 | 每轮收能量前先执行",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "正常流程中先给好友浇水，再收取能量；“只收能量”时段不受影响。"
+    },
+    "returnWater10": {
+     "code": "returnWater10",
+     "name": "回浇 | 10g触发阈值(0关闭)",
+     "type": "INTEGER",
+     "default": 0,
+     "desc": "对同一好友当日收能量达到该值后，才自动回浇 10 克；0 为关闭。"
+    },
+    "returnWater18": {
+     "code": "returnWater18",
+     "name": "回浇 | 18g触发阈值(0关闭)",
+     "type": "INTEGER",
+     "default": 0,
+     "desc": "对同一好友当日收能量达到该值后，才自动回浇 18 克；0 为关闭。"
+    },
+    "returnWater33": {
+     "code": "returnWater33",
+     "name": "回浇 | 33g触发阈值(0关闭)",
+     "type": "INTEGER",
+     "default": 0,
+     "desc": "对同一好友当日收能量达到该值后，才自动回浇 33 克；0 为关闭。"
+    },
+    "waterFriendList": {
+     "code": "waterFriendList",
+     "name": "浇水 | 好友与次数",
+     "type": "FRIEND_SELECTION_COUNT",
+     "desc": "配置需要浇水的好友及每日浇水次数。"
+    },
+    "waterFriendCount": {
+     "code": "waterFriendCount",
+     "name": "浇水 | 单次克数(10/18/33/66)",
+     "type": "INTEGER",
+     "default": 66,
+     "desc": "每次给好友浇水的克数。"
+    },
+    "waterFriendGramList": {
+     "code": "waterFriendGramList",
+     "name": "浇水 | 好友与克数",
+     "type": "FRIEND_SELECTION_COUNT",
+     "desc": "为指定好友设置单独的浇水克数；未设置或数值非正的好友仍使用“浇水 | 单次克数”。"
+    },
+    "notifyFriend": {
+     "code": "notifyFriend",
+     "name": "浇水 | 通知好友",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "给好友浇水时同时发送通知消息。"
+    },
+    "giveProp": {
+     "code": "giveProp",
+     "name": "森林道具 | 赠送",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动把可赠送的森林道具送给好友。"
+    },
+    "whoYouWantToGiveTo": {
+     "code": "whoYouWantToGiveTo",
+     "name": "森林道具 | 赠送好友",
+     "type": "FRIEND_SELECTION",
+     "desc": "选择允许接收森林道具的好友。需开启“森林道具 | 赠送”。"
+    },
+    "collectProp": {
+     "code": "collectProp",
+     "name": "森林道具 | 领取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取森林背包或活动发放的道具。"
+    },
+    "helpFriendCollectType": {
+     "code": "helpFriendCollectType",
+     "name": "复活能量 | 方式",
+     "type": "CHOICE",
+     "options": [
+      "关闭",
+      "选中复活",
+      "选中不复活"
+     ],
+     "desc": "控制是否帮好友复活过期能量以及名单的解释方式。"
+    },
+    "helpFriendCollectList": {
+     "code": "helpFriendCollectList",
+     "name": "复活能量 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置复活能量选项对应好友名单。"
+    },
+    "helpFriendCollectListLimit": {
+     "code": "helpFriendCollectListLimit",
+     "name": "复活能量 | 好友能量下限(g)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 100000,
+     "desc": "仅当好友可复活能量大于等于该值时才帮其复活。"
+    },
+    "vitalityExchange": {
+     "code": "vitalityExchange",
+     "name": "活力值 | 开启兑换",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动用活力值兑换已配置的道具或皮肤。"
+    },
+    "vitalityExchangeList": {
+     "code": "vitalityExchangeList",
+     "name": "活力值 | 兑换列表",
+     "type": "SELECT_AND_COUNT",
+     "desc": "配置活力值商店兑换项及每日兑换次数。"
+    },
+    "vitalityExchangeStockLimits": {
+     "code": "vitalityExchangeStockLimits",
+     "name": "活力值 | 道具库存额度",
+     "type": "SELECT_AND_COUNT",
+     "desc": "未配置或-1不限制库存，0不兑换该项，正数表示达到该库存后停止兑换。每日兑换次数仍按兑换列表执行。"
+    },
+    "continuousCarbonOffset": {
+     "code": "continuousCarbonOffset",
+     "name": "连续减碳 | 自动参与证书",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按项目要求消耗能量参与连续减碳证书活动。"
+    },
+    "receiveForestTaskAward": {
+     "code": "receiveForestTaskAward",
+     "name": "森林任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行并领取森林每日任务奖励。"
+    },
+    "forestChouChouLe": {
+     "code": "forestChouChouLe",
+     "name": "森林寻宝 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行森林寻宝活动任务，领取抽奖机会和可领取奖励。"
+    },
+    "forestCharityWater": {
+     "code": "forestCharityWater",
+     "name": "森林寻宝 | 公益林浇水15g",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "同时开启浇水总开关后执行，每次仅消耗15g能量。"
+    },
+    "forestDailyDress": {
+     "code": "forestDailyDress",
+     "name": "每日随机更换森林装扮",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "forestRead": {
+     "code": "forestRead",
+     "name": "无纸阅读",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "collectGiftBox": {
+     "code": "collectGiftBox",
+     "name": "种树礼盒 | 领取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取自己和好友种树后的礼盒奖励。"
+    },
+    "medicalHealth": {
+     "code": "medicalHealth",
+     "name": "健康医疗 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按已选项目领取健康医疗相关的森林能量奖励。"
+    },
+    "medicalHealthOption": {
+     "code": "medicalHealthOption",
+     "name": "健康医疗 | 项目",
+     "type": "SELECT"
+    },
+    "forestMarket": {
+     "code": "forestMarket",
+     "name": "森林集市",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领取集市逛街能量并完成绿色知识打卡。"
+    },
+    "greenRent": {
+     "code": "greenRent",
+     "name": "绿色租赁 | 浏览能量",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "ecoLife": {
+     "code": "ecoLife",
+     "name": "绿色行动 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色行动任务。"
+    },
+    "ecoLifeTime": {
+     "code": "ecoLifeTime",
+     "name": "绿色行动 | 执行时间",
+     "type": "TIME_POINT",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "限制绿色行动开始时间；填 -1 关闭时间触发限制。"
+    },
+    "ecoLifeOpen": {
+     "code": "ecoLifeOpen",
+     "name": "绿色行动 | 自动开通",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "绿色行动未开通时自动尝试开通后再执行任务。"
+    },
+    "ecoLifeOption": {
+     "code": "ecoLifeOption",
+     "name": "绿色行动 | 选项",
+     "type": "SELECT"
+    },
+    "queryInterval": {
+     "code": "queryInterval",
+     "name": "查询间隔(毫秒或毫秒范围)",
+     "type": "INTERVAL_STRING",
+     "default": "1000-2000",
+     "min": 10,
+     "max": 10000,
+     "desc": "控制查询主页、排行榜等请求间隔，可填固定值或范围。"
+    },
+    "collectInterval": {
+     "code": "collectInterval",
+     "name": "收取间隔(毫秒或毫秒范围)",
+     "type": "INTERVAL_STRING",
+     "default": "1000-1500",
+     "min": 50,
+     "max": 10000,
+     "desc": "控制实际收取能量请求的间隔，可填固定值或范围。"
+    },
+    "doubleCollectInterval": {
+     "code": "doubleCollectInterval",
+     "name": "双击间隔(毫秒或毫秒范围)",
+     "type": "INTERVAL_STRING",
+     "default": "800-2400",
+     "min": 10,
+     "max": 5000,
+     "desc": "控制双击补收时两次收取之间的间隔，可填固定值或范围。"
+    },
+    "friendProcessConcurrency": {
+     "code": "friendProcessConcurrency",
+     "name": "好友处理并发数",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 20,
+     "desc": "控制好友森林并发处理数量，范围 1-20。"
+    },
+    "balanceNetworkDelay": {
+     "code": "balanceNetworkDelay",
+     "name": "平衡网络延迟",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "根据实际网络耗时动态平衡收取节奏，减少过快触发风控。"
+    },
+    "tryCount": {
+     "code": "tryCount",
+     "name": "尝试收取(次数)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 0,
+     "max": 5,
+     "desc": "单次收取失败后的最大重试次数。"
+    },
+    "retryInterval": {
+     "code": "retryInterval",
+     "name": "重试间隔(毫秒)",
+     "type": "INTEGER",
+     "default": 1200,
+     "min": 0,
+     "max": 10000,
+     "desc": "单次收取失败后再次尝试的等待时间。"
+    },
+    "showBagList": {
+     "code": "showBagList",
+     "name": "显示背包内容",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "任务开始时输出当前森林背包道具清单。"
+    }
+   }
+  },
+  {
+   "code": "AntForestPatrol",
+   "name": "保护地巡护",
+   "group": "FOREST_PATROL",
+   "groupName": "保护地巡护",
+   "enableField": {
+    "code": "enable",
+    "name": "开启保护地巡护"
+   },
+   "fields": {
+    "monopolyPatrol": {
+     "code": "monopolyPatrol",
+     "name": "新版巡护 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "遍历开放区域，领取首页机会、掷骰并处理事件。可与旧版同时开启。"
+    },
+    "monopolyTasks": {
+     "code": "monopolyTasks",
+     "name": "新版巡护 | 自动任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "独立完成各开放区域的可执行任务并领取骰子；开启新版巡护后继续掷骰。步数任务依赖实际步数。"
+    },
+    "legacyPatrol": {
+     "code": "legacyPatrol",
+     "name": "旧版巡护 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "选择路线、兑换步数并补充巡护机会，可与新版同时开启。"
+    },
+    "combineAnimalPiece": {
+     "code": "combineAnimalPiece",
+     "name": "旧版巡护 | 合成动物碎片",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领取新旧动物已产生的能量，不要求开启地图巡护。"
+    },
+    "collectAnimalEnergy": {
+     "code": "collectAnimalEnergy",
+     "name": "动物伙伴 | 领取能量",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领取新旧动物已产生的能量，不要求开启地图巡护。"
+    },
+    "dispatchAnimal": {
+     "code": "dispatchAnimal",
+     "name": "动物伙伴 | 自动派遣",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按选择策略派遣伙伴；默认保留正在工作的动物。"
+    },
+    "dispatchPriority": {
+     "code": "dispatchPriority",
+     "name": "动物伙伴 | 派遣优先级",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "新版优先",
+      "旧版优先"
+     ],
+     "desc": "空闲派遣时优先尝试指定版本，没有可用伙伴时再尝试另一版本；各版本内部按选择策略挑选。"
+    },
+    "dispatchStrategy": {
+     "code": "dispatchStrategy",
+     "name": "动物伙伴 | 选择策略",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "原策略",
+      "服务端顺序",
+      "能量优先",
+      "新版续派",
+      "新版跨地图择优",
+      "新版续派并跨地图择优"
+     ],
+     "desc": "原策略：新版优先初始产能，旧版优先库存、同库存再比较收益；服务端顺序：选择列表中首个可用伙伴；能量优先：新版按初始产能、旧版按每日产能。新版产能信息不全时按列表顺序；新版续派：工作期缩短后续派当前伙伴；新版跨地图择优：在开放地图中选择产能更高的伙伴，可替换在岗伙伴。新增策略的旧版选择沿用原策略。"
+    },
+    "exchangeCertificate": {
+     "code": "exchangeCertificate",
+     "name": "新版巡护 | 自动兑换保护证书",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按地图下发项目、实时资格和成本消耗森林能量，每张地图领取一份证书。"
+    },
+    "earlyExchangeCertificate": {
+     "code": "earlyExchangeCertificate",
+     "name": "新版巡护 | 提前兑换保护证书",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动兑换开启时，允许兑换尚未巡护但已下发明确项目的地图证书。"
+    },
+    "certificateEnergyReserve": {
+     "code": "certificateEnergyReserve",
+     "name": "新版巡护 | 兑换后至少保留能量(g)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0
+    },
+    "autoSwitchMap": {
+     "code": "autoSwitchMap",
+     "name": "新版巡护 | 满星后切换最新开放地图",
+     "type": "BOOLEAN",
+     "default": false
+    }
+   }
+  },
+  {
+   "code": "AntFarm",
+   "name": "蚂蚁庄园",
+   "group": "FARM",
+   "groupName": "庄园",
+   "enableField": {
+    "code": "enable",
+    "name": "开启蚂蚁庄园"
+   },
+   "fields": {
+    "recallAnimalType": {
+     "code": "recallAnimalType",
+     "name": "召回小鸡 | 方式",
+     "type": "CHOICE",
+     "options": [
+      "始终召回",
+      "偷吃召回",
+      "饥饿召回",
+      "暂不召回"
+     ],
+     "desc": "控制遇到小鸡外出、偷吃或饥饿时是否主动召回。"
+    },
+    "feedAnimal": {
+     "code": "feedAnimal",
+     "name": "喂小鸡 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动给自家小鸡喂食。"
+    },
+    "harvestProduce": {
+     "code": "harvestProduce",
+     "name": "收获爱心鸡蛋",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "有可收取的爱心鸡蛋时自动收取。"
+    },
+    "sleepTime": {
+     "code": "sleepTime",
+     "name": "小鸡作息 | 睡觉时间",
+     "type": "TIME_POINT",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "设置自动让小鸡睡觉的时间。"
+    },
+    "wakeupTime": {
+     "code": "wakeupTime",
+     "name": "小鸡作息 | 起床时间",
+     "type": "TIME_POINT",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "设置自动让小鸡起床的时间。"
+    },
+    "doFarmTask": {
+     "code": "doFarmTask",
+     "name": "饲料任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动完成支持的庄园日常任务。关闭后仍可按容量补领已完成的基础任务奖励，但不主动做任务。"
+    },
+    "kitchen": {
+     "code": "kitchen",
+     "name": "小鸡厨房",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行小鸡厨房相关任务和做美食流程。"
+    },
+    "aiKitchen": {
+     "code": "aiKitchen",
+     "name": "小鸡大厨 | 制作",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "使用食材和饲料制作菜品，优先满足当前喂养和雇佣。关闭后仍按任务设置领取食材。"
+    },
+    "aiKitchenStrategy": {
+     "code": "aiKitchenStrategy",
+     "name": "小鸡大厨 | 制作策略",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "优先收集",
+      "优先提分",
+      "随机制作"
+     ]
+    },
+    "aiKitchenFoodReserve": {
+     "code": "aiKitchenFoodReserve",
+     "name": "小鸡大厨 | 额外保留饲料(g)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "desc": "在当前照料所需之外额外保留的饲料。"
+    },
+    "aiKitchenShareFriendList": {
+     "code": "aiKitchenShareFriendList",
+     "name": "小鸡大厨 | 赠送好友与次数",
+     "type": "FRIEND_SELECTION_COUNT",
+     "desc": "每天给所选好友赠送指定份数的食材，每次1份，合计最多3次；赠送优先于制作，关闭制作仍可赠送。"
+    },
+    "recordFarmGame": {
+     "code": "recordFarmGame",
+     "name": "庄园小游戏 | 改分",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动完成庄园小游戏；飞行赛按饲料剩余容量逐局进行。"
+    },
+    "enableChouchoule": {
+     "code": "enableChouchoule",
+     "name": "装扮抽抽乐 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后执行庄园装扮抽抽乐，领取抽奖机会并参与抽奖。"
+    },
+    "enableDdrawGameCenterAward": {
+     "code": "enableDdrawGameCenterAward",
+     "name": "小鸡乐园 | 开宝箱",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取小鸡乐园可开启的宝箱奖励。"
+    },
+    "diaryTietze": {
+     "code": "diaryTietze",
+     "name": "小鸡日记 | 贴贴",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动查询小鸡日记并执行贴贴；贴贴和点赞均关闭时不查询日记。"
+    },
+    "collectChickenDiary": {
+     "code": "collectChickenDiary",
+     "name": "小鸡日记 | 点赞",
+     "type": "CHOICE",
+     "options": [
+      "不开启",
+      "今日",
+      "当月",
+      "所有"
+     ],
+     "desc": "设置小鸡日记点赞范围。"
+    },
+    "listOrnaments": {
+     "code": "listOrnaments",
+     "name": "小鸡每日换装",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "每天随机切换一套已拥有的小鸡装扮。"
+    },
+    "npcAnimalType": {
+     "code": "npcAnimalType",
+     "name": "雇佣NPC小鸡(满产自动重雇)",
+     "type": "CHOICE",
+     "options": [
+      "当日列表中的一个项目",
+      "当日列表中全部可捐项目",
+      "当日列表中所有未捐项目"
+     ],
+     "desc": "选择自动雇佣并在满产后重雇的 NPC 小鸡；选“关闭”仅停止自动雇佣和重雇，仍处理已在场 NPC 的任务与奖励。"
+    },
+    "useFullRewardTool": {
+     "code": "useFullRewardTool",
+     "name": "道具满时自动使用一次后领奖",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领奖时道具已满，会尝试使用一张腾出容量。"
+    },
+    "specialFoodSelection": {
+     "code": "specialFoodSelection",
+     "name": "美食选择策略（自己与家庭）",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "原有逻辑",
+      "库存最多优先"
+     ],
+     "desc": "库存最多优先：每批选择数量最多的美食，补蛋时可能超出目标进度。"
+    },
+    "useBigEaterTool": {
+     "code": "useBigEaterTool",
+     "name": "加饭卡 | 使用",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用加饭卡，延长单次进食时长。"
+    },
+    "useAccelerateTool": {
+     "code": "useAccelerateTool",
+     "name": "加速卡 | 使用",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用加速卡缩短进食时间。"
+    },
+    "remainingTime": {
+     "code": "remainingTime",
+     "name": "加速卡 | 防浪费阈值(分钟)(-1按60分钟)",
+     "type": "INTEGER",
+     "default": 40,
+     "min": -1,
+     "desc": "剩余时间大于等于该值时才使用加速卡；-1 表示关闭自定义阈值并按默认60分钟无损模式处理，0 表示只要还有剩余时间就允许加速。"
+    },
+    "accelerateToolDailyLimit": {
+     "code": "accelerateToolDailyLimit",
+     "name": "加速卡 | 每日最多使用张数(-1为不限)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": -1,
+     "desc": "每日最多使用多少张加速卡；-1 不限，0 表示当日不使用。"
+    },
+    "useSpecialFood": {
+     "code": "useSpecialFood",
+     "name": "使用特殊食品 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用特殊食物，加快爱心鸡蛋进度。"
+    },
+    "useSpecialFoodCount": {
+     "code": "useSpecialFoodCount",
+     "name": "使用特殊食品 | 日常每日次数限制(-1为无限制)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": -1,
+     "desc": "日常使用、普通公益捐蛋和手动使用共用此额度，与活动补蛋独立计数；-1 不限，0 不使用。数量达到 10 个及以上时会优先按连续投喂批次处理。"
+    },
+    "activitySpecialFoodCount": {
+     "code": "activitySpecialFoodCount",
+     "name": "使用特殊食品 | 活动每日次数限制(-1为无限制)",
+     "type": "INTEGER",
+     "default": 1,
+     "min": -1,
+     "desc": "爱心鸡结号补蛋使用此额度，不占用日常额度；-1 不限，0 不使用。需开启特殊食品总开关及爱心鸡结号的“蛋不足使用特殊食品”。"
+    },
+    "useNewEggCard": {
+     "code": "useNewEggCard",
+     "name": "新蛋卡 | 使用",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用新蛋卡，立即增加爱心蛋。"
+    },
+    "useFenceTool": {
+     "code": "useFenceTool",
+     "name": "篱笆卡 | 使用",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用篱笆卡，使小鸡留在家中，防止好友小鸡前来偷吃。"
+    },
+    "useDollTool": {
+     "code": "useDollTool",
+     "name": "数字公仔补签卡 | 自动补签",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用数字公仔补签卡，按所选顺序补签缺失的月度成就公仔。"
+    },
+    "dollSupplementOrder": {
+     "code": "dollSupplementOrder",
+     "name": "数字公仔补签 | 补签顺序",
+     "type": "CHOICE",
+     "options": [
+      "从早到晚（先补最早）",
+      "从晚到早（先补最近）"
+     ],
+     "desc": "补签卡不够一次补齐所有缺漏时，优先补最早还是最近的月度公仔。"
+    },
+    "hireAnimal": {
+     "code": "hireAnimal",
+     "name": "雇佣小鸡 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动雇佣好友小鸡来打工。"
+    },
+    "hireAnimalType": {
+     "code": "hireAnimalType",
+     "name": "雇佣小鸡 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中雇佣",
+      "选中不雇佣"
+     ],
+     "desc": "选择名单模式：仅雇佣选中好友，或排除选中好友。需开启“雇佣小鸡 | 开启”。"
+    },
+    "hireAnimalList": {
+     "code": "hireAnimalList",
+     "name": "雇佣小鸡 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "仅在选中的好友列表内尝试雇佣小鸡。"
+    },
+    "sendBackAnimal": {
+     "code": "sendBackAnimal",
+     "name": "遣返 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动遣返来偷吃或做客的小鸡。"
+    },
+    "sendBackAnimalWay": {
+     "code": "sendBackAnimalWay",
+     "name": "遣返 | 方式",
+     "type": "CHOICE",
+     "options": [
+      "攻击",
+      "常规"
+     ],
+     "desc": "选择遣返方式：攻击或常规赶回。需开启“遣返 | 开启”。"
+    },
+    "sendBackAnimalType": {
+     "code": "sendBackAnimalType",
+     "name": "遣返 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中遣返",
+      "选中不遣返"
+     ],
+     "desc": "选择名单模式：仅遣返选中好友，或遣返未选中的好友。需开启“遣返 | 开启”。"
+    },
+    "dontSendFriendList": {
+     "code": "dontSendFriendList",
+     "name": "遣返 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "设置遣返规则作用的好友名单。"
+    },
+    "timeSendBack": {
+     "code": "timeSendBack",
+     "name": "遣返 | 投喂后追加赶鸡检查(分钟,<10关闭)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 720,
+     "desc": "投喂后追加一次定时赶鸡检查；小于10分钟关闭追加检查。需开启“遣返 | 开启”。"
+    },
+    "feedFriendAnimalList": {
+     "code": "feedFriendAnimalList",
+     "name": "帮喂小鸡 | 好友列表",
+     "type": "FRIEND_SELECTION_COUNT",
+     "desc": "配置帮喂好友及每日次数；列表中的数量表示可帮喂次数。"
+    },
+    "rewardFriend": {
+     "code": "rewardFriend",
+     "name": "帮喂小鸡 | 打赏好友",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动处理可打赏的好友奖励。"
+    },
+    "getFeed": {
+     "code": "getFeed",
+     "name": "一起拿饲料 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "处理“一起拿饲料”互动，可送给好友或随机送出。"
+    },
+    "getFeedType": {
+     "code": "getFeedType",
+     "name": "一起拿饲料 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中赠送",
+      "随机赠送"
+     ],
+     "desc": "选择一起拿饲料的赠送策略。"
+    },
+    "getFeedlList": {
+     "code": "getFeedlList",
+     "name": "一起拿饲料 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "仅对选中的好友执行一起拿饲料。"
+    },
+    "acceptGift": {
+     "code": "acceptGift",
+     "name": "好友麦子 | 收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动收取好友赠送的麦子。"
+    },
+    "visitAnimal": {
+     "code": "visitAnimal",
+     "name": "到访小鸡送礼 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "处理到访小鸡送礼，并按“到访小鸡送礼 | 好友与次数”配置给好友送麦子。"
+    },
+    "visitFriendList": {
+     "code": "visitFriendList",
+     "name": "到访小鸡送礼 | 好友与次数",
+     "type": "FRIEND_SELECTION_COUNT",
+     "desc": "配置送麦子好友及每日赠送次数。需开启“到访小鸡送礼 | 开启”。"
+    },
+    "notifyFriend": {
+     "code": "notifyFriend",
+     "name": "通知赶鸡 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动通知好友赶回来偷吃的小鸡。"
+    },
+    "notifyFriendType": {
+     "code": "notifyFriendType",
+     "name": "通知赶鸡 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中通知",
+      "选中不通知"
+     ],
+     "desc": "选择通知名单模式：仅通知选中好友，或排除选中好友。需开启“通知赶鸡 | 开启”。"
+    },
+    "notifyFriendList": {
+     "code": "notifyFriendList",
+     "name": "通知赶鸡 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "设置通知规则作用的好友名单。需开启“通知赶鸡 | 开启”。"
+    },
+    "family": {
+     "code": "family",
+     "name": "家庭 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动签到和领取家庭奖励，并按家庭选项执行已授权的互动。"
+    },
+    "familyOptions": {
+     "code": "familyOptions",
+     "name": "家庭 | 选项",
+     "type": "SELECT",
+     "desc": "选择额外家庭互动。请吃美食按参与成员数量消耗同一美食库存，不占日常或排位补蛋预算；家庭睡觉优先遵循个人睡觉时间，仅家庭睡觉开启时在20:00后等待服务端允许。"
+    },
+    "familyAssignStrategy": {
+     "code": "familyAssignStrategy",
+     "name": "家庭 | 顶梁柱安排策略",
+     "type": "CHOICE",
+     "options": [
+      "随机安排",
+      "优先今日亲密值最低"
+     ],
+     "desc": "顶梁柱特权安排成员的策略；默认随机安排，低贡献策略会优先安排今日亲密值最低的家庭成员。"
+    },
+    "familyShareMode": {
+     "code": "familyShareMode",
+     "name": "家庭 | 好友分享动作",
+     "type": "CHOICE",
+     "options": [
+      "选中邀请",
+      "选中不邀请"
+     ],
+     "desc": "决定好友分享名单是仅邀请选中好友，还是从全部好友中排除选中好友。"
+    },
+    "familyShareList": {
+     "code": "familyShareList",
+     "name": "家庭 | 好友分享名单",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置好友分享规则作用的好友名单；支持显式选择、全部好友、分组和排除规则。"
+    },
+    "donation": {
+     "code": "donation",
+     "name": "每日捐蛋 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动捐赠爱心鸡蛋到公益项目。"
+    },
+    "donationMode": {
+     "code": "donationMode",
+     "name": "每日捐蛋 | 模式",
+     "type": "CHOICE",
+     "options": [
+      "当日列表中的一个项目",
+      "当日列表中全部可捐项目",
+      "当日列表中所有未捐项目"
+     ],
+     "desc": "控制普通每日公益捐蛋选择哪些项目。"
+    },
+    "donationAmount": {
+     "code": "donationAmount",
+     "name": "每日捐蛋 | 单次数量",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 1,
+     "max": 20000,
+     "desc": "每一次公益捐蛋捐出的爱心蛋数量。"
+    },
+    "maxDailyDonationCompetitionCount": {
+     "code": "maxDailyDonationCompetitionCount",
+     "name": "捐蛋 | 每日总上限",
+     "type": "INTEGER",
+     "default": 10,
+     "min": -1,
+     "max": 20000,
+     "desc": "普通公益捐蛋和爱心鸡结号共享每日捐蛋总量上限；0 表示不捐蛋，-1 表示不限制。"
+    },
+    "loveChickenGathering": {
+     "code": "loveChickenGathering",
+     "name": "爱心鸡结号 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动报名、领取任务与爱心奖励，捐赠活动指定项目；每日额度按普通公益、爱心鸡结号顺序使用。"
+    },
+    "loveChickenMode": {
+     "code": "loveChickenMode",
+     "name": "爱心鸡结号 | 模式",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "激进",
+      "稳定"
+     ],
+     "desc": "激进模式持续积累爱心值并在周结算前争取第一；稳定模式按剩余周数争取最高累计奖励和全球一等奖门槛，保留配置的爱心值余量；达标后继续回查排名。"
+    },
+    "loveChickenAnytimeCheck": {
+     "code": "loveChickenAnytimeCheck",
+     "name": "爱心鸡结号 | 稳定模式非蹲点评估",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "稳定模式允许在周日蹲点外补捐排名目标；关闭时仍处理日常爱心任务。"
+    },
+    "loveChickenWatchMode": {
+     "code": "loveChickenWatchMode",
+     "name": "爱心鸡结号 | 蹲点模式",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "单次",
+      "持续"
+     ],
+     "desc": "仅在本周结算前生效；单次完成一次排名目标，持续模式在窗口内定时刷新。"
+    },
+    "loveChickenTime": {
+     "code": "loveChickenTime",
+     "name": "爱心鸡结号 | 周日蹲点开始时间",
+     "type": "STRING",
+     "default": "1958",
+     "desc": "北京时间HHmm，例如1958；也可填结算前分钟数，例如2。"
+    },
+    "loveChickenRefreshInterval": {
+     "code": "loveChickenRefreshInterval",
+     "name": "爱心鸡结号 | 持续蹲点间隔(秒)",
+     "type": "INTEGER",
+     "default": 10,
+     "min": 1,
+     "max": 60,
+     "desc": "仅持续蹲点生效；周结算后停止本轮排名竞争。"
+    },
+    "loveChickenOvertakeAmount": {
+     "code": "loveChickenOvertakeAmount",
+     "name": "爱心鸡结号 | 反超额外捐蛋数",
+     "type": "INTEGER",
+     "default": 1,
+     "min": 1,
+     "max": 10000,
+     "desc": "目标总捐蛋量比对手多出的数量；不把同分当作反超成功。"
+    },
+    "loveChickenContributionMargin": {
+     "code": "loveChickenContributionMargin",
+     "name": "爱心鸡结号 | 一等奖爱心值余量",
+     "type": "INTEGER",
+     "default": 10,
+     "min": 1,
+     "max": 10000,
+     "desc": "两种模式均以最高成就门槛与一等奖末位爱心值加余量中的较高值为目标。"
+    },
+    "loveChickenTrySpecialFood": {
+     "code": "loveChickenTrySpecialFood",
+     "name": "爱心鸡结号 | 蛋不足使用特殊食品",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "仅活动补捐时使用，还需开启通用“使用特殊食品”，受活动每日次数限制。"
+    },
+    "autoExchange": {
+     "code": "autoExchange",
+     "name": "装扮抽抽乐 | 最优兑换",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后按奖励价值从高到低自动兑换装扮抽抽乐活动商店。需开启“装扮抽抽乐 | 开启”。"
+    },
+    "exchangeDaysBeforeEndIp": {
+     "code": "exchangeDaysBeforeEndIp",
+     "name": "装扮抽抽乐 | 活动结束前兑换天数(0每天)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 30,
+     "desc": "设置活动结束前多少天开始兑换；填 0 表示每天都按配置尝试兑换。需开启“装扮抽抽乐 | 最优兑换”。"
+    },
+    "autoExchangeList": {
+     "code": "autoExchangeList",
+     "name": "装扮抽抽乐 | 自定义兑换列表",
+     "type": "SELECT_AND_COUNT",
+     "desc": "只兑换列表中配置的活动奖励；不配置时按最优兑换策略处理。需开启“装扮抽抽乐 | 最优兑换”。"
+    },
+    "paradiseCoinExchangeBenefit": {
+     "code": "paradiseCoinExchangeBenefit",
+     "name": "小鸡乐园 | 兑换权益",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用小鸡乐园币兑换选中的权益。"
+    },
+    "paradiseCoinExchangeBenefitList": {
+     "code": "paradiseCoinExchangeBenefitList",
+     "name": "小鸡乐园 | 权益列表",
+     "type": "SELECT",
+     "desc": "仅兑换列表中的小鸡乐园权益。需开启“小鸡乐园 | 兑换权益”。"
+    },
+    "paradiseCoinExchangeStockLimits": {
+     "code": "paradiseCoinExchangeStockLimits",
+     "name": "小鸡乐园 | 库存额度",
+     "type": "SELECT_AND_COUNT",
+     "desc": "按兑换项设置库存额度，道具单位为张、饲料为g；未配置或-1不限制，0不兑换，正数表示达到该库存后停止兑换。"
+    },
+    "queryOrnamentMall": {
+     "code": "queryOrnamentMall",
+     "name": "装扮商城 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动查询装扮币商城并根据配置执行兑换。"
+    },
+    "autoExchangeOrnamentLevel": {
+     "code": "autoExchangeOrnamentLevel",
+     "name": "装扮商城 | 自动兑换等级",
+     "type": "CHOICE",
+     "options": [
+      "仅查询，不兑换",
+      "典藏",
+      "稀有",
+      "高级",
+      "普通",
+      "全部"
+     ],
+     "desc": "选择自动兑换的装扮等级。需开启“装扮商城 | 开启”。"
+    }
+   }
+  },
+  {
+   "code": "AntOcean",
+   "name": "海洋",
+   "group": "FOREST",
+   "groupName": "森林",
+   "enableField": {
+    "code": "enable",
+    "name": "开启海洋"
+   },
+   "fields": {
+    "dailyOceanTask": {
+     "code": "dailyOceanTask",
+     "name": "海洋任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "cleanOcean": {
+     "code": "cleanOcean",
+     "name": "清理 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "cleanOceanType": {
+     "code": "cleanOceanType",
+     "name": "清理 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中清理",
+      "选中不清理"
+     ],
+     "desc": "决定列表中的好友是清理还是跳过。"
+    },
+    "cleanOceanList": {
+     "code": "cleanOceanList",
+     "name": "清理 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置要参与清理规则的好友列表。"
+    },
+    "cleanOceanFriend": {
+     "code": "cleanOceanFriend",
+     "name": "清理 | 帮助好友",
+     "type": "BOOLEAN",
+     "default": true
+    },
+    "exchangeProp": {
+     "code": "exchangeProp",
+     "name": "万能拼图 | 制作",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "usePropByType": {
+     "code": "usePropByType",
+     "name": "万能拼图 | 使用",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "userprotectType": {
+     "code": "userprotectType",
+     "name": "海洋生态保护 | 范围",
+     "type": "CHOICE",
+     "options": [
+      "不保护",
+      "保护全部",
+      "仅保护沙滩"
+     ],
+     "desc": "选择申请保护的范围。"
+    },
+    "protectOceanList": {
+     "code": "protectOceanList",
+     "name": "海洋生态保护 | 列表与目标证书数",
+     "type": "SELECT_AND_COUNT",
+     "desc": "选择保护项目并设置目标证书总数。"
+    },
+    "PDL_task": {
+     "code": "PDL_task",
+     "name": "潘多拉任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "aiFishEnable": {
+     "code": "aiFishEnable",
+     "name": "海洋摸鱼 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "aiFishAutoTask": {
+     "code": "aiFishAutoTask",
+     "name": "海洋摸鱼 | 自动做任务",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "aiFishExchangeCertificate": {
+     "code": "aiFishExchangeCertificate",
+     "name": "海洋摸鱼 | 自动兑换科学证书",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启海洋摸鱼后，兑换当前等级可领取的科学证书。"
+    }
+   }
+  },
+  {
+   "code": "AntStall",
+   "name": "新村",
+   "group": "STALL",
+   "groupName": "新村",
+   "enableField": {
+    "code": "enable",
+    "name": "开启新村"
+   },
+   "fields": {
+    "stallAutoOpen": {
+     "code": "stallAutoOpen",
+     "name": "摆摊 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "决定“摆摊 | 好友列表”是作为允许名单还是排除名单。需开启“摆摊 | 开启”。"
+    },
+    "stallOpenType": {
+     "code": "stallOpenType",
+     "name": "摆摊 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中摆摊",
+      "选中不摆摊"
+     ],
+     "desc": "决定“摆摊 | 好友列表”是作为允许名单还是排除名单。需开启“摆摊 | 开启”。"
+    },
+    "stallOpenList": {
+     "code": "stallOpenList",
+     "name": "摆摊 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置摆摊规则作用的好友村庄名单。需开启“摆摊 | 开启”。"
+    },
+    "stallAutoClose": {
+     "code": "stallAutoClose",
+     "name": "收摊 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按设定摆摊时长自动收回自己的小摊，并可衔接再次摆摊。"
+    },
+    "stallSelfOpenTime": {
+     "code": "stallSelfOpenTime",
+     "name": "收摊 | 摆摊时长(分钟)",
+     "type": "INTEGER",
+     "default": 120,
+     "min": 0,
+     "desc": "单个摊位摆出多久后自动收摊；需开启“收摊 | 开启”。"
+    },
+    "stallAutoTicket": {
+     "code": "stallAutoTicket",
+     "name": "贴罚单 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动巡逻并给符合条件的好友小摊贴罚单。"
+    },
+    "stallTicketType": {
+     "code": "stallTicketType",
+     "name": "贴罚单 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中贴罚单",
+      "选中不贴罚单"
+     ],
+     "desc": "决定“贴罚单 | 好友列表”是贴还是跳过。需开启“贴罚单 | 开启”。"
+    },
+    "stallTicketList": {
+     "code": "stallTicketList",
+     "name": "贴罚单 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置贴罚单规则作用的好友名单。需开启“贴罚单 | 开启”。"
+    },
+    "stallThrowManure": {
+     "code": "stallThrowManure",
+     "name": "丢肥料 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按名单规则自动给动态中的好友丢肥料。"
+    },
+    "stallThrowManureType": {
+     "code": "stallThrowManureType",
+     "name": "丢肥料 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中丢肥料",
+      "选中不丢肥料"
+     ],
+     "desc": "决定“丢肥料 | 好友列表”是丢还是跳过。需开启“丢肥料 | 开启”。"
+    },
+    "stallThrowManureList": {
+     "code": "stallThrowManureList",
+     "name": "丢肥料 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置丢肥料规则作用的好友名单。需开启“丢肥料 | 开启”。"
+    },
+    "stallInviteShop": {
+     "code": "stallInviteShop",
+     "name": "邀请摆摊 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自家有空位或请走别人后，自动邀请好友来你家摆摊。"
+    },
+    "stallInviteShopType": {
+     "code": "stallInviteShopType",
+     "name": "邀请摆摊 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中邀请",
+      "选中不邀请"
+     ],
+     "desc": "决定“邀请摆摊 | 好友列表”是邀请还是排除。需开启“邀请摆摊 | 开启”。"
+    },
+    "stallInviteShopList": {
+     "code": "stallInviteShopList",
+     "name": "邀请摆摊 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置允许自动邀请来摆摊的好友名单。需开启“邀请摆摊 | 开启”。"
+    },
+    "stallAllowOpenReject": {
+     "code": "stallAllowOpenReject",
+     "name": "请走小摊 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按时长、黑白名单规则自动请走占位小摊。"
+    },
+    "stallAllowOpenTime": {
+     "code": "stallAllowOpenTime",
+     "name": "请走小摊 | 允许摆摊时长(分钟)",
+     "type": "INTEGER",
+     "default": 121,
+     "min": 0,
+     "desc": "好友在你家摆摊超过该时长后会被自动请走；白名单除外。需开启“请走小摊 | 开启”。"
+    },
+    "stallWhiteList": {
+     "code": "stallWhiteList",
+     "name": "请走小摊 | 白名单(超时也不赶)",
+     "type": "FRIEND_SELECTION",
+     "desc": "这些好友即使超时也不会被请走。需开启“请走小摊 | 开启”。"
+    },
+    "stallBlackList": {
+     "code": "stallBlackList",
+     "name": "请走小摊 | 黑名单(不超时也赶)",
+     "type": "FRIEND_SELECTION",
+     "desc": "这些好友即使未超时也会被立即请走。需开启“请走小摊 | 开启”。"
+    },
+    "stallAutoTask": {
+     "code": "stallAutoTask",
+     "name": "新村任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取已完成新村任务的奖励。建议配合“新村任务 | 开启”一起开启。"
+    },
+    "stallReceiveAward": {
+     "code": "stallReceiveAward",
+     "name": "新村任务 | 领奖",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取已完成新村任务的奖励。建议配合“新村任务 | 开启”一起开启。"
+    },
+    "stallDonate": {
+     "code": "stallDonate",
+     "name": "公益捐赠 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "在自动任务中尝试邀请指定好友开通蚂蚁新村。需开启“新村任务 | 开启”。"
+    },
+    "roadmap": {
+     "code": "roadmap",
+     "name": "新村进度 | 进入下一村",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "在自动任务中尝试邀请指定好友开通蚂蚁新村。需开启“新村任务 | 开启”。"
+    },
+    "stallInviteRegister": {
+     "code": "stallInviteRegister",
+     "name": "新村任务 | 邀请好友开通",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "在自动任务中尝试邀请指定好友开通蚂蚁新村。需开启“新村任务 | 开启”。"
+    },
+    "stallInviteRegisterList": {
+     "code": "stallInviteRegisterList",
+     "name": "新村任务 | 邀请好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "仅邀请列表中的好友开通新村。需开启“新村任务 | 邀请好友开通”。"
+    },
+    "stallAssistFriend": {
+     "code": "stallAssistFriend",
+     "name": "好友助力 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "配置允许自动新村助力的好友列表。需开启“好友助力 | 开启”。"
+    },
+    "assistFriendList": {
+     "code": "assistFriendList",
+     "name": "好友助力 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置允许自动新村助力的好友列表。需开启“好友助力 | 开启”。"
+    }
+   }
+  },
+  {
+   "code": "AntDodo",
+   "name": "神奇物种",
+   "group": "DODO",
+   "groupName": "神奇物种",
+   "enableField": {
+    "code": "enable",
+    "name": "开启神奇物种"
+   },
+   "fields": {
+    "collectToFriend": {
+     "code": "collectToFriend",
+     "name": "帮抽卡 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后按“帮抽卡 | 动作”和“帮抽卡 | 好友列表”帮好友抽神奇物种卡片。"
+    },
+    "collectToFriendType": {
+     "code": "collectToFriendType",
+     "name": "帮抽卡 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中帮抽卡",
+      "选中不帮抽卡"
+     ],
+     "desc": "选择名单解释方式：仅帮选中好友抽卡，或跳过选中好友。需开启“帮抽卡 | 开启”。"
+    },
+    "collectToFriendList": {
+     "code": "collectToFriendList",
+     "name": "帮抽卡 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "设置帮抽卡规则作用的好友名单。"
+    },
+    "sendFriendCard": {
+     "code": "sendFriendCard",
+     "name": "赠送卡片 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "列表不为空时，会把当前图鉴可赠送的冗余卡片送给列表中的首个有效好友，并始终保留每张卡至少1张；缺卡时可通过换卡等途径补齐至多两张。"
+    },
+    "useProp": {
+     "code": "useProp",
+     "name": "道具 | 使用全部",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动使用当前可消费的神奇物种道具，对所有支持的道具类型生效。"
+    },
+    "usePropCollectTimes7Days": {
+     "code": "usePropCollectTimes7Days",
+     "name": "道具 | 抽卡道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "单独开启后使用抽卡类道具；开启“道具 | 使用全部”时也会一起生效。"
+    },
+    "usePropCollectHistoryAnimal7Days": {
+     "code": "usePropCollectHistoryAnimal7Days",
+     "name": "道具 | 抽历史卡道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "单独开启后使用历史卡抽卡道具；开启“道具 | 使用全部”时也会一起生效。"
+    },
+    "usePropCollectToFriendTimes7Days": {
+     "code": "usePropCollectToFriendTimes7Days",
+     "name": "道具 | 抽好友卡道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "单独开启后使用好友卡抽卡道具；开启“道具 | 使用全部”时也会一起生效。"
+    },
+    "scratchCard": {
+     "code": "scratchCard",
+     "name": "自动刮卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "刮开可刮卡片领取奖励，先刮卡再赠送、交换或合成勋章。"
+    },
+    "autoGenerateBook": {
+     "code": "autoGenerateBook",
+     "name": "图鉴勋章 | 自动合成",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "图鉴显示“已集齐”时自动合成对应勋章。"
+    }
+   }
+  },
+  {
+   "code": "AntCooperate",
+   "name": "蚂蚁森林合种",
+   "group": "FOREST",
+   "groupName": "森林",
+   "enableField": {
+    "code": "enable",
+    "name": "开启蚂蚁森林合种"
+   },
+   "fields": {
+    "cooperateWater": {
+     "code": "cooperateWater",
+     "name": "合种浇水 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "cooperateWaterList": {
+     "code": "cooperateWaterList",
+     "name": "合种浇水 | 列表与单次克数",
+     "type": "SELECT_AND_COUNT"
+    },
+    "cooperateWaterTotalLimitList": {
+     "code": "cooperateWaterTotalLimitList",
+     "name": "合种浇水 | 总量限制",
+     "type": "SELECT_AND_COUNT"
+    },
+    "cooperateSendCooperateBeckon": {
+     "code": "cooperateSendCooperateBeckon",
+     "name": "合种 | 召唤队友浇水",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "loveCooperateWater": {
+     "code": "loveCooperateWater",
+     "name": "真爱合种 | 开启浇水",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "loveCooperateWaterNum": {
+     "code": "loveCooperateWaterNum",
+     "name": "真爱合种 | 每日浇水总量",
+     "type": "INTEGER",
+     "default": 20
+    },
+    "teamCooperateWaterNum": {
+     "code": "teamCooperateWaterNum",
+     "name": "组队合种 | 每日浇水总量(0关闭)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 5000
+    },
+    "teamCooperateWaterTotalLimit": {
+     "code": "teamCooperateWaterTotalLimit",
+     "name": "组队合种 | 累计浇水上限(g，0不限)",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0
+    }
+   }
+  },
+  {
+   "code": "AntMember",
+   "name": "会员",
+   "group": "MEMBER",
+   "groupName": "会员",
+   "enableField": {
+    "code": "enable",
+    "name": "开启会员"
+   },
+   "fields": {
+    "memberSign": {
+     "code": "memberSign",
+     "name": "会员积分 | 签到",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行会员中心每日签到并领取会员积分。"
+    },
+    "memberTask": {
+     "code": "memberTask",
+     "name": "会员积分 | 任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行会员浮球与阶段任务，完成后统一领取会员积分。"
+    },
+    "memberSignPageTask": {
+     "code": "memberSignPageTask",
+     "name": "会员积分 | 签到页任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "需开启“会员积分 | 任务”。查询并处理签到页任务。"
+    },
+    "memberSignInAdTask": {
+     "code": "memberSignInAdTask",
+     "name": "会员积分 | 签到广告任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "需开启“会员积分 | 任务”。查询并处理签到广告任务。"
+    },
+    "yebExpGold": {
+     "code": "yebExpGold",
+     "name": "余额宝体验金",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "处理余额宝体验金签到、可自动完成任务、待使用券和兑换。"
+    },
+    "memberPointExchangeBenefit": {
+     "code": "memberPointExchangeBenefit",
+     "name": "会员积分 | 兑换权益",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动兑换所选的纯积分虚拟道具；实付或下单权益需手动处理。"
+    },
+    "memberPointExchangeBenefitList": {
+     "code": "memberPointExchangeBenefitList",
+     "name": "会员积分 | 兑换列表",
+     "type": "SELECT",
+     "desc": "勾选需要处理的会员权益。需开启“会员积分 | 兑换权益”。"
+    },
+    "collectInsuredGold": {
+     "code": "collectInsuredGold",
+     "name": "蚂蚁保 | 保障金领取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领取蚂蚁保页面可收取的签到保障金和活动保障金。"
+    },
+    "enableGoldTicket": {
+     "code": "enableGoldTicket",
+     "name": "黄金票 | 签到与收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行黄金票首页签到与日常收取，持续累积黄金票。"
+    },
+    "enableGoldTicketConsume": {
+     "code": "enableGoldTicketConsume",
+     "name": "黄金票 | 提取/兑换黄金",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "黄金票达到提取条件后自动兑换或提取黄金。"
+    },
+    "enableGameCenter": {
+     "code": "enableGameCenter",
+     "name": "游戏中心 | 签到",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行游戏中心签到、平台与外部游戏任务，领取玩乐豆和待领宝箱。"
+    },
+    "expressWelfare": {
+     "code": "expressWelfare",
+     "name": "我的快递 | 福利任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行推荐与普通福利任务，领取积分、肥料、森林活力值和海洋碎片。"
+    },
+    "merchantSign": {
+     "code": "merchantSign",
+     "name": "商家服务 | 签到",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行商家服务每日签到，包含可领取时会顺带处理招财金签到积分。"
+    },
+    "merchantKmdk": {
+     "code": "merchantKmdk",
+     "name": "商家服务 | 开门打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行商家服务开门打卡的报名与上午签到，需在可用时段内运行。"
+    },
+    "merchantMoreTask": {
+     "code": "merchantMoreTask",
+     "name": "商家服务 | 积分任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行商家服务积分任务，并顺带领取任务产出的积分球奖励。"
+    },
+    "beanSignIn": {
+     "code": "beanSignIn",
+     "name": "安心豆 | 签到",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行安心豆每日签到，领取当天可得的安心豆奖励。"
+    },
+    "beanExchangeRight": {
+     "code": "beanExchangeRight",
+     "name": "安心豆 | 兑换权益",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按“安心豆 | 兑换列表”刷新并处理安心豆权益；涉及下单或外跳的权益只记录提醒。"
+    },
+    "beanDrawPrize": {
+     "code": "beanDrawPrize",
+     "name": "安心豆 | 抽奖",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "查询并参与安心豆抽奖计划，每次消耗 1 豆，抽得现金红包自动到账。"
+    },
+    "beanExchangeRightList": {
+     "code": "beanExchangeRightList",
+     "name": "安心豆 | 兑换列表",
+     "type": "SELECT",
+     "desc": "勾选允许处理的安心豆权益，需开启“安心豆 | 兑换权益”。"
+    },
+    "CollectStickers": {
+     "code": "CollectStickers",
+     "name": "账单贴纸 | 领取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "扫描并领取当前账单周期内可领取的贴纸奖励。"
+    },
+    "billCoinExchangeList": {
+     "code": "billCoinExchangeList",
+     "name": "账单贴贴币 | 权益目录",
+     "type": "SELECT",
+     "desc": "查看商品与兑换条件。"
+    },
+    "billBlockWorld": {
+     "code": "billBlockWorld",
+     "name": "账单拼贴世界 | 自动推进",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "使用已有免费贴纸推进章节和繁荣度；允许为章节或新贴纸腾空间而移动、合成、回收原有画布贴纸，不购买贴纸、不新增消费。"
+    }
+   }
+  },
+  {
+   "code": "YouthPrivilege",
+   "name": "青春特权",
+   "group": "MEMBER",
+   "groupName": "会员",
+   "enableField": {
+    "code": "enable",
+    "name": "开启青春特权"
+   },
+   "fields": {
+    "youthPrivilegeCheckIn": {
+     "code": "youthPrivilegeCheckIn",
+     "name": "青春特权 | 签到青春豆",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动签到领取青春豆。"
+    },
+    "youthPrivilegeForestProps": {
+     "code": "youthPrivilegeForestProps",
+     "name": "青春特权 | 森林道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "领取青春特权中的双击卡、保护罩和加速器。"
+    },
+    "youthPrivilegeTasks": {
+     "code": "youthPrivilegeTasks",
+     "name": "青春特权 | 青春任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动完成青春特权任务。"
+    },
+    "youthPrivilegeMultiDraws": {
+     "code": "youthPrivilegeMultiDraws",
+     "name": "青春特权 | 青春豆十连抽",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "消耗服务端显示的青春豆成本执行十连抽，受余额和每周额度限制。"
+    }
+   }
+  },
+  {
+   "code": "AntSesameCredit",
+   "name": "芝麻信用",
+   "group": "SESAME_CREDIT",
+   "groupName": "芝麻信用",
+   "enableField": {
+    "code": "enable",
+    "name": "开启芝麻信用"
+   },
+   "fields": {
+    "sesameTask": {
+     "code": "sesameTask",
+     "name": "芝麻信用 | 信用任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行芝麻信用的涨分进度与芝麻粒相关每日任务。"
+    },
+    "sesameSplitActivity": {
+     "code": "sesameSplitActivity",
+     "name": "芝麻粒 | 瓜分活动报名",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按当前活动要求消耗芝麻粒报名瓜分。"
+    },
+    "sesameAchievements": {
+     "code": "sesameAchievements",
+     "name": "成就馆 | 自动领取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动领取已达成的成就勋章及等级奖励。"
+    },
+    "collectSesame": {
+     "code": "collectSesame",
+     "name": "芝麻粒 | 领取",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "collectSesameWithOneClick": {
+     "code": "collectSesameWithOneClick",
+     "name": "芝麻粒 | 一键收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后优先走一键收取接口领取芝麻粒。需开启“芝麻粒 | 领取”。"
+    },
+    "sesameGrainExchange": {
+     "code": "sesameGrainExchange",
+     "name": "芝麻粒 | 兑换道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "使用芝麻粒兑换已勾选的道具，适合长期清理库存。"
+    },
+    "sesameGrainExchangeList": {
+     "code": "sesameGrainExchangeList",
+     "name": "芝麻粒 | 兑换列表",
+     "type": "SELECT",
+     "desc": "勾选允许自动兑换的芝麻粒商品，需开启“芝麻粒 | 兑换道具”。"
+    },
+    "sesameAlchemy": {
+     "code": "sesameAlchemy",
+     "name": "芝麻炼金 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行芝麻粒炼金的签到、任务和时段奖励领取。"
+    },
+    "sesameAlchemyConsume": {
+     "code": "sesameAlchemyConsume",
+     "name": "芝麻炼金 | 消耗芝麻粒",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "允许按首页实时成本消耗芝麻粒炼金；关闭时仅使用免费次数。"
+    },
+    "sesameAlchemyIgnoreStamina": {
+     "code": "sesameAlchemyIgnoreStamina",
+     "name": "芝麻炼金 | 体力不足时继续",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "体力不足时继续使用可用炼金次数。"
+    },
+    "enableZhimaTree": {
+     "code": "enableZhimaTree",
+     "name": "芝麻树 | 开启",
+     "type": "BOOLEAN",
+     "default": false
+    }
+   }
+  },
+  {
+   "code": "GoldenBeanTreasure",
+   "name": "金豆夺宝",
+   "group": "GOLDEN_BEAN",
+   "groupName": "金豆夺宝",
+   "enableField": {
+    "code": "enable",
+    "name": "开启金豆夺宝"
+   },
+   "fields": {
+    "executeInterval": {
+     "code": "executeInterval",
+     "name": "操作间隔(毫秒)",
+     "type": "INTEGER",
+     "default": 500,
+     "min": 500,
+     "desc": "单次金豆操作之间的等待时间，过小可能增加风控。"
+    },
+    "goldenBeanTreasure": {
+     "code": "goldenBeanTreasure",
+     "name": "签到、求签、任务、矿工与乐园奖励",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动处理金豆夺宝签到、每日求签、任务、金猫矿工和金豆乐园抽奖。"
+    },
+    "goldenBeanManureExchangeDailyReserveAmount": {
+     "code": "goldenBeanManureExchangeDailyReserveAmount",
+     "name": "肥料换豆每日额度",
+     "type": "INTEGER",
+     "default": 0,
+     "min": -1
+    },
+    "goldenBeanManureRemainingAmount": {
+     "code": "goldenBeanManureRemainingAmount",
+     "name": "肥料换豆后至少保留",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "desc": "兑换后保留的肥料数量，0 不额外保留。与每日肥料额度同时生效。"
+    },
+    "goldenBeanSesameExchangeDailyBeanAmount": {
+     "code": "goldenBeanSesameExchangeDailyBeanAmount",
+     "name": "芝麻粒换豆每日金豆额度",
+     "type": "INTEGER",
+     "default": 0,
+     "min": -1,
+     "max": 10000
+    },
+    "goldenBeanMallExchange": {
+     "code": "goldenBeanMallExchange",
+     "name": "金豆商城 | 兑换",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "使用金豆罐兑换所选商品规格。"
+    },
+    "goldenBeanMallExchangeList": {
+     "code": "goldenBeanMallExchangeList",
+     "name": "金豆商城 | 商品规格与每日次数",
+     "type": "SELECT_AND_COUNT",
+     "desc": "选择商品规格并设置每日兑换次数；0 表示不限，仍遵守服务端额度。"
+    }
+   }
+  },
+  {
+   "code": "AntOrchard",
+   "name": "农场",
+   "group": "ORCHARD",
+   "groupName": "农场",
+   "enableField": {
+    "code": "enable",
+    "name": "开启农场"
+   },
+   "fields": {
+    "plantMode": {
+     "code": "plantMode",
+     "name": "种植模式 | 芭芭农场",
+     "type": "CHOICE",
+     "default": "选择优先推进果树、摇钱树或先摇钱树后果树的混合策略。",
+     "options": [
+      "种果树(Main)",
+      "种摇钱树(Yeb)",
+      "混合模式(先摇钱树后果树)"
+     ]
+    },
+    "orchardAutoPlant": {
+     "code": "orchardAutoPlant",
+     "name": "果树 | 自动播种",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "地块未选种时，自动选择第一个有库存的种子。"
+    },
+    "orchardGrownRecords": {
+     "code": "orchardGrownRecords",
+     "name": "果树 | 查询种成记录",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "查询种成与待兑换数量，待兑换水果仍需手动处理。"
+    },
+    "executeInterval": {
+     "code": "executeInterval",
+     "name": "操作间隔(毫秒)",
+     "type": "INTEGER",
+     "default": 500,
+     "min": 500
+    },
+    "receiveSevenDayGift": {
+     "code": "receiveSevenDayGift",
+     "name": "七日礼包 | 领取",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "receiveOrchardTaskAward": {
+     "code": "receiveOrchardTaskAward",
+     "name": "农场任务 | 领奖",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "orchardChouChouLe": {
+     "code": "orchardChouChouLe",
+     "name": "抽抽乐 | 自动完成与抽奖",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动完成农场抽抽乐任务，领取机会并抽奖。"
+    },
+    "orchardSpreadManureCount": {
+     "code": "orchardSpreadManureCount",
+     "name": "果树 | 每日施肥次数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": -1
+    },
+    "orchardSpreadManureCountYeb": {
+     "code": "orchardSpreadManureCountYeb",
+     "name": "摇钱树 | 每日施肥次数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": -1
+    },
+    "assistFriendList": {
+     "code": "assistFriendList",
+     "name": "助力 | 好友列表",
+     "type": "FRIEND_SELECTION"
+    }
+   }
+  },
+  {
+   "code": "AntSports",
+   "name": "运动",
+   "group": "SPORTS",
+   "groupName": "运动",
+   "enableField": {
+    "code": "enable",
+    "name": "开启运动"
+   },
+   "fields": {
+    "walk": {
+     "code": "walk",
+     "name": "行走路线 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按所选主题、路线和循环策略自动行走并领取奖励。"
+    },
+    "walkPathTheme": {
+     "code": "walkPathTheme",
+     "name": "行走路线 | 主题",
+     "type": "CHOICE",
+     "options": [
+      "大美中国",
+      "公益一小步",
+      "登顶芝麻山",
+      "维C大挑战",
+      "龙年祈福",
+      "守护体育梦",
+      "自动（全主题完成次数最少）"
+     ],
+     "desc": "普通主题筛选已走路线；选择自动主题时，按完成次数优先加入可用路线。显式路线配置优先。"
+    },
+    "walkCustomPath": {
+     "code": "walkCustomPath",
+     "name": "行走路线 | 开启自定义路线",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "使用“行走路线 | 自定义路线代码”指定路线，需开启“行走路线 | 开启”。"
+    },
+    "walkCustomPathId": {
+     "code": "walkCustomPathId",
+     "name": "行走路线 | 自定义路线代码",
+     "type": "STRING",
+     "default": "p0002023122214520001",
+     "desc": "自定义路线代码。需开启“行走路线 | 开启”和“行走路线 | 开启自定义路线”。"
+    },
+    "walkThemeIds": {
+     "code": "walkThemeIds",
+     "name": "行走路线 | 自定义主题ID列表",
+     "type": "STRING",
+     "default": "",
+     "desc": "主题 ID 列表，支持逗号、空格或换行分隔；普通模式筛选已走路线，自动主题模式限定选线范围。"
+    },
+    "walkPathIds": {
+     "code": "walkPathIds",
+     "name": "行走路线 | 自定义路线ID列表",
+     "type": "STRING",
+     "default": "",
+     "desc": "限定可选择或加入的新版路线 ID，多个 ID 用逗号、空格或换行分隔。"
+    },
+    "walkThemeLoop": {
+     "code": "walkThemeLoop",
+     "name": "行走路线 | 主题循环",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后在当前主题的用户已走路线中循环；路线循环开启时优先路线循环。"
+    },
+    "walkRouteLoop": {
+     "code": "walkRouteLoop",
+     "name": "行走路线 | 路线循环",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "重复行走当前路线；没有当前路线时使用已配置的路线。"
+    },
+    "walkReviveSteps": {
+     "code": "walkReviveSteps",
+     "name": "行走路线 | 复活步数",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "路线当日无可用步数时，尝试复活历史步数；耗尽后当天不再重复尝试。"
+    },
+    "walkReviveTask": {
+     "code": "walkReviveTask",
+     "name": "行走路线 | 复活任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "复活次数不足时尝试完成复活任务。"
+    },
+    "sportsTasks": {
+     "code": "sportsTasks",
+     "name": "运动任务 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行运动任务面板中的签到、任务完成与奖励领取。"
+    },
+    "sportsEnergyBubble": {
+     "code": "sportsEnergyBubble",
+     "name": "运动球 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "完成首页推荐的运动球任务，可能需要滑块验证。"
+    },
+    "sportsEnergyExchange": {
+     "code": "sportsEnergyExchange",
+     "name": "运动 | 能量兑换",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动兑换所选的纯能量虚拟权益；实付或下单商品需手动处理。"
+    },
+    "sportsEnergyExchangeList": {
+     "code": "sportsEnergyExchangeList",
+     "name": "运动 | 能量兑换列表",
+     "type": "SELECT",
+     "desc": "勾选允许处理的运动能量兑换项，需开启“运动 | 能量兑换”。"
+    },
+    "receiveCoinAsset": {
+     "code": "receiveCoinAsset",
+     "name": "能量气球 | 收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "收取首页的能量气球和运动币。"
+    },
+    "threeHoursDonate": {
+     "code": "threeHoursDonate",
+     "name": "人人3小时 | 健康能量捐赠",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "threeHoursDonateTier": {
+     "code": "threeHoursDonateTier",
+     "name": "人人3小时 | 捐赠档位",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "第一档",
+      "第二档",
+      "第三档"
+     ],
+     "desc": "按项目当前提供的档位捐赠。"
+    },
+    "threeHoursDonateCount": {
+     "code": "threeHoursDonateCount",
+     "name": "人人3小时 | 每日捐赠次数",
+     "type": "INTEGER",
+     "default": 1,
+     "min": -1,
+     "desc": "-1 持续捐赠，成功捐赠不再发放公益时奖励时停止当天自动捐赠；0 不捐赠。"
+    },
+    "threeHoursVote": {
+     "code": "threeHoursVote",
+     "name": "人人3小时 | 今日热议投票",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "threeHoursVoteStrategy": {
+     "code": "threeHoursVoteStrategy",
+     "name": "人人3小时 | 投票策略",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "随机",
+      "选择人数最多",
+      "第一项",
+      "第二项"
+     ]
+    },
+    "threeHoursWish": {
+     "code": "threeHoursWish",
+     "name": "人人3小时 | 天天正能量心愿助力",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "threeHoursSteps": {
+     "code": "threeHoursSteps",
+     "name": "人人3小时 | 捐步",
+     "type": "BOOLEAN",
+     "default": false
+    },
+    "neverlandTask": {
+     "code": "neverlandTask",
+     "name": "健康岛 | 任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行健康岛签到、任务大厅、浏览任务和泡泡领取。"
+    },
+    "neverlandGrid": {
+     "code": "neverlandGrid",
+     "name": "健康岛 | 自动走路建造",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "自动在健康岛走路建造，优先消耗可用能量并按最大可用倍数建造。"
+    },
+    "neverlandAutoReward": {
+     "code": "neverlandAutoReward",
+     "name": "健康岛 | 自动领奖",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后在新游戏模式岛屿完成时自动选择奖励；明确非重试错误会记录并尝试下一个奖励。"
+    },
+    "neverlandPreferMedal": {
+     "code": "neverlandPreferMedal",
+     "name": "健康岛 | 优先奖牌",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后，健康岛自动领奖时优先选择名称包含“奖牌”的奖励，否则选择服务端返回的首个奖励。需开启“健康岛 | 自动领奖”。"
+    },
+    "neverlandGridStepCount": {
+     "code": "neverlandGridStepCount",
+     "name": "健康岛 | 今日建造安全上限",
+     "type": "INTEGER",
+     "default": 20,
+     "desc": "健康岛当天最多执行的建造次数；0 表示不按次数限制，改由能量不足或服务端限制停止。"
+    },
+    "battleForFriends": {
+     "code": "battleForFriends",
+     "name": "抢好友 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行抢好友大战主页收益收取与抢购好友逻辑。"
+    },
+    "battleAutoUnlockRoom": {
+     "code": "battleAutoUnlockRoom",
+     "name": "抢好友 | 自动解锁场地",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "抢购好友前，若可购买新训练室且能量足够，则自动解锁并刷新主页状态。"
+    },
+    "battleForFriendType": {
+     "code": "battleForFriendType",
+     "name": "抢好友 | 动作",
+     "type": "CHOICE",
+     "options": [
+      "选中抢",
+      "选中不抢"
+     ],
+     "desc": "决定好友列表是“选中抢”还是“选中不抢”。需开启“抢好友 | 开启”。"
+    },
+    "originBossIdList": {
+     "code": "originBossIdList",
+     "name": "抢好友 | 好友列表",
+     "type": "FRIEND_SELECTION",
+     "desc": "配置抢好友规则作用的好友名单，名单解释方式由“抢好友 | 动作”决定。"
+    },
+    "trainFriend": {
+     "code": "trainFriend",
+     "name": "抢好友 | 训练好友",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "在抢好友大战中自动训练空闲好友。需开启“抢好友 | 开启”。"
+    },
+    "zeroCoinLimit": {
+     "code": "zeroCoinLimit",
+     "name": "抢好友 | 训练0金币止损次数",
+     "type": "INTEGER",
+     "default": 5,
+     "min": 0,
+     "max": 100,
+     "desc": "连续收取 0 金币达到次数后，当天停止继续训练好友，设为 0 表示不限制。需开启“抢好友 | 训练好友”。"
+    },
+    "tiyubiz": {
+     "code": "tiyubiz",
+     "name": "文体中心 | 开启",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行文体中心签到、任务、奖励领取和走路挑战赛线上赛。"
+    },
+    "minExchangeCount": {
+     "code": "minExchangeCount",
+     "name": "旧版捐步 | 最小步数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 100000,
+     "desc": "旧版捐步兑换的触发阈值；设为 0 关闭该流程，最晚时间前不足阈值会继续累积。"
+    },
+    "earliestSyncStepTime": {
+     "code": "earliestSyncStepTime",
+     "name": "同步步数 | 最早同步时间",
+     "type": "HOUR_OF_DAY",
+     "default": "-1",
+     "allowDisable": true,
+     "desc": "允许开始同步自定义步数的最早时间，仅在自定义同步步数大于 0 时生效；填 -1 关闭时间触发。"
+    },
+    "latestExchangeTime": {
+     "code": "latestExchangeTime",
+     "name": "旧版捐步 | 最晚时间",
+     "type": "HOUR_OF_DAY",
+     "default": "-1",
+     "allowDisable": true,
+     "allowDayEnd": true,
+     "desc": "旧版捐步兑换的最晚等待时间；支持 24:00 作为日终截止，填 -1 后不足最小捐步时不会按截止时间强制处理。"
+    },
+    "syncStepCount": {
+     "code": "syncStepCount",
+     "name": "同步步数 | 自定义步数",
+     "type": "INTEGER",
+     "default": 0,
+     "min": 0,
+     "max": 100000,
+     "desc": "在当前真实步数基础上额外增加的步数基数，运行时会随机上浮 0~1999，设为 0 关闭自定义同步。"
+    },
+    "defaultEarliestSyncStepTime": {
+     "code": "defaultEarliestSyncStepTime",
+     "name": "默认最早同步时间",
+     "type": "HOUR_OF_DAY",
+     "default": "-1",
+     "allowDisable": true
+    }
+   }
+  },
+  {
+   "code": "EcoProtection",
+   "name": "生态保护",
+   "group": "FOREST",
+   "groupName": "森林",
+   "enableField": {
+    "code": "enable",
+    "name": "开启生态保护"
+   },
+   "fields": {
+    "ancientTreeOnlyWeek": {
+     "code": "ancientTreeOnlyWeek",
+     "name": "古树保护 | 仅周一三五",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "开启后在周一、周三、周五执行古树保护；关闭后早上 8 点后每天都会尝试执行。"
+    },
+    "ancientTreeCityCodeList": {
+     "code": "ancientTreeCityCodeList",
+     "name": "古树保护 | 城市区划",
+     "type": "SELECT",
+     "desc": "选择需要自动保护古树的城市区划代码；只会处理列表中的城市，留空时不会执行古树保护。"
+    },
+    "marathonEnergyLimit": {
+     "code": "marathonEnergyLimit",
+     "name": "马拉松证书 | 单项能量上限（g）",
+     "type": "INTEGER",
+     "default": 0,
+     "desc": "0 关闭；仅按活动实际成本领取首张证书，已有证书不追加助力。成本超过上限时不兑换。"
+    }
+   }
+  },
+  {
+   "code": "GreenFinance",
+   "name": "绿色经营",
+   "group": "OTHER",
+   "groupName": "其他",
+   "enableField": {
+    "code": "enable",
+    "name": "开启绿色经营"
+   },
+   "fields": {
+    "greenFinanceLsxd": {
+     "code": "greenFinanceLsxd",
+     "name": "绿色行动 | 打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色经营中绿色行动分类的待打卡项。"
+    },
+    "greenFinanceLscg": {
+     "code": "greenFinanceLscg",
+     "name": "绿色采购 | 打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色经营中绿色采购分类的待打卡项。"
+    },
+    "greenFinanceLsbg": {
+     "code": "greenFinanceLsbg",
+     "name": "绿色办公 | 打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色经营中绿色办公分类的待打卡项。"
+    },
+    "greenFinanceWdxd": {
+     "code": "greenFinanceWdxd",
+     "name": "绿色销售 | 打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色经营中绿色销售分类的待打卡项。"
+    },
+    "greenFinanceLswl": {
+     "code": "greenFinanceLswl",
+     "name": "绿色物流 | 打卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "执行绿色经营中绿色物流分类的待打卡项。"
+    },
+    "greenFinancePointFriend": {
+     "code": "greenFinancePointFriend",
+     "name": "好友金币 | 收取",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "巡查好友排行榜并收取可领取的好友金币，每日仅处理一次。"
+    },
+    "greenFinanceDonation": {
+     "code": "greenFinanceDonation",
+     "name": "经营金币 | 捐助快过期金币",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "检测 1 天内将过期的经营金币并自动分批捐助，避免过期失效。"
+    }
+   }
+  },
+  {
+   "code": "MyBankWelfare",
+   "name": "网商银行",
+   "group": "MYBANK",
+   "groupName": "网商银行",
+   "enableField": {
+    "code": "enable",
+    "name": "开启网商银行"
+   },
+   "fields": {
+    "myBankWelfareTask": {
+     "code": "myBankWelfareTask",
+     "name": "网商银行 | 福利金任务",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "完成网商银行福利金任务并领取奖励。"
+    },
+    "myBankWelfareSign": {
+     "code": "myBankWelfareSign",
+     "name": "网商银行 | 福利金签到",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "每日签到领取福利金。"
+    },
+    "myBankWelfareExchange": {
+     "code": "myBankWelfareExchange",
+     "name": "网商银行 | 福利金兑换权益",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "按“网商银行 | 福利金兑换列表”处理已勾选项；纯福利金点付红包权益自动兑换。"
+    },
+    "myBankWelfareExchangeList": {
+     "code": "myBankWelfareExchangeList",
+     "name": "网商银行 | 福利金兑换列表",
+     "type": "SELECT",
+     "desc": "勾选需要处理的网商银行福利金权益，需开启“网商银行 | 福利金兑换权益”。"
+    }
+   }
+  },
+  {
+   "code": "Reserve",
+   "name": "保护地",
+   "group": "FOREST",
+   "groupName": "森林",
+   "enableField": {
+    "code": "enable",
+    "name": "开启保护地"
+   },
+   "fields": {
+    "reserveList": {
+     "code": "reserveList",
+     "name": "保护项目 | 每日申请次数",
+     "type": "SELECT_AND_COUNT",
+     "desc": "选择保护地、树木或动物项目及每日申请上限；数量大于 0 才会执行。"
+    },
+    "certificateTargets": {
+     "code": "certificateTargets",
+     "name": "保护项目 | 证书持有目标",
+     "type": "SELECT_AND_COUNT",
+     "desc": "按服务端持有数量补齐，0 不设置目标；未配置每日次数的项目每天最多申请 1 次。动物项目先集齐基础证书，再领取金色证书。"
+    },
+    "reserveEnergy": {
+     "code": "reserveEnergy",
+     "name": "保护项目 | 保留能量（g）",
+     "type": "INTEGER",
+     "default": 0,
+     "desc": "申请后保留的最低能量；成本或持有数量不明时不申请。"
+    }
+   }
+  },
+  {
+   "code": "ManualTaskModel",
+   "name": "手动调度任务",
+   "group": "OTHER",
+   "groupName": "其他",
+   "enableField": {
+    "code": "enable",
+    "name": "开启手动调度任务"
+   },
+   "fields": {
+    "forestWhackMole": {
+     "code": "forestWhackMole",
+     "name": "蚂蚁森林 | 6秒拼手速",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动运行森林 6 秒拼手速流程。"
+    },
+    "forestEnergyRain": {
+     "code": "forestEnergyRain",
+     "name": "蚂蚁森林 | 能量雨",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动运行能量雨收集流程。"
+    },
+    "exchangeEnergyRainCard": {
+     "code": "exchangeEnergyRainCard",
+     "name": "能量雨 | 使用机会道具",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动能量雨前尝试使用能量雨机会道具。需选择“蚂蚁森林 | 能量雨”。"
+    },
+    "farmSendBackAnimal": {
+     "code": "farmSendBackAnimal",
+     "name": "蚂蚁庄园 | 遣返小鸡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动运行庄园遣返小鸡流程。"
+    },
+    "farmGameLogic": {
+     "code": "farmGameLogic",
+     "name": "蚂蚁庄园 | 游戏改分",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动运行庄园小游戏改分流程。"
+    },
+    "farmChouChouLe": {
+     "code": "farmChouChouLe",
+     "name": "蚂蚁庄园 | 装扮抽抽乐",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "手动运行庄园装扮抽抽乐流程。"
+    }
+   }
+  },
+  {
+   "code": "AnswerAI",
+   "name": "AI答题",
+   "group": "OTHER",
+   "groupName": "其他",
+   "enableField": {
+    "code": "enable",
+    "name": "开启AI答题"
+   },
+   "fields": {
+    "aiApiKey": {
+     "code": "aiApiKey",
+     "name": "AI服务 | API Key",
+     "type": "STRING",
+     "default": "",
+     "desc": "填写所选 AI 服务的 API Key。"
+    },
+    "aiBaseUrl": {
+     "code": "aiBaseUrl",
+     "name": "AI服务 | BaseUrl（可选）",
+     "type": "STRING",
+     "default": "",
+     "desc": "填写接口根地址；留空时使用所选服务与格式的官方默认地址。第三方兼容服务也在这里填写根地址。"
+    },
+    "aiModel": {
+     "code": "aiModel",
+     "name": "AI服务 | 模型名称",
+     "type": "STRING",
+     "default": "gpt-5",
+     "desc": "填写模型名称；请按各自平台填写对应模型。"
+    },
+    "aiMaxTokens": {
+     "code": "aiMaxTokens",
+     "name": "AI服务 | 输出Token上限",
+     "type": "INTEGER",
+     "default": 1024,
+     "min": 1,
+     "max": 8192,
+     "desc": "限制单次答题输出长度。Claude原生格式必须使用该值，其他格式也会尽量传递给接口。"
+    },
+    "aiProvider": {
+     "code": "aiProvider",
+     "name": "AI服务 | 服务商",
+     "type": "CHOICE",
+     "options": [
+      "OPENAI",
+      "GEMINI",
+      "CLAUDE"
+     ],
+     "desc": "选择当前用于自动答题的 AI 服务。"
+    },
+    "aiApiFormat": {
+     "code": "aiApiFormat",
+     "name": "AI服务 | API格式",
+     "type": "CHOICE",
+     "options": [
+      "OFFICIAL",
+      "OPENAI_COMPAT_CHAT"
+     ],
+     "desc": "选择官方原生格式或 OpenAI 兼容 Chat Completions 格式；实际请求格式由 AI 服务共同决定。"
+    }
+   }
+  }
+ ]
+};
+/* END CONFIG_SCHEMA */
+
+const SCHEMAS = new Map(CONFIG_SCHEMA.models.map(m => [m.code, m]));
+
+/* ---------- 配置读写 ---------- */
+
+/**
+ * 当前打开的配置。
+ *
+ * `doc` 是原始 JSON 对象（保留所有未知字段与顺序），`dirty` 记录本页改过的字段。
+ * 保存时只改 `doc.modelFieldsMap[model][field].value`，其余内容原样写回，
+ * 这样 APP 新增的字段、序列化附带信息（minLimit / maxLimit / multiple / empty）都不会丢。
+ */
+const state = {
+  fileName: "",
+  fileHandle: null,
+  doc: null,
+  original: "",
+  dirty: new Set(),
+  activeModel: null,
+  candidates: [],
+};
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+));
+
+function toast(message, kind) {
+  const el = $("toast");
+  el.textContent = message;
+  el.className = "toast show " + (kind || "");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => { el.className = "toast " + (kind || ""); }, 4200);
+}
+
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.style.color = kind === "warn" ? "var(--orange)" : kind === "err" ? "#ff9a94" : "var(--muted)";
+}
+
+/** 保存时的序列化格式必须与 APP 写出的完全一致（Jackson 默认 pretty printer）：
+ *  - 对象：换行 + 2 空格缩进，键值之间是 ` : `；
+ *  - 数组：始终内联成 `[ "a", "b" ]`，Jackson 不会给数组元素逐个换行；
+ *  - 空对象 `{ }` / 空数组 `[ ]` 保留空格，且无 BOM、无末尾换行。
+ */
+function formatLikeApp(value, indent) {
+  const padIn = "  ".repeat(indent + 1);
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    if (!value.length) return "[ ]";
+    return "[ " + value.map(v => formatLikeApp(v, indent)).join(", ") + " ]";
+  }
+  const keys = Object.keys(value);
+  if (!keys.length) return "{ }";
+  const pad = "  ".repeat(indent);
+  return "{\n" + keys.map(k =>
+    padIn + JSON.stringify(k) + " : " + formatLikeApp(value[k], indent + 1)
+  ).join(",\n") + "\n" + pad + "}";
+}
+
+function parseConfig(text) {
+  const doc = JSON.parse(text);
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("不是 JSON 对象");
+  if (!doc.modelFieldsMap || typeof doc.modelFieldsMap !== "object") {
+    throw new Error("缺少 modelFieldsMap，可能不是 lxself-config 文件");
+  }
+  return doc;
+}
+
+function fieldWrapper(model, code) {
+  const mm = state.doc.modelFieldsMap[model];
+  return mm ? mm[code] : undefined;
+}
+
+function getValue(model, code) {
+  const wrapper = fieldWrapper(model, code);
+  if (!wrapper || typeof wrapper !== "object") return undefined;
+  return wrapper.value;
+}
+
+/** 写入值：保留 wrapper 上的 minLimit / maxLimit / multiple / empty 等附带信息。 */
+function setValue(model, code, value) {
+  const mm = state.doc.modelFieldsMap;
+  if (!mm[model]) mm[model] = {};
+  const wrapper = mm[model][code];
+  if (wrapper && typeof wrapper === "object") {
+    wrapper.value = value;
+  } else {
+    mm[model][code] = { value };
+  }
+  markDirty(model, code);
+}
+
+function markDirty(model, code) {
+  const id = model + "/" + code;
+  const original = state.originalValues.get(id);
+  const now = JSON.stringify(getValue(model, code));
+  if (original === now) state.dirty.delete(id);
+  else state.dirty.add(id);
+  updateDirtyUi();
+}
+
+function collectOriginalValues() {
+  const values = new Map();
+  for (const [model, fields] of Object.entries(state.doc.modelFieldsMap)) {
+    if (!fields || typeof fields !== "object") continue;
+    for (const [code, wrapper] of Object.entries(fields)) {
+      const value = wrapper && typeof wrapper === "object" ? wrapper.value : undefined;
+      values.set(model + "/" + code, JSON.stringify(value));
+    }
+  }
+  return values;
+}
+
+function updateDirtyUi() {
+  const count = state.dirty.size;
+  // 「保存到文件」只有在真的持有可写句柄时才可用；否则按钮禁用并说明原因，
+  // 而不是点了之后悄悄变成下载。
+  const canSaveInPlace = !!state.fileHandle;
+  const saveBtn = $("btnSave");
+  saveBtn.disabled = !state.doc || count === 0 || !canSaveInPlace;
+  saveBtn.title = !state.doc
+    ? "先打开一个配置文件"
+    : count === 0
+      ? "没有需要保存的修改"
+      : canSaveInPlace
+        ? `直接写回 ${state.fileName}`
+        : "当前文件没有写入权限：请用「打开配置文件」重新选择（浏览器会授权写入），或改用「另存副本」";
+  $("btnDownload").disabled = !state.doc;
+  $("btnDiscard").disabled = !state.doc || count === 0;
+
+  const name = state.fileName || "配置";
+  if (!state.doc) {
+    setStatus("未载入配置", "");
+    return;
+  }
+  if (!canSaveInPlace) {
+    setStatus(`${name} · ${count ? `已修改 ${count} 项` : "只读打开"} · 无写入权限，请重新「打开配置文件」或另存副本`,
+      count ? "warn" : "");
+    return;
+  }
+  setStatus(count ? `${name} · 已修改 ${count} 项` : `${name} · 无修改`, count ? "warn" : "");
+}
+
+/* ---------- 打开文件 ---------- */
+
+/** 是否支持可写文件句柄。只有拿到句柄才可能原地保存，否则只能另存副本。 */
+function supportsFileHandles() {
+  return typeof window.showOpenFilePicker === "function" && location.protocol !== "file:";
+}
+
+$("btnOpen").addEventListener("click", async () => {
+  // 优先用 showOpenFilePicker：它返回的文件句柄可写，保存时能直接覆盖原文件。
+  // <input type=file> 只给只读 File 对象，写不回去——这正是「两个按钮都变成下载」的原因。
+  if (supportsFileHandles()) {
+    try {
+      const handles = await window.showOpenFilePicker({
+        id: "sesame-config-file",
+        multiple: true,
+        types: [{
+          description: "lxself 配置",
+          accept: { "application/json": [".json"] },
+        }],
+      });
+      const entries = [];
+      for (const handle of handles) {
+        if (!isConfigFileName(handle.name)) continue;
+        entries.push({
+          label: fileLabelFromName(handle.name),
+          path: handle.name,
+          handle,
+          file: null,
+        });
+      }
+      if (!entries.length) {
+        toast("选中的文件里没有 lxself-config-*.json", "warn");
+        return;
+      }
+      if (entries.length === 1) await loadEntry(entries[0]);
+      else renderCandidates(entries);
+      return;
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      console.warn("showOpenFilePicker 失败，回退到文件上传", e);
+    }
+  }
+  $("fileInput").click();
+});
+
+$("btnOpenDir").addEventListener("click", async () => {
+  // 优先用目录句柄：能记住位置，且保存时可直接写回原文件。
+  if (window.showDirectoryPicker && location.protocol !== "file:") {
+    try {
+      const root = await window.showDirectoryPicker({ mode: "readwrite", id: "sesame-sync-root" });
+      await scanDirectory(root);
+      return;
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      console.warn("showDirectoryPicker 失败，回退到目录上传", e);
+    }
+  }
+  $("dirInput").click();
+});
+
+$("fileInput").addEventListener("change", ev => {
+  openFiles(Array.from(ev.target.files || []));
+  ev.target.value = "";
+});
+
+$("dirInput").addEventListener("change", ev => {
+  openFiles(Array.from(ev.target.files || []).filter(f =>
+    /(^|\/)lxself-config-[^/]+\.json$/.test((f.webkitRelativePath || f.name).replace(/\\/g, "/"))
+  ));
+  ev.target.value = "";
+});
+
+const CONFIG_FILE_RE = /^(lxself-)?config-[^/]*\.json$/i;
+
+function isConfigFileName(name) {
+  return typeof name === "string" && CONFIG_FILE_RE.test(name);
+}
+
+/** 直接选若干配置文件：一个就打开，多个让用户选设备。 */
+async function openFiles(files) {
+  const configs = files.filter(f => isConfigFileName(f.name));
+  if (!configs.length) {
+    toast(files.length
+      ? `选中的 ${files.length} 个文件里没有 lxself-config-*.json`
+      : "没有选中文件", "warn");
+    return;
+  }
+  const entries = configs.map(f => ({
+    label: fileLabel(f),
+    path: (f.webkitRelativePath || f.name).replace(/\\/g, "/"),
+    handle: null,
+    file: f,
+  }));
+  if (entries.length === 1) await loadEntry(entries[0]);
+  else renderCandidates(entries);
+}
+
+function fileLabel(file) {
+  const rel = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
+  const device = rel.split("/")[0] || "";
+  const account = (file.name.match(/(\d{6,})/) || [])[1] || file.name;
+  return device ? `${device} · ${account}` : account;
+}
+
+/** 只有文件名时（文件句柄/多选场景）的展示名。 */
+function fileLabelFromName(name) {
+  const account = (name.match(/(\d{6,})/) || [])[1] || name;
+  return account;
+}
+
+/** 扫描同步根目录，列出所有 lxself-config-*.json（结构与面板一致：<设备>/sesame-AG/status/）。 */
+async function scanDirectory(root) {
+  const found = [];
+  for await (const entry of root.values()) {
+    if (entry.kind !== "directory") continue;
+    const statusDir = await entry.getDirectory("sesame-AG", { create: false }).catch(() => null);
+    if (!statusDir) continue;
+    const fileDir = await statusDir.getDirectory("status", { create: false }).catch(() => null);
+    if (!fileDir) continue;
+    for await (const fileEntry of fileDir.values()) {
+      if (fileEntry.kind !== "file" || !isConfigFileName(fileEntry.name)) continue;
+      found.push({
+        label: `${entry.name} · ${(fileEntry.name.match(/(\d{6,})/) || [])[1] || fileEntry.name}`,
+        path: `${entry.name}/sesame-AG/status/${fileEntry.name}`,
+        handle: fileEntry,
+        file: null,
+      });
+    }
+  }
+  if (!found.length) {
+    toast("该目录里没有找到 <设备>/sesame-AG/status/lxself-config-*.json", "warn");
+    return;
+  }
+  found.sort((a, b) => a.path.localeCompare(b.path, "zh"));
+  if (found.length === 1) await loadEntry(found[0]);
+  else renderCandidates(found);
+}
+
+/** 多台设备时先选一个再打开。 */
+function renderCandidates(entries) {
+  state.candidates = entries;
+  const bar = $("pickedFiles");
+  bar.style.display = "flex";
+  bar.innerHTML = `<span class="hint">找到 ${entries.length} 个配置，选择要编辑的设备：</span>` +
+    entries.map((e, i) =>
+      `<button class="btn" data-idx="${i}">${esc(e.label)}</button>`
+    ).join("");
+  bar.querySelectorAll("button[data-idx]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const entry = state.candidates[Number(btn.dataset.idx)];
+      if (entry) loadEntry(entry);
+    });
+  });
+}
+
+async function loadEntry(entry) {
+  try {
+    const text = entry.file ? await entry.file.text() : await (await entry.handle.getFile()).text();
+    const doc = parseConfig(text);
+    state.doc = doc;
+    state.fileName = entry.path.split("/").pop();
+    state.fileHandle = entry.handle || null;
+    state.original = text;
+    state.originalValues = collectOriginalValues();
+    state.dirty.clear();
+    state.activeModel = pickDefaultModel(doc);
+    $("pickedFiles").style.display = "none";
+    $("pickedFiles").innerHTML = "";
+    render();
+    updateDirtyUi();
+    setStatus(`${entry.path} · ${state.fileHandle ? "可直接保存" : "需另存副本"}`, "");
+  } catch (e) {
+    toast(`打开失败：${e.message}`, "err");
+  }
+}
+
+function pickDefaultModel(doc) {
+  const codes = Object.keys(doc.modelFieldsMap || {});
+  return codes.includes("BaseModel") ? "BaseModel" : (codes[0] || null);
+}
+
+/* ---------- 渲染 ---------- */
+
+function render() {
+  const root = $("root");
+  if (!state.doc) return;
+  const models = orderedModels().filter(m => m.fields && Object.keys(m.fields).length);
+  if (!models.length) {
+    root.innerHTML = `<div class="empty">配置里没有可编辑的字段。</div>`;
+    return;
+  }
+  if (!models.some(m => m.code === state.activeModel)) state.activeModel = models[0].code;
+  const active = models.find(m => m.code === state.activeModel);
+
+  root.innerHTML = `<div class="layout">
+    <div class="nav" id="nav">${renderNav(models)}</div>
+    <div>
+      ${renderModelPanel(active)}
+    </div>
+  </div>`;
+
+  wireModelPanel(active);
+
+  root.querySelectorAll(".nav-item").forEach(item => {
+    item.addEventListener("click", () => {
+      state.activeModel = item.dataset.model;
+      render();
+    });
+  });
+}
+
+/** 模型顺序：先按 ModelGroup 分组顺序（与 APP 设置页一致），组内保持源码顺序；
+ *  配置里有但 schema 没有的模型统一落到「其他」末尾。
+ */
+function orderedModels() {
+  const groupRank = new Map((CONFIG_SCHEMA.groupOrder || []).map((g, i) => [g, i]));
+  const result = [];
+  const seen = new Set();
+  for (const model of CONFIG_SCHEMA.models) {
+    if (state.doc.modelFieldsMap[model.code]) {
+      result.push(model);
+      seen.add(model.code);
+    }
+  }
+  for (const code of Object.keys(state.doc.modelFieldsMap || {})) {
+    if (seen.has(code)) continue;
+    const fields = {};
+    for (const [fcode, wrapper] of Object.entries(state.doc.modelFieldsMap[code] || {})) {
+      fields[fcode] = { code: fcode, name: fcode, type: inferType(wrapper && wrapper.value) };
+    }
+    result.push({ code, name: code, group: "OTHER", groupName: "其他", fields });
+  }
+  const rank = model => groupRank.has(model.group) ? groupRank.get(model.group) : groupRank.size;
+  // sort 是稳定排序，同组内仍保持源码声明顺序
+  return result.sort((a, b) => rank(a) - rank(b));
+}
+
+function inferType(value) {
+  if (typeof value === "boolean") return "BOOLEAN";
+  if (typeof value === "number") return "INTEGER";
+  if (typeof value === "string") return "STRING";
+  return "JSON";
+}
+
+function renderNav(models) {
+  let html = "";
+  let group = null;
+  for (const model of models) {
+    if (model.group !== group) {
+      group = model.group;
+      html += `<div class="nav-group">${esc(model.groupName || "其他")}</div>`;
+    }
+    const fields = modelFieldsInConfig(model);
+    const enabled = getValue(model.code, "enable");
+    const count = fields.filter(f => f.code !== "enable").length;
+    html += `<div class="nav-item${model.code === state.activeModel ? " active" : ""}"
+      data-model="${esc(model.code)}" title="${esc(model.name)}">
+      <span>${esc(model.name)}</span>
+      <span class="meta">${enabled === false ? "关 · " : ""}${count}</span>
+    </div>`;
+  }
+  return html;
+}
+
+/** 该模型在当前配置里实际存在的字段，按 schema 顺序排列；schema 缺的字段排在后面。 */
+function modelFieldsInConfig(model) {
+  const configured = state.doc.modelFieldsMap[model.code] || {};
+  const result = [];
+  const used = new Set();
+  for (const field of Object.values(model.fields || {})) {
+    if (configured[field.code] === undefined) continue;
+    result.push(field);
+    used.add(field.code);
+  }
+  for (const code of Object.keys(configured)) {
+    if (used.has(code)) continue;
+    const wrapper = configured[code];
+    // `enable` 由 Model 基类统一注入，源码里没有单独声明，按总开关渲染。
+    if (code === "enable" && typeof (wrapper && wrapper.value) === "boolean") {
+      result.push({ code, name: (model.enableField || {}).name || "启用", type: "BOOLEAN" });
+      continue;
+    }
+    result.push({
+      code,
+      name: code,
+      type: inferType(wrapper && wrapper.value),
+      unknown: true,
+    });
+  }
+  return result;
+}
+
+function renderModelPanel(model) {
+  const fields = modelFieldsInConfig(model);
+  const enable = model.enableField || { code: "enable", name: "启用" };
+  const enableField = fields.find(f => f.code === "enable") || {
+    code: "enable", name: enable.name, type: "BOOLEAN",
+  };
+  const rest = fields.filter(f => f.code !== "enable");
+
+  // APP 设置页把总开关单独放在最上面，其余字段按声明顺序排列。
+  return `<div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">${esc(model.name)}</span>
+      <span class="panel-sub">${esc(model.code)} · ${rest.length} 项</span>
+      <span class="grow"></span>
+      <button class="btn" data-action="reset-model">恢复本模块默认</button>
+    </div>
+    ${renderField(model, enableField)}
+  </div>
+  <div class="panel">
+    ${rest.length ? rest.map(f => renderField(model, f)).join("") : `<div class="empty">该模块没有其它可编辑项</div>`}
+  </div>`;
+}
+
+function renderField(model, field) {
+  const id = model.code + "/" + field.code;
+  const value = getValue(model.code, field.code);
+  const dirty = state.dirty.has(id);
+  return `<div class="field${dirty ? " changed" : ""}" data-field="${esc(id)}">
+    <div class="field-label">
+      <div class="field-name">${esc(field.name)}
+        ${field.unknown ? `<span class="badge warn">未登记</span>` : ""}
+      </div>
+      ${field.desc ? `<div class="field-desc">${esc(field.desc)}</div>` : ""}
+      <div class="field-key">${esc(field.code)}</div>
+    </div>
+    <div class="field-control">${renderControl(model, field, value)}</div>
+  </div>`;
+}
+
+/** 各字段类型的控件：尽量贴近 APP 设置页的交互。 */
+function renderControl(model, field, value) {
+  const type = field.type;
+  const disabled = "";
+
+  if (type === "BOOLEAN") {
+    return `<label class="switch">
+      <input type="checkbox" data-kind="bool" ${value === true ? "checked" : ""} ${disabled} />
+      <span class="slider"></span>
+    </label>`;
+  }
+
+  if (type === "CHOICE") {
+    const options = field.options || [];
+    // asSwitch 的 CHOICE 在 APP 里就是开关，这里同样只给开/关两态。
+    if (field.asSwitch && options.length === 2) {
+      const onIndex = 1;
+      return `<label class="switch">
+        <input type="checkbox" data-kind="choice-switch" data-on="${onIndex}"
+          ${Number(value) === onIndex ? "checked" : ""} />
+        <span class="slider"></span>
+      </label>`;
+    }
+    if (!options.length) {
+      return `<input type="number" data-kind="number" value="${esc(value ?? field.default ?? 0)}" />`;
+    }
+    return `<select data-kind="choice">
+      ${options.map((label, index) =>
+        `<option value="${index}" ${Number(value) === index ? "selected" : ""}>
+          ${esc(label)} (${index})
+        </option>`).join("")}
+    </select>`;
+  }
+
+  if (type === "INTEGER") {
+    const min = field.min != null ? `min="${field.min}"` : "";
+    const max = field.max != null ? `max="${field.max}"` : "";
+    return `<input type="number" data-kind="number" value="${esc(value ?? field.default ?? 0)}" ${min} ${max} />`;
+  }
+
+  if (type === "MULTIPLY_INTEGER") {
+    // 存储值是「界面值 × multiple」，界面上要还原成用户填写的数值。
+    const multiple = Number(field.multiple) || 1;
+    const shown = typeof value === "number" ? Math.round(value / multiple) : (field.default ?? 0);
+    const min = field.min != null ? `min="${field.min}"` : "";
+    const max = field.max != null ? `max="${field.max}"` : "";
+    return `<input type="number" data-kind="multiply" data-multiple="${multiple}"
+      value="${esc(shown)}" ${min} ${max} />
+      <span class="hint">×${multiple}</span>`;
+  }
+
+  if (type === "INTERVAL_STRING") {
+    return `<input type="text" data-kind="text" value="${esc(value ?? field.default ?? "")}"
+      placeholder="如 1000-2000"
+      ${field.min != null ? `data-min="${field.min}"` : ""}
+      ${field.max != null ? `data-max="${field.max}"` : ""} />`;
+  }
+
+  if (type === "STRING") {
+    return `<input type="text" data-kind="text" value="${esc(value ?? field.default ?? "")}" />`;
+  }
+
+  if (type === "TEXT") {
+    return `<textarea data-kind="text" rows="2">${esc(value ?? field.default ?? "")}</textarea>`;
+  }
+
+  if (type === "READ_TEXT" || type === "URL_TEXT" || type === "EMPTY") {
+    const shown = typeof value === "string" ? value : JSON.stringify(value ?? null);
+    return `<span class="readonly">${esc(shown || "—")}</span>`;
+  }
+
+  if (type === "TIME_POINT" || type === "HOUR_OF_DAY") {
+    return renderTimePoint(field, value);
+  }
+
+  if (type === "TIME_POINT_LIST" || type === "TIME_WINDOW_LIST" || type === "TIME_TRIGGER") {
+    return renderTimeList(field, value);
+  }
+
+  if (type === "SELECT" || type === "SELECT_AND_COUNT") {
+    const count = Array.isArray(value) ? value.length
+      : (value && typeof value === "object" ? Object.keys(value).length : 0);
+    return `<button class="btn" data-action="open-json">
+      编辑 ${count ? `(${count} 项)` : "(空)"}
+    </button>`;
+  }
+
+  if (type === "FRIEND_SELECTION" || type === "FRIEND_SELECTION_COUNT") {
+    const spec = value && typeof value === "object" ? value : {};
+    const inner = type === "FRIEND_SELECTION_COUNT" ? (spec.selection || {}) : spec;
+    const ids = [
+      ...(inner.includeUserIds || []),
+    ].length + (inner.selectionScope === "ALL_FRIENDS" ? 1 : 0);
+    const scope = inner.selectionScope === "ALL_FRIENDS" ? "全部好友" : `${ids} 人`;
+    return `<button class="btn" data-action="open-json">编辑 (${esc(scope)})</button>`;
+  }
+
+  if (type === "BOOLEAN_LIST" || type === "JSON") {
+    return `<button class="btn" data-action="open-json">编辑 JSON</button>`;
+  }
+
+  // 兜底：结构未知的字段仍可编辑，避免因为 schema 落后而无法修改
+  return `<button class="btn" data-action="open-json">编辑 JSON</button>`;
+}
+
+/** 时间点：APP 用 0740 / 074000 表示，-1 表示关闭。
+ *  HOUR_OF_DAY 允许 24 点（日终截止），所以小时上限按 allowDayEnd 放开到 24。
+ */
+function renderTimePoint(field, value) {
+  const raw = typeof value === "string" ? value : (field.default || "-1");
+  const disabled = raw === "-1";
+  const isHour = field.type === "HOUR_OF_DAY";
+  // 与 TimeTriggerParser.normalize 对齐：2 位补 00、3 位补前导 0，4/6 位原样。
+  let digits = disabled ? "" : raw.replace(/[^\d]/g, "");
+  if (digits.length === 2) digits += "00";
+  else if (digits.length === 3) digits = "0" + digits;
+  let hh = "", mm = "", ss = "";
+  hh = digits.slice(0, 2);
+  if (!isHour) {
+    mm = digits.slice(2, 4);
+    ss = digits.length >= 6 ? digits.slice(4, 6) : "";
+  }
+  const hourMax = field.allowDayEnd ? 24 : 23;
+  const allowDisable = field.allowDisable !== false;
+  return `
+    ${allowDisable ? `<label class="switch" title="关闭该时间限制">
+      <input type="checkbox" data-kind="time-enable" ${disabled ? "" : "checked"} />
+      <span class="slider"></span>
+    </label>` : ""}
+    <span data-time-parts data-time-kind="${isHour ? "hour" : "point"}"
+      data-hour-max="${hourMax}" style="${disabled ? "opacity:.45" : ""}">
+      <input type="number" data-part="hh" min="0" max="${hourMax}" placeholder="时" value="${esc(hh)}"
+        style="width:64px;text-align:center" title="${field.allowDayEnd ? "24 = 当日截止" : "0-23"}"
+        ${disabled ? "disabled" : ""} />
+      ${isHour ? "" : `<span class="hint">:</span>
+      <input type="number" data-part="mm" min="0" max="59" placeholder="分" value="${esc(mm)}"
+        style="width:64px;text-align:center" ${disabled ? "disabled" : ""} />`}
+      ${field.allowSeconds || ss ? `<span class="hint">:</span>
+      <input type="number" data-part="ss" min="0" max="59" placeholder="秒" value="${esc(ss)}"
+        style="width:64px;text-align:center" ${disabled ? "disabled" : ""} />` : ""}
+    </span>`;
+}
+
+/** 时间列表：逗号分隔的时间点/时间段，`!` 前缀为禁止时段。 */
+function renderTimeList(field, value) {
+  const raw = typeof value === "string" ? value : (field.default || "-1");
+  return `<input type="text" data-kind="text" value="${esc(raw)}"
+    placeholder="${field.type === "TIME_WINDOW_LIST" ? "如 0700-0730,1200-1230；-1 关闭" : "如 0700,1200,1800；-1 关闭"}" />`;
+}
+
+/* ---------- 编辑事件 ---------- */
+
+function wireModelPanel(model) {
+  const panel = $("root");
+  panel.querySelectorAll(".field").forEach(row => {
+    const id = row.dataset.field;
+    const [modelCode, fieldCode] = id.split("/");
+    const field = modelFieldsInConfig(model).find(f => f.code === fieldCode);
+    if (!field) return;
+
+    const refresh = () => {
+      // 值改动后只更新行高亮，避免整页重绘打断输入。
+      row.classList.toggle("changed", state.dirty.has(id));
+    };
+
+    const bool = row.querySelector('input[data-kind="bool"]');
+    if (bool) {
+      bool.addEventListener("change", () => {
+        setValue(modelCode, fieldCode, bool.checked);
+        refresh();
+      });
+    }
+
+    const choiceSwitch = row.querySelector('input[data-kind="choice-switch"]');
+    if (choiceSwitch) {
+      choiceSwitch.addEventListener("change", () => {
+        const on = Number(choiceSwitch.dataset.on || 1);
+        setValue(modelCode, fieldCode, choiceSwitch.checked ? on : (on === 1 ? 0 : 1));
+        refresh();
+      });
+    }
+
+    const select = row.querySelector("select[data-kind=choice]");
+    if (select) {
+      select.addEventListener("change", () => {
+        setValue(modelCode, fieldCode, Number(select.value));
+        refresh();
+      });
+    }
+
+    const number = row.querySelector('input[data-kind="number"]');
+    if (number) {
+      number.addEventListener("input", () => {
+        const n = Number(number.value);
+        if (Number.isFinite(n)) {
+          setValue(modelCode, fieldCode, n);
+          refresh();
+        }
+      });
+    }
+
+    const multiply = row.querySelector('input[data-kind="multiply"]');
+    if (multiply) {
+      multiply.addEventListener("input", () => {
+        const shown = Number(multiply.value);
+        const multiple = Number(multiply.dataset.multiple) || 1;
+        if (Number.isFinite(shown)) {
+          setValue(modelCode, fieldCode, Math.round(shown) * multiple);
+          refresh();
+        }
+      });
+    }
+
+    const text = row.querySelector('[data-kind="text"]');
+    if (text) {
+      const handler = () => {
+        setValue(modelCode, fieldCode, text.value);
+        refresh();
+      };
+      text.addEventListener("input", handler);
+      text.addEventListener("change", handler);
+    }
+
+    const timeEnable = row.querySelector('input[data-kind="time-enable"]');
+    const parts = row.querySelectorAll("[data-part]");
+    if (timeEnable && parts.length) {
+      const commit = () => {
+        if (!timeEnable.checked) {
+          setValue(modelCode, fieldCode, "-1");
+        } else {
+          const hh = (row.querySelector('[data-part="hh"]') || {}).value || "0";
+          const mm = (row.querySelector('[data-part="mm"]') || {}).value || "0";
+          const ssEl = row.querySelector('[data-part="ss"]');
+          const area = row.querySelector("[data-time-parts]");
+          // 24 点只对 allowDayEnd 的 HOUR_OF_DAY 有效（表示当日截止）
+          const hourMax = Number((area && area.dataset.hourMax) || 23);
+          const clamp = (v, max) => Math.max(0, Math.min(max, Number(v) || 0));
+          const pad = (v, max) => String(clamp(v, max)).padStart(2, "0");
+          const hour = clamp(hh, hourMax);
+          let token;
+          if (area && area.dataset.timeKind === "hour") {
+            // HOUR_OF_DAY 只到小时：APP 存成 HH00，日终截止存成 2400
+            token = String(hour).padStart(2, "0") + "00";
+          } else {
+            token = String(hour).padStart(2, "0") + pad(mm, 59);
+            if (ssEl) token += pad(ssEl.value, 59);
+          }
+          setValue(modelCode, fieldCode, token);
+        }
+        refresh();
+      };
+      timeEnable.addEventListener("change", () => {
+        const area = row.querySelector("[data-time-parts]");
+        if (area) {
+          area.style.opacity = timeEnable.checked ? "1" : ".45";
+          area.querySelectorAll("input").forEach(i => { i.disabled = !timeEnable.checked; });
+        }
+        commit();
+      });
+      parts.forEach(part => part.addEventListener("change", commit));
+    }
+
+    const jsonBtn = row.querySelector('[data-action="open-json"]');
+    if (jsonBtn) {
+      jsonBtn.addEventListener("click", () => openJsonEditor(modelCode, field));
+    }
+  });
+
+  const resetBtn = panel.querySelector('[data-action="reset-model"]');
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => resetModel(model));
+  }
+}
+
+/* ---------- JSON 结构字段（好友列表 / 兑换列表等） ---------- */
+
+let drawerCommit = null;
+
+function openJsonEditor(modelCode, field) {
+  const value = getValue(modelCode, field.code);
+  const isFriend = field.type === "FRIEND_SELECTION" || field.type === "FRIEND_SELECTION_COUNT";
+  $("drawerTitle").textContent = field.name;
+  $("drawerHint").textContent = field.code;
+  $("drawerBody").innerHTML = `
+    ${isFriend ? `<div class="hint" style="margin-bottom:8px">
+      好友选择保存为 ID 规则；这里直接编辑 JSON，字段含义与 APP 好友中心一致。
+      <code>selectionScope</code> 为 <code>ALL_FRIENDS</code> 时选中全部好友。
+    </div>` : ""}
+    <textarea id="jsonEditor" rows="18" spellcheck="false"
+      style="width:100%;min-height:280px">${esc(JSON.stringify(value ?? null, null, 2))}</textarea>
+    <div class="hint" id="jsonError" style="color:#ff9a94;margin-top:6px"></div>`;
+  $("mask").classList.add("open");
+
+  drawerCommit = () => {
+    const text = $("jsonEditor").value.trim();
+    let parsed;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch (e) {
+      $("jsonError").textContent = "JSON 格式错误：" + e.message;
+      return false;
+    }
+    if (isFriend && parsed != null && typeof parsed !== "object") {
+      $("jsonError").textContent = "好友选择必须是 JSON 对象";
+      return false;
+    }
+    setValue(modelCode, field.code, parsed);
+    render();
+    updateDirtyUi();
+    return true;
+  };
+}
+
+$("btnDrawerCancel").addEventListener("click", () => {
+  $("mask").classList.remove("open");
+  drawerCommit = null;
+});
+$("btnDrawerOk").addEventListener("click", () => {
+  if (drawerCommit && drawerCommit() === false) return;
+  $("mask").classList.remove("open");
+  drawerCommit = null;
+});
+$("btnDrawerReset").addEventListener("click", () => {
+  const editor = $("jsonEditor");
+  if (editor) editor.value = "null";
+});
+$("mask").addEventListener("click", ev => {
+  if (ev.target === $("mask")) {
+    $("mask").classList.remove("open");
+    drawerCommit = null;
+  }
+});
+
+/** 恢复本模块：把该模块所有字段写回 schema 默认值（不改变别的模块）。 */
+function resetModel(model) {
+  const fields = modelFieldsInConfig(model);
+  if (!confirm(`将「${model.name}」全部 ${fields.length} 项恢复为默认值？`)) return;
+  let changed = 0;
+  for (const field of fields) {
+    if (field.default === undefined) continue;
+    if (field.code === "enable" && field.default === undefined) continue;
+    setValue(model.code, field.code, field.default);
+    changed++;
+  }
+  render();
+  updateDirtyUi();
+  toast(changed ? `已恢复 ${changed} 项默认值（尚未保存到文件）` : "该模块没有可用的默认值", changed ? "ok" : "warn");
+}
+
+/* ---------- 保存 ---------- */
+
+/** 写回原文件。没有可写句柄时只提示原因，绝不退化成下载（下载是「另存副本」的职责）。 */
+async function saveConfig() {
+  if (!state.doc) return false;
+  const text = formatLikeApp(state.doc, 0);
+  try {
+    // 重新校验，避免手抖写出坏 JSON 把设备配置覆盖掉
+    parseConfig(text);
+  } catch (e) {
+    toast(`生成的内容无效，已中止保存：${e.message}`, "err");
+    return false;
+  }
+  if (!state.fileHandle) {
+    // 按钮在无句柄时是禁用的，这里只是兜底：明确告知原因，不再偷偷改成下载。
+    toast("当前文件没有写入权限：请用「打开配置文件」重新选择后再保存，或点「另存副本」", "warn");
+    return false;
+  }
+  try {
+    // 浏览器可能把授权降级成 prompt：先查一次，必要时当场请求（保存是用户手势，允许弹窗）。
+    if (state.fileHandle.queryPermission) {
+      let permission = await state.fileHandle.queryPermission({ mode: "readwrite" });
+      if (permission !== "granted" && state.fileHandle.requestPermission) {
+        permission = await state.fileHandle.requestPermission({ mode: "readwrite" });
+      }
+      if (permission !== "granted") {
+        toast("没有写入授权：请用「打开配置文件」重新选择该文件，或改用「另存副本」", "err");
+        return false;
+      }
+    }
+    const writable = await state.fileHandle.createWritable();
+    await writable.write(text);
+    await writable.close();
+    state.original = text;
+    state.originalValues = collectOriginalValues();
+    state.dirty.clear();
+    render();
+    updateDirtyUi();
+    toast(`已保存 ${state.fileName}`, "ok");
+    return true;
+  } catch (e) {
+    if (e && (e.name === "NotAllowedError" || e.name === "SecurityError")) {
+      toast("写入被浏览器拒绝：请用「打开配置文件」重新选择该文件并允许写入", "err");
+      return false;
+    }
+    toast(`保存失败：${e.message}`, "err");
+    return false;
+  }
+}
+
+$("btnSave").addEventListener("click", saveConfig);
+
+$("btnDownload").addEventListener("click", () => {
+  if (!state.doc) return;
+  downloadCopy(formatLikeApp(state.doc, 0));
+});
+
+function downloadCopy(text) {
+  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = state.fileName || "lxself-config.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+$("btnDiscard").addEventListener("click", () => {
+  if (!state.doc || !state.dirty.size) return;
+  if (!confirm(`放弃这 ${state.dirty.size} 项修改？`)) return;
+  try {
+    state.doc = parseConfig(state.original);
+    state.originalValues = collectOriginalValues();
+    state.dirty.clear();
+    render();
+    updateDirtyUi();
+    toast("已撤销全部修改", "ok");
+  } catch (e) {
+    toast(`撤销失败：${e.message}`, "err");
+  }
+});
+
+window.addEventListener("beforeunload", ev => {
+  if (!state.dirty.size) return;
+  ev.preventDefault();
+  ev.returnValue = "";
+});
+
+/* 启动自检：schema 是否已经生成进页面。 */
+(function boot() {
+  if (!CONFIG_SCHEMA.models.length) {
+    $("root").innerHTML = `<div class="empty">
+      页面内没有字段元数据。请先运行 <code>python dashboard/make_config_schema.py</code>
+      生成并内嵌 schema，然后刷新本页。
+    </div>`;
+  }
+})();
+</script>
+</body>
+</html>
