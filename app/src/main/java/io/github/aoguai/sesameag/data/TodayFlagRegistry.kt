@@ -130,7 +130,7 @@ object TodayFlagRegistry {
         binding("AntStall", "stallAutoTask", patterns = listOf(exact(StatusFlags.FLAG_ANTSTALL_TASKS_DONE), exact(StatusFlags.FLAG_ANTSTALL_SIGN_DONE), exact(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY))),
         binding("AntFarm", "enableDdrawGameCenterAward", patterns = listOf(prefix(StatusFlags.FLAG_FARM_GAME_CENTER_ACTION_STOP_PREFIX))),
         binding("AntFarm", "loveChickenGathering", patterns = listOf(prefix(StatusFlags.FLAG_FARM_LOVE_CHICKEN_DAILY_STOP_PREFIX), exact(StatusFlags.FLAG_FARM_DONATION_COMPETITION_UNAVAILABLE))),
-        binding("AntFarm", "doFarmTask", patterns = listOf(exact(StatusFlags.FLAG_FARM_TASK_FINISHED), prefix(StatusFlags.FLAG_FARM_TASK_LIMIT_PREFIX))),
+        binding("AntFarm", "doFarmTask", patterns = listOf(prefix(StatusFlags.FLAG_FARM_TASK_LIMIT_PREFIX))),
         binding("AntFarm", "paradiseCoinExchangeBenefit", "paradiseCoinExchangeBenefitList", patterns = listOf(prefix(StatusFlags.FLAG_FARM_PARADISE_COIN_EXCHANGE_LIMIT_PREFIX))),
         binding("AntFarm", "enableChouchoule", patterns = listOf(prefix(StatusFlags.FLAG_FARM_CHOUCHOULE_FINISHED), prefix(StatusFlags.FLAG_FARM_CHOUCHOULE_LIMITED_ENDED_PREFIX))),
         binding("AntFarm", "recordFarmGame", patterns = listOf(exact(StatusFlags.FLAG_FARM_GAME_FINISHED))),
