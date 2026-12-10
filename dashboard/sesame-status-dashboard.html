@@ -44,15 +44,15 @@
   .drop { border: 1px dashed var(--line); border-radius: 10px; padding: 24px; text-align: center; color: var(--muted); }
   .drop.over { border-color: var(--blue); color: var(--blue); }
 
-  /* 指标与任务轮摘要并排：两块都是纵向长卡，横排可省掉一半高度 */
-  .top-row {
+  /* 两栏卡片行：指标/任务轮摘要、今日计划/日结报告都并排，省掉一半纵向高度 */
+  .card-row {
     display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 12px; align-items: start; margin-bottom: 12px;
   }
-  .top-row > * { margin-bottom: 0; min-width: 0; }
+  .card-row > * { margin-bottom: 0; min-width: 0; }
   /* 窄屏放不下两栏时退回上下排列 */
   @media (max-width: 1080px) {
-    .top-row { grid-template-columns: minmax(0, 1fr); }
+    .card-row { grid-template-columns: minmax(0, 1fr); }
   }
 
   /* 指标：按功能分组，同一模块的余额与当日数据挨在一起 */
@@ -71,6 +71,50 @@
   .metrics .mg-item .k { color: var(--gray); font-size: 11px; }
   .metrics .mg-item .v { font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .metrics .mg-item .u { color: var(--muted); font-size: 11px; margin-left: 2px; }
+
+  /* 今日计划 / 日结报告：两张卡并排，字段压成一行，避免纵向长出半屏 */
+  .plan-card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 12px; min-width: 0;
+  }
+  .plan-card .pc-head { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
+  .plan-card .pc-title { font-weight: 650; }
+  .plan-card .pc-meta {
+    color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right;
+  }
+  .plan-card .pc-facts { display: flex; gap: 4px 16px; flex-wrap: wrap; margin: 8px 0 6px; }
+  .plan-card .pc-facts .fact { display: inline-flex; gap: 6px; align-items: baseline; }
+  .plan-card .pc-facts .k { color: var(--gray); font-size: 11px; }
+  .plan-card .pc-facts .v { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .plan-card .pc-facts .v.warn { color: var(--orange); }
+  .plan-card .pc-facts .v.bad { color: var(--red); }
+  /* 完成度细条：全绿=已完成，橙=还有剩余的，红=有失败 */
+  .plan-card .pc-bar { height: 4px; border-radius: 2px; background: var(--chip); overflow: hidden; }
+  .plan-card .pc-bar > i { display: block; height: 100%; background: var(--green); }
+  .plan-card .pc-bar.warn > i { background: var(--orange); }
+  .plan-card .pc-bar.bad > i { background: var(--red); }
+  .plan-card .pc-list {
+    display: grid; gap: 4px; margin-top: 10px;
+    border-top: 1px solid var(--line); padding-top: 8px;
+  }
+  .plan-card .pc-sub { color: var(--muted); font-size: 11px; font-weight: 600; }
+  .plan-card .pc-item { display: flex; gap: 8px; align-items: baseline; font-size: 12px; min-width: 0; }
+  .plan-card .pc-item .pc-key { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plan-card .pc-item .pc-tail {
+    color: var(--muted); font-size: 11px; margin-left: auto; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .plan-card .pc-empty { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  /* 日结历史：一天一行，旧→新 */
+  .plan-card .rp-history {
+    display: grid; gap: 2px; margin-top: 8px;
+    border-top: 1px solid var(--line); padding-top: 8px;
+    font: 11px/1.6 ui-monospace, SFMono-Regular, monospace; color: var(--muted);
+  }
+  .plan-card .rp-history .rp-row { display: flex; gap: 10px; }
+  .plan-card .rp-history .rp-day { color: var(--gray); }
+  .plan-card .rp-history .rp-ok { color: var(--green); }
+  .plan-card .rp-history .rp-bad { color: #ff9d97; }
 
   /* 告警条 */
   .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
@@ -361,6 +405,17 @@ function deviceLabel(folder) {
 }
 
 const STATE_LABELS = new Set(["完成", "未完成", "未到期", "屏蔽", "暂停", "失败", "跳过"]);
+
+/** 每日计划项状态（DailyPlan.PlanItemState）→ 面板徽章文案。 */
+const PLAN_STATE_LABELS = {
+  PENDING: "未完成", DONE: "完成", DEFERRED: "未到期",
+  BLOCKED: "屏蔽", SKIPPED: "跳过", FAILED: "失败",
+};
+
+/** 计划项的完成要求（CompletionKind）→ 面板文案。 */
+const PLAN_KIND_LABELS = {
+  MUST_DONE: "必做", SHOULD_DO: "应做", BEST_EFFORT: "尽力", WINDOWED: "限时",
+};
 
 /**
  * 指标按功能分组展示。
@@ -823,9 +878,9 @@ function renderMajor(major, deviceId, roundIndex, exactNames) {
       ${renderRoundChip(major, roundIndex, exactNames)}
       ${untouched ? `<span class="chip">未执行 ${untouched}/${statItems.length}</span>` : ""}
     </div>
-    <div class="major-stats">
-      次数 ${esc(major.runCount || 0)} ｜ 失败 ${esc(major.failCount || 0)} ｜ 风控 ${esc(major.riskCount || 0)}
-      ${major.lastRunAtMs ? `<br>上次 ${fmtTime(major.lastRunAtMs)}` : ""}
+    <div class="major-stats" title="近期 = 今日 + 前一天最后 (12 - 当前小时) 小时；00:00 含前 12 小时，12:00 后只剩今日。近3天失败 = 今日 + 昨天 + 前天。">
+      近期 ${esc(major.recentRunCount ?? 0)} ｜ 近期风控 ${esc(major.recentRiskCount ?? 0)}
+      <br>近3天失败 ${esc(major.recentFailCount ?? 0)} ｜ 上次 ${major.lastRunAtMs ? fmtTime(major.lastRunAtMs) : "—"}
     </div>
   </div>`;
 
@@ -835,12 +890,15 @@ function renderMajor(major, deviceId, roundIndex, exactNames) {
   const body = `<div class="items">
     <table>
       <thead><tr>
-        <th>小项</th><th>状态</th><th class="num">次数</th><th class="num">失败</th>
-        <th class="num">风控</th><th>上次执行</th><th>耗时</th><th>最近异常</th>
+        <th>小项</th><th>状态</th><th class="num">今日</th>
+        <th class="num" title="今日 + 前一天最后 (12 - 当前小时) 小时；00:00 含前 12 小时，12:00 后只剩今日">近期</th>
+        <th class="num" title="今日 + 昨天 + 前天（按自然日）">近3天失败</th>
+        <th class="num" title="近期风控次数，风控退避阶梯读取该值">近期风控</th>
+        <th>上次执行</th><th>耗时</th><th>最近异常</th>
       </tr></thead>
       <tbody>
         ${rows}
-        ${paramRows ? `<tr><td colspan="8" style="color:var(--muted);font-size:11px;padding-top:12px">纯参数项（不参与统计）</td></tr>${paramRows}` : ""}
+        ${paramRows ? `<tr><td colspan="9" style="color:var(--muted);font-size:11px;padding-top:12px">纯参数项（不参与统计）</td></tr>${paramRows}` : ""}
       </tbody>
     </table>
   </div>`;
@@ -874,9 +932,10 @@ function renderItemRow(item) {
       <div class="mono">${esc(item.key)}</div>
     </td>
     <td>${stateBadge(item.state, hasRun(item))}${badgeExtra}</td>
-    <td class="num mono">${esc(item.runCount || 0)}</td>
-    <td class="num mono">${esc(item.failCount || 0)}</td>
-    <td class="num mono">${esc(item.riskCount || 0)}</td>
+    <td class="num mono">${esc((item.today && item.today.runCount) || 0)}</td>
+    <td class="num mono" title="今日 + 前一天最后 (12 - 当前小时) 小时">${esc(item.recentRunCount ?? 0)}</td>
+    <td class="num mono" title="今日 + 昨天 + 前天；lifetime 累计失败 ${esc(item.failCount || 0)}">${esc(item.recentFailCount ?? 0)}</td>
+    <td class="num mono" title="近期风控次数，风控退避阶梯读取该值">${esc(item.recentRiskCount ?? 0)}</td>
     <td class="mono">${fmtTime(item.lastRunAtMs)}</td>
     <td class="mono">${fmtDuration(item.lastDurationMs)}</td>
     <td>${errCell}</td>
@@ -1082,6 +1141,149 @@ function tickRelativeTimes() {
 }
 
 /**
+ * 今日计划：MUST_DONE 完成度与剩余小项。
+ *
+ * 只回答「今天还差什么」，历史结算结论放到并排的日结报告卡，
+ * 两张卡各自独立，读的时候不用在折叠块里来回找。
+ */
+function renderDailyPlan(data) {
+  const dp = data && data.dailyPlan;
+  if (!dp || !dp.counts) return "";
+  const counts = dp.counts || {};
+  const mustTotal = Number(counts.mustDoneTotal) || 0;
+  const mustRemaining = Number(dp.mustDoneRemaining) || 0;
+  const mustDone = Math.max(0, mustTotal - mustRemaining);
+  const remaining = Number(dp.remaining) || 0;
+  const completed = Number(dp.completed) || 0;
+  const blocked = Number(dp.blocked) || 0;
+  const failed = Number(dp.failed) || 0;
+  const items = Array.isArray(dp.items) ? dp.items : [];
+  const shown = items.slice(0, 12);
+  const hidden = items.length - shown.length;
+  const rows = shown.map(planItemRow).join("");
+
+  return `<div class="plan-card">
+    <div class="pc-head">
+      <span class="pc-title">今日计划</span>
+      <span class="pc-meta">次日结算 ${fmtTime(dp.deadlineAtMs)} · 更新
+        <span data-ago-ms="${Number(dp.generatedAtMs) || 0}">${fmtAgo(dp.generatedAtMs)}</span></span>
+    </div>
+    ${planFacts([
+      ["MUST_DONE", `${mustDone}/${mustTotal}`, mustRemaining ? "warn" : ""],
+      ["完成", completed, ""],
+      ["剩余", remaining, remaining ? "warn" : ""],
+      ["屏蔽", blocked, blocked ? "warn" : ""],
+      ["失败", failed, failed ? "bad" : ""],
+    ])}
+    ${planBar(mustDone, mustTotal, mustRemaining, failed)}
+    ${rows
+      ? `<div class="pc-list">
+           <div class="pc-sub">剩余小项</div>
+           ${rows}
+           ${hidden > 0 ? `<div class="pc-empty">另有 ${hidden} 项未列出</div>` : ""}
+         </div>`
+      : `<div class="pc-empty">今天没有剩余项</div>`}
+  </div>`;
+}
+
+/**
+ * 日结报告：上一天的结算结论 + 最近几次的 MUST_DONE 完成度。
+ *
+ * 数据来自 `lxself-close.json`（DailyCloseStore），计划跨天重建后报告仍在。
+ */
+function renderDailyReport(data) {
+  const dp = data && data.dailyPlan;
+  if (!dp) return "";
+  const report = dp.report;
+  const history = Array.isArray(dp.history) ? dp.history : [];
+  if (!report) {
+    if (!dp.counts) return "";
+    return `<div class="plan-card">
+      <div class="pc-head"><span class="pc-title">日结报告</span></div>
+      <div class="pc-empty">还没有日结记录：跨过次日结算点后生成第一份报告。</div>
+    </div>`;
+  }
+
+  const mustTotal = Number(report.mustDoneTotal) || 0;
+  const mustDone = Number(report.mustDoneDone) || 0;
+  const remaining = Number(report.remaining) || 0;
+  const blocked = Number(report.blocked) || 0;
+  const failed = Number(report.failed) || 0;
+
+  // 结算的是上一天，未完成的 MUST_DONE 逐条列出（这是唯一的“欠账”清单）。
+  const openItems = Array.isArray(report.items) ? report.items : [];
+  const open = openItems.slice(0, 10);
+  const openRows = open.map(planItemRow).join("");
+  const openLeft = openItems.length - open.length;
+
+  // 历史按时间顺序：旧的在上、最新的在下。
+  const historyRows = history.slice().reverse().map(h => {
+    const total = Number(h.mustDoneTotal) || 0;
+    const done = Number(h.mustDoneDone) || 0;
+    const cls = total > 0 && done >= total ? "rp-ok" : "rp-bad";
+    return `<div class="rp-row">
+      <span class="rp-day">${esc(String(h.dayKey || "").slice(5) || "—")}</span>
+      <span class="${cls}">${done}/${total}</span>
+      <span>完成 ${Number(h.completed) || 0} · 剩余 ${Number(h.remaining) || 0}</span>
+    </div>`;
+  }).join("");
+
+  return `<div class="plan-card">
+    <div class="pc-head">
+      <span class="pc-title">日结报告</span>
+      <span class="pc-meta">结算 ${esc(report.dayKey || "")} · ${fmtTime(report.generatedAtMs)}</span>
+    </div>
+    ${planFacts([
+      ["MUST_DONE", `${mustDone}/${mustTotal}`, remaining ? "warn" : ""],
+      ["完成", Number(report.completed) || 0, ""],
+      ["剩余", remaining, remaining ? "warn" : ""],
+      ["屏蔽", blocked, blocked ? "warn" : ""],
+      ["失败", failed, failed ? "bad" : ""],
+    ])}
+    ${planBar(mustDone, mustTotal, remaining, failed)}
+    ${openRows
+      ? `<div class="pc-list">
+           <div class="pc-sub">未完成 MUST_DONE</div>
+           ${openRows}
+           ${openLeft > 0 ? `<div class="pc-empty">另有 ${openLeft} 项未列出</div>` : ""}
+         </div>`
+      : ""}
+    ${historyRows ? `<div class="rp-history">${historyRows}</div>` : ""}
+  </div>`;
+}
+
+/** 计划项/结算项的一行：状态徽章 + key + 尾部（完成要求 / 下次时间 / 尝试次数 / 错误码）。 */
+function planItemRow(it) {
+  const state = PLAN_STATE_LABELS[it.state] || it.state || "";
+  const diff = Date.now();
+  const tail = [
+    PLAN_KIND_LABELS[it.kind] || it.kind || "",
+    Number(it.nextEligibleAtMs) > diff ? `下次 ${fmtTime(it.nextEligibleAtMs)}` : "",
+    Number(it.attemptCount) ? `尝试 ${Number(it.attemptCount)} 次` : "",
+    it.lastErrorCode ? `错误 ${esc(it.lastErrorCode)}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<div class="pc-item">
+    <span class="badge ${esc(state)}">${esc(state)}</span>
+    <span class="pc-key" title="${esc(it.key)}">${esc(it.key)}</span>
+    ${tail ? `<span class="pc-tail">${tail}</span>` : ""}
+  </div>`;
+}
+
+/** 一行标签+数值：卡片里的事实保持横向排布，不竖着占高度。 */
+function planFacts(rows) {
+  return `<div class="pc-facts">${rows.map(([k, v, cls]) =>
+    `<span class="fact"><span class="k">${k}</span><span class="v${cls ? " " + cls : ""}">${esc(v)}</span></span>`
+  ).join("")}</div>`;
+}
+
+/** MUST_DONE 完成度细条：有失败红、还有剩余橙、全绿表示已完成。 */
+function planBar(done, total, remaining, failed) {
+  if (!total) return "";
+  const tone = failed ? "bad" : (remaining ? "warn" : "");
+  return `<div class="pc-bar ${tone}"><i style="width:${Math.round((done / total) * 100)}%"></i></div>`;
+}
+
+/**
  * 渲染单台设备的完整内容（告警 / 指标 / 大项 / 预算）。
  *
  * @param core    normalize() 后的核心数据
@@ -1117,15 +1319,22 @@ function renderDeviceBody(core, deviceId, data) {
   const metricsHtml = renderMetrics(core.metrics);
   const roundsHtml = renderRoundSummaries(data || {});
   const topRow = metricsHtml && roundsHtml
-    ? `<div class="top-row">${metricsHtml}${roundsHtml}</div>`
+    ? `<div class="card-row">${metricsHtml}${roundsHtml}</div>`
     : metricsHtml + roundsHtml;
+
+  // 今日计划与日结报告并排，放在 record.log 之后：
+  // 日志是过程证据，计划/结算才是不用展开折叠块就能看到的结论。
+  const planHtml = renderDailyPlan(data || {});
+  const reportHtml = renderDailyReport(data || {});
+  const planRow = planHtml && reportHtml
+    ? `<div class="card-row">${planHtml}${reportHtml}</div>`
+    : planHtml + reportHtml;
 
   return [
     notice,
-    // 指标放在最前面：业务结果（能量/积分/余额）比执行日志更常被查看，
-    // 日志再往下展开对照。
     topRow,
     renderRecordLog(data || {}),
+    planRow,
     renderProgress(data || {}),
     renderAlerts(core.risk),
     majors.map(m => renderMajor(m, deviceId, roundIndex, exactNames)).join("") || `<div class="empty-device">暂无大项数据</div>`,

@@ -272,6 +272,22 @@ const CONFIG_SCHEMA = {
      "max": 720,
      "multiple": 60000
     },
+    "riskMode": {
+     "code": "riskMode",
+     "name": "风险模式",
+     "type": "CHOICE",
+     "options": [
+      "保守",
+      "均衡",
+      "激进"
+     ]
+    },
+    "dailyDeadline": {
+     "code": "dailyDeadline",
+     "name": "日结时间",
+     "type": "TIME_POINT",
+     "default": "0010"
+    },
     "offlineCooldown": {
      "code": "offlineCooldown",
      "name": "离线冷却(分钟,0=随执行间隔)",
@@ -303,22 +319,6 @@ const CONFIG_SCHEMA = {
      "default": 1,
      "min": 1,
      "max": 3
-    },
-    "taskOrderMode": {
-     "code": "taskOrderMode",
-     "name": "模块执行顺序",
-     "type": "CHOICE",
-     "options": [
-      "默认排序（独立模块随机）",
-      "手动优先级"
-     ],
-     "desc": "默认保留依赖顺序，仅独立模块随机；手动模式可调整全部自动模块顺序，可能减少联动收益。"
-    },
-    "taskOrderPriority": {
-     "code": "taskOrderPriority",
-     "name": "模块顺序",
-     "type": "SELECT_AND_COUNT",
-     "desc": "手动优先级模式生效：正整数越小越优先；未设置的模块随后入队，同值保持默认顺序。并发时独立模块可提前补位；需严格顺序请将任务并发数设为 1。"
     },
     "taskTimeout": {
      "code": "taskTimeout",
@@ -383,10 +383,6 @@ const CONFIG_SCHEMA = {
      "code": "timedTaskModel",
      "name": "辅助等待模式",
      "type": "CHOICE",
-     "options": [
-      "🤖系统计时",
-      "📦程序计时"
-     ],
      "desc": "系统计时使用普通等待；程序计时可配合“保持唤醒”使用。"
     },
     "timeoutRestart": {
@@ -1392,6 +1388,13 @@ const CONFIG_SCHEMA = {
      "type": "BOOLEAN",
      "default": false,
      "desc": "领奖时道具已满，会尝试使用一张腾出容量。"
+    },
+    "useFeedToMakeSnack": {
+     "code": "useFeedToMakeSnack",
+     "name": "饲料兑换面包",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "活动开放且领奖容量不足时，保留喂食和雇佣所需饲料，按需兑换面包。"
     },
     "specialFoodSelection": {
      "code": "specialFoodSelection",
@@ -3335,6 +3338,8 @@ const state = {
   fileName: "",
   fileHandle: null,
   doc: null,
+  /** 原始文件格式：v2 保持 v2 写回；v3 保存时同步生成 v3 段与 legacy 镜像。 */
+  sourceFormat: "v2",
   original: "",
   dirty: new Set(),
   activeModel: null,
@@ -3367,7 +3372,7 @@ function setStatus(text, kind) {
  */
 function formatLikeApp(value, indent) {
   const padIn = "  ".repeat(indent + 1);
-  if (value === null) return "null";
+  if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
   if (typeof value === "string") return JSON.stringify(value);
@@ -3383,11 +3388,301 @@ function formatLikeApp(value, indent) {
   ).join(",\n") + "\n" + pad + "}";
 }
 
+/* ---------- v2 / v3 兼容层 ---------- */
+
+const V3_BASE_MODEL = "BaseModel";
+const V3_ANSWER_AI = "AnswerAI";
+const V3_MANUAL_TASK = "ManualTaskModel";
+const V3_ADVANCED_BASE_FIELDS = [
+  "taskTimeout", "taskMaxConcurrency", "allowPersistentForegroundLaunch",
+  "defaultCityCode", "stayAwake",
+];
+const V3_PREFERENCE_FIELDS = ["wakenAtTimeList", "bootLaunchTargetApp", "errNotify"];
+const V3_DEVELOPER_FIELDS = [
+  "debugMode", "recordLog", "runtimeLog", "logTotalSizeCapMb",
+  "sendHookData", "sendHookDataUrl", "customRpcScheduleEnable", "externalConfigWatchEnabled",
+];
+
+/** v3 判定与 Kotlin ConfigV3Adapter.isV3 保持一致。 */
+function isV3Doc(doc) {
+  return !!doc && (
+    Number(doc.schemaVersion) >= 3 ||
+    (doc.schedule && typeof doc.schedule === "object") ||
+    (doc.modules && typeof doc.modules === "object")
+  );
+}
+
+function cloneJson(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function wrapValue(value) {
+  return { value: cloneJson(value) };
+}
+
+function fieldValueOf(fields, code) {
+  const wrapper = fields && fields[code];
+  return wrapper && typeof wrapper === "object" ? wrapper.value : undefined;
+}
+
+function ensureModel(mm, code) {
+  if (!mm[code] || typeof mm[code] !== "object") mm[code] = {};
+  return mm[code];
+}
+
+function putModelValue(mm, modelCode, code, value) {
+  ensureModel(mm, modelCode)[code] = wrapValue(value);
+}
+
+function parseJsonText(value) {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** schema 默认值：MULTIPLY_INTEGER 的 default 是界面单位，需要乘 multiple。 */
+function schemaDefaultValue(field) {
+  if (!field || field.default === undefined) return undefined;
+  if (field.type === "MULTIPLY_INTEGER") {
+    return Number(field.default) * (Number(field.multiple) || 1);
+  }
+  return cloneJson(field.default);
+}
+
+function fillSchemaDefaults(mm, modelCode) {
+  const schema = SCHEMAS.get(modelCode);
+  if (!schema) return;
+  const model = ensureModel(mm, modelCode);
+  if (model.enable === undefined) model.enable = wrapValue(false);
+  for (const field of Object.values(schema.fields || {})) {
+    if (model[field.code] !== undefined) continue;
+    const value = schemaDefaultValue(field);
+    if (value !== undefined) model[field.code] = wrapValue(value);
+  }
+}
+
+function compactV3Time(raw) {
+  const value = String(raw == null ? "" : raw).trim();
+  if (!value) return "";
+  if (!value.includes(":")) return value;
+  return value.replace(/:/g, "").padStart(4, "0");
+}
+
+function displayV3Time(raw) {
+  const value = String(raw == null ? "" : raw).trim();
+  if (!value) return "";
+  if (value.includes(":")) return value;
+  const digits = value.replace(/\D/g, "");
+  if (digits.length === 3) return "0" + digits[0] + ":" + digits.slice(1);
+  if (digits.length >= 4) return digits.slice(0, 2) + ":" + digits.slice(2, 4);
+  return value;
+}
+
+function timeTokens(raw) {
+  return String(raw == null ? "" : raw)
+    .split(/[,;| ]+/)
+    .map(s => s.trim())
+    .filter(s => s && s !== "-1");
+}
+
+function v3TimePoints(raw) {
+  return timeTokens(raw).map(displayV3Time).filter(Boolean);
+}
+
+function v3TimeWindows(raw) {
+  return timeTokens(raw).map(token => {
+    const parts = token.split("-");
+    if (parts.length !== 2) return null;
+    const start = displayV3Time(parts[0]);
+    const end = displayV3Time(parts[1]);
+    return start && end ? `${start}-${end}` : null;
+  }).filter(Boolean);
+}
+
+function joinV3TimePoints(values) {
+  return Array.isArray(values)
+    ? values.map(compactV3Time).filter(Boolean).join(",")
+    : "";
+}
+
+function joinV3TimeWindows(values) {
+  if (!Array.isArray(values)) return "";
+  return values.map(window => {
+    const parts = String(window || "").split("-");
+    return parts.length === 2
+      ? `${compactV3Time(parts[0])}-${compactV3Time(parts[1])}`
+      : "";
+  }).filter(Boolean).join(",");
+}
+
+/** v3 intervalMinutes 是分钟；兼容早期把毫秒写进该字段的文件。 */
+function v3IntervalMs(schedule) {
+  const raw = Number(schedule && schedule.intervalMinutes);
+  if (!Number.isFinite(raw) || raw <= 0) return 50 * 60_000;
+  return raw >= 60_000 ? raw : raw * 60_000;
+}
+
+function v3IntervalMinutes(ms) {
+  const raw = Number(ms);
+  if (!Number.isFinite(raw) || raw <= 0) return 50;
+  return Math.max(1, Math.round(raw / 60_000));
+}
+
+function v3RiskModeCode(value) {
+  if (typeof value === "number") return value;
+  const name = String(value == null ? "" : value).trim().toUpperCase();
+  return { CONSERVATIVE: 0, BALANCED: 1, AGGRESSIVE: 2 }[name] ?? 1;
+}
+
+function v3RiskModeName(value) {
+  return ["CONSERVATIVE", "BALANCED", "AGGRESSIVE"][Number(value)] || "BALANCED";
+}
+
+/** v3 JSON → v2 modelFieldsMap（编辑器内部统一按 v2 字段编辑）。 */
+function v3DocToModelFields(doc) {
+  const mm = {};
+  const base = ensureModel(mm, V3_BASE_MODEL);
+  const schedule = doc.schedule || {};
+  putModelValue(mm, V3_BASE_MODEL, "checkInterval", v3IntervalMs(schedule));
+  putModelValue(mm, V3_BASE_MODEL, "execAtTimeList", joinV3TimePoints(schedule.runAt) || "-1");
+  putModelValue(mm, V3_BASE_MODEL, "energyTime", joinV3TimeWindows(schedule.energyWindows) || "-1");
+  putModelValue(mm, V3_BASE_MODEL, "modelSleepTime", joinV3TimeWindows(schedule.sleepWindows) || "-1");
+  putModelValue(mm, V3_BASE_MODEL, "dailyDeadline", compactV3Time(schedule.dailyDeadline || "00:10"));
+  putModelValue(mm, V3_BASE_MODEL, "riskMode", v3RiskModeCode(schedule.riskMode));
+
+  for (const code of V3_ADVANCED_BASE_FIELDS) {
+    if (doc.advanced && doc.advanced[code] !== undefined) {
+      putModelValue(mm, V3_BASE_MODEL, code, parseJsonText(doc.advanced[code]));
+    }
+  }
+  for (const code of V3_PREFERENCE_FIELDS) {
+    if (doc.preferences && doc.preferences[code] !== undefined) {
+      putModelValue(mm, V3_BASE_MODEL, code, parseJsonText(doc.preferences[code]));
+    }
+  }
+  const dev = doc.developer || {};
+  for (const code of V3_DEVELOPER_FIELDS) {
+    if (dev[code] !== undefined) putModelValue(mm, V3_BASE_MODEL, code, cloneJson(dev[code]));
+  }
+  fillSchemaDefaults(mm, V3_BASE_MODEL);
+
+  for (const [modelCode, module] of Object.entries(doc.modules || {})) {
+    if ([V3_BASE_MODEL, V3_ANSWER_AI, V3_MANUAL_TASK].includes(modelCode)) continue;
+    putModelValue(mm, modelCode, "enable", module.enabled === true);
+    for (const [code, value] of Object.entries(module.features || {})) {
+      putModelValue(mm, modelCode, code, value === true);
+    }
+    for (const [code, value] of Object.entries(module.advanced || {})) {
+      putModelValue(mm, modelCode, code, parseJsonText(value));
+    }
+    fillSchemaDefaults(mm, modelCode);
+  }
+
+  const optional = doc.optional || {};
+  ensureModel(mm, V3_ANSWER_AI);
+  for (const [code, value] of Object.entries(optional.ai || {})) {
+    putModelValue(mm, V3_ANSWER_AI, code, parseJsonText(value));
+  }
+  fillSchemaDefaults(mm, V3_ANSWER_AI);
+
+  ensureModel(mm, V3_MANUAL_TASK);
+  for (const [code, value] of Object.entries(optional.manual || {})) {
+    putModelValue(mm, V3_MANUAL_TASK, code, value === true);
+  }
+  fillSchemaDefaults(mm, V3_MANUAL_TASK);
+  return mm;
+}
+
+/** v2 modelFieldsMap → v3 JSON；同时写入 legacyModelFieldsMap 供应用优先读取。 */
+function v3DocFromModelFields(sourceDoc, mm) {
+  const out = cloneJson(sourceDoc);
+  delete out.modelFieldsMap;
+  out.schemaVersion = 3;
+  const base = mm[V3_BASE_MODEL] || {};
+
+  out.schedule = {
+    intervalMinutes: v3IntervalMinutes(fieldValueOf(base, "checkInterval")),
+    runAt: v3TimePoints(fieldValueOf(base, "execAtTimeList")),
+    energyWindows: v3TimeWindows(fieldValueOf(base, "energyTime")),
+    sleepWindows: v3TimeWindows(fieldValueOf(base, "modelSleepTime")),
+    dailyDeadline: displayV3Time(fieldValueOf(base, "dailyDeadline") || "0010"),
+    riskMode: v3RiskModeName(fieldValueOf(base, "riskMode")),
+  };
+
+  out.advanced = {};
+  for (const code of V3_ADVANCED_BASE_FIELDS) {
+    if (base[code] !== undefined) out.advanced[code] = JSON.stringify(fieldValueOf(base, code));
+  }
+
+  out.preferences = {};
+  for (const code of V3_PREFERENCE_FIELDS) {
+    if (base[code] !== undefined) out.preferences[code] = JSON.stringify(fieldValueOf(base, code));
+  }
+
+  out.modules = {};
+  for (const [modelCode, fields] of Object.entries(mm)) {
+    if ([V3_BASE_MODEL, V3_ANSWER_AI, V3_MANUAL_TASK].includes(modelCode)) continue;
+    const module = {
+      enabled: fieldValueOf(fields, "enable") === true,
+      features: {},
+      advanced: {},
+    };
+    for (const [code, wrapper] of Object.entries(fields)) {
+      if (code === "enable") continue;
+      const value = wrapper && typeof wrapper === "object" ? wrapper.value : undefined;
+      if (value === undefined) continue;
+      if (typeof value === "boolean") module.features[code] = value;
+      else module.advanced[code] = JSON.stringify(value);
+    }
+    out.modules[modelCode] = module;
+  }
+
+  out.optional = { ai: {}, manual: {} };
+  for (const [code, wrapper] of Object.entries(mm[V3_ANSWER_AI] || {})) {
+    const value = wrapper && typeof wrapper === "object" ? wrapper.value : undefined;
+    if (value !== undefined) out.optional.ai[code] = JSON.stringify(value);
+  }
+  for (const [code, wrapper] of Object.entries(mm[V3_MANUAL_TASK] || {})) {
+    const value = wrapper && typeof wrapper === "object" ? wrapper.value : undefined;
+    if (typeof value === "boolean") out.optional.manual[code] = value;
+  }
+
+  out.developer = {};
+  for (const code of V3_DEVELOPER_FIELDS) {
+    const value = fieldValueOf(base, code);
+    if (value !== undefined) out.developer[code] = value;
+  }
+
+  out.legacyModelFieldsMap = cloneJson(mm);
+  return out;
+}
+
 function parseConfig(text) {
   const doc = JSON.parse(text);
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("不是 JSON 对象");
+  const v3 = isV3Doc(doc);
+  Object.defineProperty(doc, "__sourceFormat", {
+    value: v3 ? "v3" : "v2",
+    enumerable: false,
+    configurable: true,
+  });
+
+  // 配置 v3 过渡期：优先使用 legacyModelFieldsMap（应用侧也以它为准）；
+  // 没有镜像时按 v3 嵌套结构转换，编辑器仍按 v2 字段展示。
+  if (v3) {
+    if (doc.legacyModelFieldsMap && typeof doc.legacyModelFieldsMap === "object") {
+      doc.modelFieldsMap = doc.legacyModelFieldsMap;
+    } else {
+      doc.modelFieldsMap = v3DocToModelFields(doc);
+    }
+  } else if (!doc.modelFieldsMap && doc.legacyModelFieldsMap && typeof doc.legacyModelFieldsMap === "object") {
+    doc.modelFieldsMap = doc.legacyModelFieldsMap;
+  }
   if (!doc.modelFieldsMap || typeof doc.modelFieldsMap !== "object") {
-    throw new Error("缺少 modelFieldsMap，可能不是 lxself-config 文件");
+    throw new Error("缺少 v3 schedule/modules 或 v2 modelFieldsMap，可能不是 lxself-config 文件");
   }
   return doc;
 }
@@ -3626,6 +3921,7 @@ async function loadEntry(entry) {
   try {
     const text = entry.file ? await entry.file.text() : await (await entry.handle.getFile()).text();
     const doc = parseConfig(text);
+    state.sourceFormat = doc.__sourceFormat || "v2";
     state.doc = doc;
     state.fileName = entry.path.split("/").pop();
     state.fileHandle = entry.handle || null;
@@ -3660,8 +3956,16 @@ function render() {
   }
   if (!models.some(m => m.code === state.activeModel)) state.activeModel = models[0].code;
   const active = models.find(m => m.code === state.activeModel);
+  const formatHint = state.sourceFormat === "v3"
+    ? `<div class="hint" style="margin-bottom:10px">
+         当前为 <b>v3</b> 配置：保存时会同步生成
+         <code>schedule</code> / <code>modules</code> / <code>optional</code> /
+         <code>developer</code> / <code>preferences</code>，并写入
+         <code>legacyModelFieldsMap</code> 镜像，应用会优先读取镜像。
+       </div>`
+    : "";
 
-  root.innerHTML = `<div class="layout">
+  root.innerHTML = `${formatHint}<div class="layout">
     <div class="nav" id="nav">${renderNav(models)}</div>
     <div>
       ${renderModelPanel(active)}
@@ -4149,10 +4453,18 @@ function resetModel(model) {
 
 /* ---------- 保存 ---------- */
 
+/** 按原始格式生成保存内容：v3 同步刷新嵌套结构与 legacy 镜像。 */
+function serializeDoc() {
+  if (!state.doc) return null;
+  return state.sourceFormat === "v3"
+    ? v3DocFromModelFields(state.doc, state.doc.modelFieldsMap)
+    : state.doc;
+}
+
 /** 写回原文件。没有可写句柄时只提示原因，绝不退化成下载（下载是「另存副本」的职责）。 */
 async function saveConfig() {
   if (!state.doc) return false;
-  const text = formatLikeApp(state.doc, 0);
+  const text = formatLikeApp(serializeDoc(), 0);
   try {
     // 重新校验，避免手抖写出坏 JSON 把设备配置覆盖掉
     parseConfig(text);
@@ -4201,7 +4513,7 @@ $("btnSave").addEventListener("click", saveConfig);
 
 $("btnDownload").addEventListener("click", () => {
   if (!state.doc) return;
-  downloadCopy(formatLikeApp(state.doc, 0));
+  downloadCopy(formatLikeApp(serializeDoc(), 0));
 });
 
 function downloadCopy(text) {
@@ -4221,6 +4533,7 @@ $("btnDiscard").addEventListener("click", () => {
   if (!confirm(`放弃这 ${state.dirty.size} 项修改？`)) return;
   try {
     state.doc = parseConfig(state.original);
+    state.sourceFormat = state.doc.__sourceFormat || "v2";
     state.originalValues = collectOriginalValues();
     state.dirty.clear();
     render();
