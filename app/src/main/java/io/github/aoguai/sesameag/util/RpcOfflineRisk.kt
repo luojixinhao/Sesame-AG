@@ -1,61 +1,56 @@
 package io.github.aoguai.sesameag.util
 
+import io.github.aoguai.sesameag.core.guard.ErrorContext
+import io.github.aoguai.sesameag.core.guard.ErrorKind
+import io.github.aoguai.sesameag.core.guard.ErrorOrigin
+import io.github.aoguai.sesameag.core.guard.ErrorPolicy
 import io.github.aoguai.sesameag.core.guard.RiskGovernor
-import io.github.aoguai.sesameag.core.guard.RiskLevel
-import io.github.aoguai.sesameag.core.guard.RiskSignal
 import org.json.JSONObject
 
+/**
+ * [LOCAL FEATURE] RPC 风控入口。
+ *
+ * 码表已统一到 [ErrorPolicy]；本类只回答“是否值得交给 RiskGovernor”和
+ * “是否本轮的硬阻断”，不再维护自己的码集合。
+ */
 object RpcOfflineRisk {
     private const val TAG = "风控"
-    private val directRiskCodes = setOf("1009")
-    private val offlineModeCodes = setOf("I07")
     private const val XLIGHT_TRAFFIC_RESTRICTION_CODE = "217"
     private const val XLIGHT_TRAFFIC_RESTRICTION_SSP_CODE = "61002"
 
-    private val verificationKeywords =
-        listOf(
-            "需要验证", "需要驗證", "進行驗證", "进行验证",
-            "保障你的正常存取", "保障你的正常访问",
-        )
-
-    private val recoverableVerificationKeywords = verificationKeywords +
-        listOf("滑块", "滑塊", "验证码", "驗證碼", "captcha")
-
-    private val hardBlockKeywords =
-        listOf("访问受限", "訪問受限", "访问被拒绝", "訪問被拒絕")
-
-    private val riskKeywords = verificationKeywords + hardBlockKeywords + listOf("访问异常", "訪問異常")
-
-    /**
-     * [LOCAL FEATURE] 允许进入“风控风险”判定的级别。
-     *
-     * 故意排除 [RiskLevel.DAILY_LIMIT]：它靠“已领取/已完成”等关键词识别，
-     * 那是正常业务终态，若算作风控会让大量普通失败被当成风控处理。
-     */
-    private val RISK_LEVELS_FOR_OFFLINE_GATE = setOf(
-        RiskLevel.PUNISH,
-        RiskLevel.VERIFY,
-        RiskLevel.HARD_BLOCK,
-        RiskLevel.FREQUENCY,
-        RiskLevel.OFFLINE,
+    /** 需要交给 RiskGovernor 的语义。 */
+    private val GATE_KINDS = setOf(
+        ErrorKind.PUNISH,
+        ErrorKind.VERIFY,
+        ErrorKind.HARD_BLOCK,
+        ErrorKind.RATE_LIMIT,
+        ErrorKind.SESSION_LOST,
     )
 
-    /** 只用于本次真实响应；I07 的历史源错误不能归因到当前 RPC。 */
+    /**
+     * 只用于本次真实响应；I07 的历史源错误不能归因到当前 RPC。
+     * 1009/需要验证属于 VERIFY，不再按“今日硬阻塞”处理。
+     */
     fun isHardBlocked(jsonObject: JSONObject): Boolean {
-        val code = extractCode(jsonObject).trim()
-        val message = extractMessage(jsonObject)
-        if (recoverableVerificationKeywords.any { message.contains(it, ignoreCase = true) }) return false
-        if (code in offlineModeCodes || code == "2000" || message.contains("离线模式") || message.contains("登录超时")) return false
         if (jsonObject.optBoolean("success", false) || jsonObject.optBoolean("isSuccess", false)) return false
-        return code in directRiskCodes || hardBlockKeywords.any { message.contains(it) }
+        val decision = ErrorPolicy.classify(
+            extractCode(jsonObject),
+            extractMessage(jsonObject),
+            ErrorContext(
+                origin = if (jsonObject.has("error") && !jsonObject.has("resultCode")) {
+                    ErrorOrigin.HOST_RPC
+                } else {
+                    ErrorOrigin.SERVER_BUSINESS
+                },
+                sspErrorCode = jsonObject.optString("sspErrorCode").takeIf { it.isNotBlank() },
+            ),
+        )
+        return decision.kind == ErrorKind.HARD_BLOCK
     }
 
-    fun hasRiskKeyword(message: String): Boolean {
-        if (message.isBlank()) {
-            return false
-        }
-        return riskKeywords.any { keyword -> message.contains(keyword, ignoreCase = true) }
-    }
+    fun hasRiskKeyword(message: String): Boolean =
+        message.isNotBlank() &&
+            ErrorPolicy.classify("", message).kind in GATE_KINDS
 
     fun isOfflineRisk(
         code: String,
@@ -63,35 +58,16 @@ object RpcOfflineRisk {
     ): Boolean {
         val normalizedCode = code.trim()
         val normalizedMessage = message.trim()
-        if (offlineModeCodes.contains(normalizedCode) || normalizedMessage.contains("离线模式")) {
-            return false
-        }
-        if (directRiskCodes.contains(normalizedCode)) {
-            return true
-        }
-        // [LOCAL FEATURE] 惩罚/频控也走治理入口，否则 USER_HAS_BEEN_PUNISHED 这类
-        // 明确的风控码完全进不来（旧实现只认 1009 与验证/硬阻断关键词）。
-        // 注意：额度类（DAILY_LIMIT）关键词含“已领取/已完成”，属于正常业务终态，
-        // 不能算进这里，否则会把普通失败误报成风控并中断流程。
-        val verdict = RiskSignal.classify(normalizedCode, normalizedMessage)
-        if (verdict.level in RISK_LEVELS_FOR_OFFLINE_GATE) {
-            return true
-        }
-        return hasRiskKeyword(normalizedMessage)
+        if (normalizedCode == "I07" || normalizedMessage.contains("离线模式")) return false
+        return ErrorPolicy.classify(normalizedCode, normalizedMessage).kind in GATE_KINDS
     }
 
     fun isOfflineRisk(jsonObject: JSONObject): Boolean {
-        val code = extractCode(jsonObject)
-        val message = extractMessage(jsonObject)
-        if (isOfflineRisk(code, message)) {
-            return true
-        }
+        if (isOfflineRisk(extractCode(jsonObject), extractMessage(jsonObject))) return true
         // RPC 触发全局离线后，任务层收到的是 I07 包装响应；真实风控码保存在源错误字段中。
         val sourceCode = jsonObject.optString("offlineSourceCode")
         val sourceMessage = jsonObject.optString("offlineSourceMessage")
-        if (sourceCode.isNotBlank() && isOfflineRisk(sourceCode, sourceMessage)) {
-            return true
-        }
+        if (sourceCode.isNotBlank() && isOfflineRisk(sourceCode, sourceMessage)) return true
         val stopObject = jsonObject.optJSONObject("_taskFlowStopObject")
         return stopObject != null && isOfflineRisk(stopObject)
     }
@@ -109,17 +85,17 @@ object RpcOfflineRisk {
         code: String,
         message: String,
     ): Boolean {
-        if (!isOfflineRisk(code, message)) {
-            return false
-        }
-        // [LOCAL FEATURE] 新治理：分级判定 + 按文案定时长 + 只写状态（配置不动）。
-        // 旧 RiskItemSuspender 会关闭配置小项，与“配置只能手工修改”冲突，这里改为状态屏蔽。
-        //
-        // 是否升级为全局离线由 RiskGovernor 内部按证据判定并自行落状态：
-        // 单个大项的 2000 只屏蔽命中项，只有多个大项同时失效才全局暂停。
-        // 这里只负责把信号交给治理层，不再自己决定离线，否则单个接口超时又会停掉整轮任务。
-        runCatching { RiskGovernor.onSignal(source, code, message) }
-            .onFailure { Log.printStackTrace(TAG, "风控治理失败", it) }
+        if (!isOfflineRisk(code, message)) return false
+        // 是否升级为全局离线由 RiskGovernor 内部按证据判定并自行落状态。
+        // [LOCAL FEATURE] 业务层调用点仍在自己的线程上，这里捕获的归因能精确定位到小项。
+        runCatching {
+            RiskGovernor.onSignal(
+                source,
+                code,
+                message,
+                attribution = io.github.aoguai.sesameag.core.guard.ItemContext.captureForRpc(),
+            )
+        }.onFailure { Log.printStackTrace(TAG, "风控治理失败", it) }
         return true
     }
 
@@ -127,9 +103,7 @@ object RpcOfflineRisk {
         source: String,
         jsonObject: JSONObject,
     ): Boolean {
-        val code = extractCode(jsonObject)
-        val message = extractMessage(jsonObject)
-        if (enterOfflineIfNeeded(source, code, message)) {
+        if (enterOfflineIfNeeded(source, extractCode(jsonObject), extractMessage(jsonObject))) {
             return true
         }
         val stopObject = jsonObject.optJSONObject("_taskFlowStopObject") ?: return false

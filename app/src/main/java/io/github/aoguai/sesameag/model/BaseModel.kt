@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.model
 
+import io.github.aoguai.sesameag.core.config.RiskMode
 import io.github.aoguai.sesameag.entity.MapperEntity
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.ChoiceModelField
@@ -9,6 +10,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.SelectAndCountModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.StringModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.TextModelField.ReadOnlyTextModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.TimePointListModelField
+import io.github.aoguai.sesameag.model.modelFieldExt.TimePointModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.TimeWindowListModelField
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.antStall.AntStall
@@ -37,14 +39,16 @@ class BaseModel : Model() {
         modelFields.addField(stayAwake) // 是否保持唤醒状态
         modelFields.addField(manualTriggerAutoSchedule) // 手动触发是否自动安排下次执行
         modelFields.addField(checkInterval) // 执行间隔时间
+        modelFields.addField(riskMode) // [LOCAL FEATURE] 风险模式（配置 v3 唯一风控旋钮）
+        modelFields.addField(dailyDeadline) // [LOCAL FEATURE] 每日截止时间
         modelFields.addField(offlineCooldown) // 离线冷却时间
         modelFields.addField(riskItemSuspendEnabled) // 风控项自动屏蔽
         // [LOCAL FEATURE] 不再提供 riskSuspendedItems 配置字段：
         // 屏蔽清单是运行时状态，写入 lxself-state.json，面板与设置页只读展示。
         modelFields.addField(taskExecutionRounds) // 轮数
         modelFields.addField(taskMaxConcurrency) // 任务并发数
-        modelFields.addField(taskOrderMode)
-        modelFields.addField(taskOrderPriority)
+        // [LOCAL FEATURE] taskOrderMode / taskOrderPriority 已移除：
+        // 执行顺序完全由 DailyPlan 决定（MUST_DONE 优先 + 波次 + 依赖），不再需要手动排序。
         modelFields.addField(taskTimeout) // 单任务超时时间
         modelFields.addField(modelSleepTime) // 模块休眠时间范围
         modelFields.addField(execAtTimeList) // 定时执行的时间点列表
@@ -85,14 +89,6 @@ class BaseModel : Model() {
         }
     }
 
-    interface TaskOrderMode {
-        companion object {
-            const val RANDOM = 0
-            const val MANUAL = 1
-            val nickNames = arrayOf("默认排序（独立模块随机）", "手动优先级")
-        }
-    }
-
     companion object {
         private const val TAG = "BaseModel"
 
@@ -119,6 +115,33 @@ class BaseModel : Model() {
             MultiplyIntegerModelField("checkInterval", "执行间隔(分钟)", 50, 1, 12 * 60, 60000).withDesc(
                 "自动任务的基础执行间隔。",
             ) // 此处调整至30分钟执行一次，可能会比平常耗电一点。。
+
+        /**
+         * [LOCAL FEATURE] 风险模式。
+         *
+         * 已接入：并发上限、瞬时错误重试次数、屏蔽/验证退避阶梯、
+         * 频控暂停阶梯、会话失效证据窗口。
+         */
+        val riskMode: ChoiceModelField =
+            ChoiceModelField(
+                "riskMode",
+                "风险模式",
+                RiskMode.BALANCED.code,
+                arrayOf("保守", "均衡", "激进"),
+            ).withDesc(
+                "保守：串行、少重试、长退避；均衡：默认串行；激进：最多 2 并发、多一次重试，风控概率更高。",
+            )
+
+        /**
+         * [LOCAL FEATURE] 日结时间（次日结算上一天）。
+         *
+         * 到点后不再启动非 MUST_DONE 任务，并结算**前一天**；
+         * 默认 00:10，格式 HHmm。放在 23:00 会截断 23:50 仍在跑的任务。
+         */
+        val dailyDeadline: TimePointModelField =
+            TimePointModelField("dailyDeadline", "日结时间", "0010").withDesc(
+                "次日结算上一天的时间点，默认 00:10。到点后只补必须任务并生成前一天日结；不要设为 23:00，否则当晚任务会被提前截断。",
+            )
 
         /**
          * 离线冷却时间（分钟）
@@ -164,34 +187,16 @@ class BaseModel : Model() {
                 "最多同时运行的模块数，默认 1（串行）。只有标记为可并行的大项（如新村/绿色经营/网商）会临时提升并发，调高会增加请求频率和风控概率。",
             )
 
-        // 仅这些独立模块允许默认同批随机和跨批补位；全模块手动排序不扩大此并发许可。
+        /**
+         * [LOCAL FEATURE] 允许跨批补位的独立模块（新村/绿色经营/网商福利金）。
+         *
+         * 手动排序移除后，这里只保留并发补位许可；执行顺序仍由 DailyPlan 决定。
+         */
         internal val taskOrderModelClasses: Set<Class<out Model>> = setOf(
             AntStall::class.java,
             GreenFinance::class.java,
             MyBankWelfare::class.java,
         )
-
-        val taskOrderMode: ChoiceModelField = ChoiceModelField(
-            "taskOrderMode", "模块执行顺序", TaskOrderMode.RANDOM, TaskOrderMode.nickNames,
-        ).withDesc("默认保留依赖顺序，仅独立模块随机；手动模式可调整全部自动模块顺序，可能减少联动收益。")
-
-        val taskOrderPriority: SelectAndCountModelField = SelectAndCountModelField(
-            "taskOrderPriority",
-            "模块顺序",
-            linkedMapOf(),
-            SelectAndCountModelField.SelectListFunc {
-                Model.modelArray.filterIsInstance<ModelTask>()
-                    .filterNot { it is ManualTaskModel }
-                    .map { model ->
-                        object : MapperEntity() {
-                            init {
-                                id = model.javaClass.simpleName
-                                name = model.getName().orEmpty()
-                            }
-                        }
-                    }
-            },
-        ).withDesc("手动优先级模式生效：正整数越小越优先；未设置的模块随后入队，同值保持默认顺序。并发时独立模块可提前补位；需严格顺序请将任务并发数设为 1。")
 
         /**
          * 模块连续无执行活动的超时时间（分钟）

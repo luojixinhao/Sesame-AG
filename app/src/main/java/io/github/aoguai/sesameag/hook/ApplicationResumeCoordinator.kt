@@ -230,6 +230,24 @@ internal object ApplicationResumeCoordinator {
                 // [LOCAL FEATURE] 冷却到期直接重载配置；重载后仍没有任务在跑时按配置重启目标应用。
                 val started = ApplicationHook.restartWorkflow("risk_offline_reload")
                 record(TAG, "风控恢复：已请求重载配置 started=$started")
+                if (!started) {
+                    // [LOCAL FEATURE] 重载会保留“空闲”状态：没有排队触发、没有持久调度时
+                    // `initHandler` 不会主动跑一轮，而恢复校验只认“重载后这一轮有没有结果”，
+                    // 于是每 15 秒复核都只能看到“本轮尚未开始”，60 秒后必然判失败并升级冷却。
+                    // 真机 12-10：两台设备整天停在“冷却 30 分钟 → 重载 → 空等 60 秒 → 再冷却”。
+                    // 这里补一条高优先级触发，让校验有东西可验证，而不是继续等 50 分钟后的轮询。
+                    val queued = ApplicationHookCore.requestExecution(
+                        ApplicationHookConstants.TriggerInfo(
+                            type = ApplicationHookConstants.TriggerType.ON_RESUME,
+                            priority = ApplicationHookConstants.TriggerPriority.HIGH,
+                            reason = triggerReason,
+                            dedupeKey = "offline_recovery_probe",
+                            ownerUserId = AccountSessionCoordinator.currentUserId(),
+                            sessionEpoch = AccountSessionCoordinator.currentSessionEpoch()
+                        )
+                    )
+                    record(TAG, "风控恢复：重载未自动开始，已主动排队一轮验证 queued=$queued")
+                }
                 scheduleReloadVerification(started, reason)
             } else {
                 ApplicationHookCore.requestExecution(
@@ -330,13 +348,15 @@ internal object ApplicationResumeCoordinator {
                 record(TAG, "风控恢复：非会话失效且未开启“超时重启”，跳过重启目标应用")
                 return@scheduleLongDelay
             }
-            // 已经进入长退避时不再重启进程：重启会清空内存状态，却清不掉服务端的限制，
-            // 只会把同一轮失败重放一遍。
-            if (nextCooldownMs > ApplicationHookConstants.RELOGIN_COOLDOWN_MS) {
-                record(TAG, "风控恢复：已进入长退避，跳过重启目标应用，等待会话自行恢复")
+            // [LOCAL FEATURE] 普通离线进入长退避后不再重启进程：重启会清空内存状态，
+            // 却清不掉服务端的限制，只会把同一轮失败重放一遍。
+            // 但 `relogin_required` 是宿主进程内的会话失效，重载配置和后台重建都拿不回来，
+            // 只有重建进程才能重新握手；长退避期间也必须允许这条路径，否则会永久卡死。
+            if (!sessionLost && nextCooldownMs > ApplicationHookConstants.RELOGIN_COOLDOWN_MS) {
+                record(TAG, "风控恢复：非会话失效且已进入长退避，跳过重启目标应用")
                 return@scheduleLongDelay
             }
-            forceRestartTargetApp()
+            forceRestartTargetApp(forceForeground = sessionLost)
         }
     }
 
@@ -346,14 +366,18 @@ internal object ApplicationResumeCoordinator {
      * [LOCAL FEATURE] 保持原来的前后台位置：
      * - 原本在前台：拉起登录 Activity，用户回到刚才的界面；
      * - 原本在后台：只启动宿主服务重建进程，不启动 Activity，避免把用户从其它应用抢走。
+     *
+     * @param forceForeground 会话失效（2000/登录超时）时必须回到前台：
+     *   后台重建出的进程拿不到登录握手，之后所有 RPC 仍会返回 2000。
      */
-    private fun forceRestartTargetApp() {
+    private fun forceRestartTargetApp(forceForeground: Boolean = false) {
         val context = ApplicationHook.appContext ?: return
         // 优先用进入离线时记录的位置：重载会清空前台标志，那时已无从判断。
         // 只有快照过期或被用户重新带回前台时，才退回当前状态。
         val restoreForeground =
-            consumeTargetAppForegroundSnapshot()
-                ?: runCatching { isHostAppForeground() }.getOrDefault(false)
+            forceForeground ||
+                (consumeTargetAppForegroundSnapshot()
+                    ?: runCatching { isHostAppForeground() }.getOrDefault(false))
         record(TAG, "风控恢复：重载未能拉起任务，重启目标应用（原前台=$restoreForeground）")
         updateRunningStatus(if (restoreForeground) "风控恢复：重启目标应用" else "风控恢复：后台重建目标应用")
         GlobalThreadPools.execute {

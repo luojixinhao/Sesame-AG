@@ -54,46 +54,46 @@
 
 ### 1. 基础 `BaseModel`（配置容器）
 
+配置 v3 起，BaseModel 按「常用 / 高级 / 已移除」三层展示：
+
+**常用（简单模式，8 个 + 总开关）**
+
 | 小项 | 名称 | 类型 | 默认 |
 | --- | --- | --- | --- |
 | `enable` | 启用模块 | G | 开 |
-| `stayAwake` | 保持唤醒 | B | 开 |
-| `manualTriggerAutoSchedule` | 手动触发目标应用运行 | B | 关 |
 | `checkInterval` | 执行间隔(分钟) | P | 50 |
-| `offlineCooldown` | 离线冷却(分钟,0=随间隔) | P | 0 |
-| `riskItemSuspendEnabled` | 风控项自动屏蔽 | B | 开 |
-| `taskExecutionRounds` | 任务执行轮数 | P | 1 |
-| `taskMaxConcurrency` | 任务并发数 | P | 1 |
-| `taskOrderMode` | 模块执行顺序 | P | 默认排序 |
-| `taskOrderPriority` | 模块顺序 | P | — |
-| `taskTimeout` | 连续无活动超时(分钟) | P | 10 |
-| `modelSleepTime` | 模块休眠时间 | P | 关 |
 | `execAtTimeList` | 定时执行 | P | -1 |
-| `wakenAtTimeList` | 定时唤醒 | P | -1 |
-| `allowPersistentForegroundLaunch` | 允许前台拉起 | B | 关 |
-| `bootLaunchTargetApp` | 开机自动拉起 | B | 开 |
-| `onceDailyActionShortCircuit` | 每日单次当天跳过 | B | 开 |
 | `energyTime` | 只收能量时间 | P | -1 |
-| `timedTaskModel` | 辅助等待模式 | P | 系统计时 |
-| `timeoutRestart` | 超时重启 | B | 关 |
-| `waitWhenException` | 异常等待时间(分钟) | P | 60 |
-| `exceptionPauseThreshold` | 连续失败挂起阈值 | P | 3 |
+| `modelSleepTime` | 模块休眠时间 | P | -1 |
+| `riskMode` | 风险模式 | C | 均衡 |
+| `dailyDeadline` | 日结时间（次日结算上一天） | T | 00:10 |
+| `bootLaunchTargetApp` | 开机自动拉起 | B | 开 |
 | `errNotify` | 异常通知 | B | 关 |
-| `setMaxErrorCount` | 异常次数阈值 | P | 8 |
-| `customRpcScheduleEnable` | 自定义RPC定时执行 | B | 关 |
-| `debugMode` | 开启RPC抓包 | B | 关 |
-| `externalConfigWatchEnabled` | 外部配置自动载入 | B | 开 |
-| `logTotalSizeCapMb` | 日志容量上限(MB) | P | 256 |
-| `sendHookData` | Hook数据转发 | B | 关 |
-| `sendHookDataUrl` | 转发地址 | P | — |
-| `batteryPerm` | 检查电池优化豁免 | B | 关 |
-| `recordLog` | 记录record日志 | B | 开 |
-| `runtimeLog` | 记录runtime日志 | B | 关 |
-| `showToast` | 气泡提示 | B | 关 |
-| `enableOnGoing` | 通知不可左滑 | B | 关 |
-| `languageSimplifiedChinese` | 只显示中文 | B | 关 |
-| `toastPerfix` | 气泡前缀 | P | — |
+
+**高级（默认折叠）**
+
+| 小项 | 名称 | 类型 | 默认 |
+| --- | --- | --- | --- |
+| `stayAwake` | 保持唤醒 | B | 开 |
+| `taskTimeout` | 连续无活动超时(分钟) | P | 10 |
+| `taskMaxConcurrency` | 任务并发数（riskMode 的手动覆盖） | P | 1 |
+| （无手动排序） | 执行顺序由 DailyPlan 决定 | — | — |
+| `allowPersistentForegroundLaunch` | 允许前台拉起 | B | 关 |
 | `defaultCityCode` | 默认城市代码 | P | — |
+
+**已移除 / 合并（旧配置仅迁移一次）**
+
+`manualTriggerAutoSchedule`、`offlineCooldown`、`riskItemSuspendEnabled`、`taskExecutionRounds`、`taskOrderMode`、`taskOrderPriority`、`timedTaskModel`、`timeoutRestart`、`waitWhenException`、`exceptionPauseThreshold`、`setMaxErrorCount`、`onceDailyActionShortCircuit`、`showToast`、`toastPerfix`、`languageSimplifiedChinese`、`enableOnGoing`、`batteryPerm`。
+
+这些字段由 `riskMode`、`dailyDeadline` 和开发者分区统一承接；删除前的旧值由 `ConfigFieldPolicy.REMOVED_BASE_FIELDS` 提供迁移默认值。
+
+**v3 preferences（无独立分组）**
+
+`wakenAtTimeList`、`bootLaunchTargetApp`、`errNotify` 在 v3 里没有独立的 `schedule/advanced/developer` 位置，统一放在 `preferences` 段，避免保存 v3 时丢值。
+
+**开发者分区（`developer`）**
+
+`debugMode`、`recordLog`、`runtimeLog`、`logTotalSizeCapMb`、`sendHookData`、`sendHookDataUrl`、`customRpcScheduleEnable`、`externalConfigWatchEnabled`。运行时仍写回 `modelFieldsMap`，但配置只从该分区维护，不出现在常用区。
 
 > 已移除 `riskSuspendedItems`：屏蔽清单是运行时状态，见第三节。
 
@@ -460,12 +460,15 @@
 | --- | --- | --- |
 | 内部配置 | `config/<账号>/config_v2.json` | `config/<账号>/lxself-config.json` |
 | 内部状态 | `config/<账号>/status.json` | `config/<账号>/lxself-state.json` |
+| 每日计划 | — | `config/<账号>/lxself-plan.json`（schemaVersion=1） |
 | 业务指标 | `config/runtime-metrics.json` | `config/<账号>/lxself-metrics.json` |
 | 外部配置镜像 | `Download/sesame-AG/status/config-<账号>.json` | `Download/sesame-AG/status/lxself-config-<账号>.json` |
 | 状态导出 | `Download/sesame-AG/status/status-<账号>.json` | `Download/sesame-AG/status/lxself-status-<账号>.json` |
 
 首次升级时：如果只有老配置文件，会自动复制一份到 `lxself-config.json`，**老文件保留不动**，可以随时回退旧版本。
 外部配置与状态导出也都做了「读新名、缺失回退老名」，旧文件会在下次写入后自动清理。
+
+状态文件顶层 `schemaVersion` 当前为 **3**；旧文件缺失新字段时使用默认值，下次写入自动升级。
 
 每个小项记录：
 
@@ -477,26 +480,45 @@
 | `blockDays` | 服务端声明天数（0 = 走退避） |
 | `blockedSource` | 触发来源（RPC / 调用栈） |
 | `pausedUntilMs` / `pauseReason` | 暂停窗口（频控、预算耗尽） |
-| `runCount` / `failCount` / `riskCount` | 累计计数 |
+| `sessionEpoch` | 产生该状态时的账号会话档位；换会话后旧 PENDING/FAILED 会重置 |
+| `nextEligibleAtMs` | 下一次允许尝试的时间（0 = 无额外等待） |
+| `completionKind` | `MUST_DONE` / `SHOULD_DO` / `BEST_EFFORT` / `WINDOWED` |
+| `checkpoint` | 多步骤流程断点（JSON 字符串，由业务层解释） |
+| `runCount` / `failCount` / `riskCount` | lifetime 累计计数（仅历史诊断，面板主指标已改为“近期/近3天”） |
+| `failCountYesterday` / `failCountDayBefore` | 昨天 / 前天的失败次数，跨天时从 `today.failCount` 依次迁移；面板“近3天失败” = 今日 + 昨天 + 前天 |
+| `lateRunCounts` / `lateRiskCounts` | 当日 12:00-24:00 的每小时执行/风控次数（下标 = hour-12） |
+| `previousLateRunCounts` / `previousLateRiskCounts` | 前一天 12:00-24:00 的每小时执行/风控次数；“近期”从这里按时间加权 |
 | `lastRunAtMs` / `lastDoneAtMs` | 最后执行 / 完成时间 |
 | `lastDurationMs` | 最后耗时 |
 | `intervalMs` | 当前间隔基线（0 = 由波次决定） |
 | `dependsOn` | 依赖项 |
-| `today` | `dayKey` + 当日 `runCount/failCount/riskCount`（跨天清零） |
+| `today` | `dayKey` + 当日 `attemptCount/runCount/failCount/riskCount`（跨天清零） |
 | `errors` | 最近 **3** 条异常 / 风控记录 |
 
 ## 四、风控等级与处理
 
+码表已统一到 `core/guard/ErrorPolicy.kt`：`RiskSignal` / `RpcOfflineRisk` / `ResChecker` / `AriverRpcBridge` 只消费判定结果，不再各自维护码集合。
+
 | 等级 | 识别示例 | 处理 | 时长 | 改配置 |
 | --- | --- | --- | --- | --- |
 | `PUNISH` | `USER_HAS_BEEN_PUNISHED`、暂时无法使用 | 屏蔽命中**小项** | 解析“N 天/小时/分钟后” | 否 |
-| `VERIFY` | `1009`、滑块/验证码 | 全局离线 + 屏蔽命中项 | 离线冷却 | 否 |
-| `HARD_BLOCK` | 访问受限/被拒绝 | 全局离线 | 离线冷却 | 否 |
-| `FREQUENCY` | 手速太快/频繁/系统繁忙 | 仅小项退避 | 2→10→30 分钟 | 否 |
-| `DAILY_LIMIT` | 上限/资格不足/兑完 | 小项当日完成 | 到次日 | 否 |
-| `OFFLINE` | `I07`/`2000`/登录超时 | 全局离线 | 离线冷却 | 否 |
+| `VERIFY` | `1009`、滑块/验证码 | 屏蔽命中**小项**并提醒 | 5→10→20→40→60 分钟 | 否 |
+| `HARD_BLOCK` | 访问受限/被拒绝 | 屏蔽命中**小项** | 5→10→20→40→60 分钟 | 否 |
+| `RATE_LIMIT` | 手速太快、`USER_FREQUENTLY_LOCK`、`OP_REPEAT_CHECK` | 仅小项暂停 | 2→10→30 分钟 | 否 |
+| `TRANSIENT` | `3000`、`SYSTEM_BUSY`、网络错误 | 短退避重试 | 1 秒起，按 RPC 退避 | 否 |
+| `DAILY_LIMIT` / `TERMINAL_DONE` | 上限/资格不足/已领取/已完成 | 小项当日完成 | 到次日 | 否 |
+| `SESSION_LOST` | `2000 + 登录超时`、`I07 + 源错误` | 单大项退避 + 重登；5 分钟内多个大项命中才全局离线 | 5→60 分钟 / 离线冷却 | 否 |
+| `LOCAL_IO` / `OFFLINE_ECHO` / `DAILY_CIRCUIT_STOP` | 本地网络包装、离线回声、每日熔断 | 不构成新会话证据 | — | 否 |
 
-无“N 天后”文案的惩罚按退避阶梯：1h → 2h → 4h → 8h → 24h；时长夹在 1 分钟 ~ 30 天。
+无“N 天后”文案的惩罚按退避阶梯：5→10→20→40→60 分钟；时长夹在 1 分钟 ~ 30 天。`1009` 不再作为任务层 `RETRYABLE_RPC`，统一走 `VERIFY`。
+
+退避阶梯读取的是 **近期风控**，不是 lifetime `riskCount`：今日风控次数 + 前一天最后 `(12 - 当前小时)` 小时的加权次数。00:00 含前一天 12:00-24:00（12 小时），05:30 含前一天 17:30-24:00（6.5 小时，按小时桶加权后四舍五入），12:00 后前一天部分归零。lifetime `riskCount` 只用于历史展示。
+
+### 全局 RPC 限速与方法熔断
+
+- 全局同一时刻只发一个 RPC，默认请求间隔 200ms；各业务自己的 `intervalLimit` 继续生效。
+- 同一方法连续 3 次瞬时/风控失败后熔断 5→10→20→30 分钟；成功一次清零。
+- 熔断期间该 RPC 返回本地兜底响应（`I07 + RPC 熔断中，请稍后再试`），不进入风控证据、不触发重登。
 
 ## 五、实测结论（10.31.30.8 / MI 8 / Android 16 / 支付宝 12.12.60.8100）
 
@@ -504,7 +526,7 @@
 
 | 项目 | 实测结果 |
 | --- | --- |
-| 版本 | `0.3.0`（`gradle.properties` 的 `appVersion`；debug 包版本名为 `0.3.0-debug`） |
+| 版本 | `0.4.0`（`gradle.properties` 的 `appVersion`；debug 包版本名为 `0.4.0-debug`） |
 | 配置迁移 | 首次启动从 `config_v2.json` 复制出 `lxself-config.json`，老文件保留可回退 |
 | 大项统计 | 16 个大项、208 条小项记录全部落盘，跨轮 `runCount` 正确累加 |
 | 业务型小项 | 引入 `BUSINESS` 后森林由 34 项提升到 54 项、运动由 24 提升到 30，双击卡/保护罩/浇水列表等全部可见 |
@@ -514,7 +536,7 @@
 | 单审批量限制 | 真实注入 `USER_HAS_BEEN_PUNISHED` 后：仅屏蔽 `AntCooperate/cooperateWater` 5 天，面板顶部出现红色告警条 + 整模块建议，配置零改动 |
 | 大项级屏蔽 | 注入 `AntOrchard/*` 后，该大项整轮不执行，其余 16 个模块照常 |
 | 限速 | 改为“等够了再发”，连续两轮全部模块「成功 1 / 失败 0」 |
-| 协议门禁 | debug 包的 `VERSION_NAME` 带 `-debug` 后缀（如 `0.3.0-debug`），配置里 `legalAcceptedAppVersion` 必须与之一致，否则任务完全不执行 |
+| 协议门禁 | debug 包的 `VERSION_NAME` 带 `-debug` 后缀（如 `0.4.0-debug`），配置里 `legalAcceptedAppVersion` 必须与之一致，否则任务完全不执行 |
 
 ### 排查提示
 
@@ -585,8 +607,13 @@
 
 ### 状态文件的跨天滚动
 
-`ItemStateStore` 跨天只清当日计数（`today`），累计 `runCount`/`failCount`、
-`lastRunAtMs`、间隔基线与屏蔽/暂停窗口都保留。
+`ItemStateStore` 跨天只清当日计数（`today`）；`runCount`/`failCount` 作为 lifetime 历史保留，
+`lastRunAtMs`、间隔基线与屏蔽/暂停窗口也保留。**面板上的“近期”不是 lifetime 累计**：
+当天 12:00 后的每小时次数记录在 `lateRunCounts`/`lateRiskCounts`，跨天时迁移到
+`previousLateRunCounts`/`previousLateRiskCounts`，再按“今日 + 前一天最后 (12 - 当前小时) 小时”
+加权求和，12:00 后自然只剩今日。这样跨天不会瞬间归零，也不会无限增长。
+**“近3天失败”** 按自然日滚动：跨天时 `failCountYesterday = 昨天的 today.failCount`、
+`failCountDayBefore = 昨天的 failCountYesterday`，面板求和今日 + 昨天 + 前天；中间停跑多天则清零重来。
 早期实现会连 `items` 一起清空，导致每天第一次写入后所有小项都变回 PENDING，
 面板显示成“全部任务未完成”、累计次数归零。
 

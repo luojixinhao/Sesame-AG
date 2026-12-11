@@ -118,8 +118,10 @@ android {
 
     testOptions {
         unitTests.all {
-            it.enabled = false
+            it.enabled = true
         }
+        // 纯 JVM 单测不依赖 Android 运行时；遇到 android.* 默认返回零值，避免 “not mocked”。
+        unitTests.isReturnDefaultValues = true
     }
     buildFeatures {
         buildConfig = true
@@ -240,4 +242,6 @@ dependencies {
     implementation(libs.jackson.core)
     implementation(libs.jackson.databind)
     implementation(libs.jackson.annotations)
+
+    testImplementation(libs.junit)
 }

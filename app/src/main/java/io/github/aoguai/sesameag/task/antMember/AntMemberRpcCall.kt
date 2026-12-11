@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antMember
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.ApplicationHook
 import io.github.aoguai.sesameag.hook.RequestManager
@@ -207,11 +208,17 @@ object AntMemberRpcCall {
         runCatching {
             val root = JSONObject(response)
             val data = root.optJSONObject("data") ?: root
-            RuntimeMetrics.updateMerchantPoint(
+            val balance =
                 findLongValue(
                     data,
                     listOf("pointBalance", "merchantPoint", "mrchPoint", "creditAmount", "point", "score", "integral"),
-                ),
+                )
+            RuntimeMetrics.updateMerchantPoint(balance)
+            MetricStore.observeDailyDelta(
+                balanceKey = MetricStore.Keys.MEMBER_MERCHANT_POINT,
+                baselineKey = MetricStore.Keys.MEMBER_MERCHANT_POINT_DAY_START,
+                deltaKey = MetricStore.Keys.MEMBER_MERCHANT_POINT_TODAY,
+                value = balance,
             )
         }
         return response
@@ -1382,6 +1389,12 @@ object AntMemberRpcCall {
                     else -> null
                 }
             RuntimeMetrics.updateMemberPoint(balance)
+            MetricStore.observeDailyDelta(
+                balanceKey = MetricStore.Keys.MEMBER_POINT,
+                baselineKey = MetricStore.Keys.MEMBER_POINT_DAY_START,
+                deltaKey = MetricStore.Keys.MEMBER_POINT_TODAY,
+                value = balance,
+            )
         }
         return response
     }

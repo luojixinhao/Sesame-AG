@@ -221,6 +221,24 @@ abstract class ModelTask : Model() {
         runtimeInfo.put(RuntimeInfo.RuntimeInfoKey.TaskPauseMap, jo.toString())
     }
 
+    /** [LOCAL FEATURE] 当前大项的状态键；多步骤流程用它保存检查点。 */
+    protected fun modelStateKey(): io.github.aoguai.sesameag.core.catalog.ItemKey =
+        io.github.aoguai.sesameag.core.catalog.ItemKey.model(this@ModelTask.javaClass.simpleName)
+
+    /** 保存多步骤流程检查点（进程重启/离线恢复后由业务层读取）。 */
+    protected fun saveCheckpoint(checkpoint: String) {
+        io.github.aoguai.sesameag.core.state.ItemStateStore.setCheckpoint(modelStateKey(), checkpoint)
+    }
+
+    /** 读取检查点；空串表示没有可续接的步骤。 */
+    protected fun loadCheckpoint(): String =
+        io.github.aoguai.sesameag.core.state.ItemStateStore.recordOf(modelStateKey())?.checkpoint.orEmpty()
+
+    /** 清除检查点。 */
+    protected fun clearCheckpoint() {
+        io.github.aoguai.sesameag.core.state.ItemStateStore.clearCheckpoint(modelStateKey())
+    }
+
     /** 连续执行失败达到阈值后自动挂起本任务，避免反复异常空转 */
     private fun onTaskRunFailure() {
         val name = getName() ?: return

@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.core.guard
 
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.catalog.ItemTier
 import io.github.aoguai.sesameag.core.state.ItemStateStore
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
@@ -42,6 +43,7 @@ object ItemRecorder {
         // [LOCAL FEATURE] 一次大项执行共用一个令牌，小项计数才能按「执行轮数」而非
         // 「轮数 × 启用小项数」累加（真机曾出现单日 8668 次，实际只有百来轮）。
         val token = "${modelCode}#${System.currentTimeMillis()}#${System.nanoTime()}"
+        val now = System.currentTimeMillis()
 
         major.items.forEach { item ->
             if (!item.isSwitch) return@forEach
@@ -57,12 +59,12 @@ object ItemRecorder {
                 else -> false
             }
             if (!enabled) return@forEach
-            // 屏蔽/暂停中的小项不计入“本次执行”，但状态保持。
-            if (ItemStateStore.recordOf(item.key)?.let { state ->
-                    state.blockedUntilMs > System.currentTimeMillis() ||
-                        state.pausedUntilMs > System.currentTimeMillis()
-                } == true
-            ) {
+            val state = ItemStateStore.recordOf(item.key)
+            // 屏蔽/暂停/未到重试时间的小项不计入“本次执行”，但状态保持。
+            if (state?.isHolding(now) == true) return@forEach
+            // 当日尝试次数用尽：标记 SKIPPED，不再占用本轮。
+            if (state != null && state.attemptsExhausted(item.policy.maxDailyRuns)) {
+                ItemStateStore.skip(item.key)
                 return@forEach
             }
             // [LOCAL FEATURE] 每日一次性小项今日已完成就不再登记。
@@ -76,8 +78,11 @@ object ItemRecorder {
     }
 
     /** 每日一次性小项今日是否已完成。 */
-    private fun doneTodayOnceDaily(key: ItemKey): Boolean =
-        ItemCatalog.item(key)?.policy?.onceDaily == true && ItemStateStore.isDoneToday(key)
+    private fun doneTodayOnceDaily(key: ItemKey): Boolean {
+        val policy = ItemCatalog.item(key)?.policy ?: return false
+        val onceDaily = policy.onceDaily || policy.tier == ItemTier.ONCE_DAILY
+        return onceDaily && ItemStateStore.isDoneToday(key)
+    }
 
     /**
      * 大项结束时收尾。
@@ -100,6 +105,7 @@ object ItemRecorder {
             // （真机 12-09：森林 07:22 完成，07:27 那一轮取消结算后 53 项变回「失败」。）
             if (doneTodayOnceDaily(key)) return@forEach
             ItemStateStore.onRunEnd(key, success, perItem, runToken = run.token)
+            if (success) ItemStateStore.clearCheckpoint(key)
         }
     }
 

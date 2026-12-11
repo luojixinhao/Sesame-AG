@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.hook.rpc.bridge
 
+import io.github.aoguai.sesameag.core.config.RiskModeRuntime
 import io.github.aoguai.sesameag.data.General
 import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.RpcFallbackJsonFactory
@@ -171,13 +172,29 @@ class AriverRpcBridge : RpcBridge {
         errorMessage: String,
     ): Boolean = RpcOfflineRisk.isOfflineRisk(errorCode, errorMessage)
 
+    /**
+     * 瞬时错误的最大尝试次数，由当前风险模式决定。
+     *
+     * `requested` 是业务侧声明的尝试次数，风险模式只能收紧、不能放宽。
+     */
+    private fun transientAttemptLimit(requested: Int): Int =
+        minOf(requested.coerceAtLeast(1), 1 + RiskModeRuntime.profile().transientRetries)
+
     private fun isRetryableRpcError(
         errorCode: String,
         errorMessage: String,
-    ): Boolean =
-        errorMark.contains(errorCode) ||
-            errorStringMark.contains(errorMessage) ||
+    ): Boolean {
+        if (errorMark.contains(errorCode) || errorStringMark.contains(errorMessage)) return true
+        val decision = io.github.aoguai.sesameag.core.guard.ErrorPolicy.classify(
+            errorCode,
+            errorMessage,
+            io.github.aoguai.sesameag.core.guard.ErrorContext(
+                origin = io.github.aoguai.sesameag.core.guard.ErrorOrigin.HOST_RPC,
+            ),
+        )
+        return decision.retryable ||
             retryableErrorMessageKeywords.any { keyword -> errorMessage.contains(keyword, ignoreCase = true) }
+    }
 
     private fun buildOfflineDetail(
         methodName: String?,
@@ -212,7 +229,15 @@ class AriverRpcBridge : RpcBridge {
      *
      * @return 命中的屏蔽小项；未命中或无法精确到小项时返回 null（交给大项级检查）。
      */
-    private fun resolveBlockedItem(requestMethod: String?): io.github.aoguai.sesameag.core.catalog.ItemKey? {
+    private fun resolveBlockedItem(
+        requestMethod: String?,
+        attribution: io.github.aoguai.sesameag.core.catalog.ItemKey? = null,
+    ): io.github.aoguai.sesameag.core.catalog.ItemKey? {
+        // [LOCAL FEATURE] 优先用请求发起时捕获的归因：共享接口在分发阶段
+        // 已经无法从方法名区分是哪个功能发起的。
+        attribution
+            ?.takeUnless { it.isModelLevel }
+            ?.let { return it.takeIf { io.github.aoguai.sesameag.core.guard.RiskGovernor.isHolding(it) } }
         val context = io.github.aoguai.sesameag.core.guard.ItemContext.current()
         // 显式上下文已精确到小项时直接用，避免再猜。
         if (context != null && !context.isModelLevel) {
@@ -252,6 +277,8 @@ class AriverRpcBridge : RpcBridge {
                 source = methodName ?: "rpc",
                 code = code,
                 message = message,
+                // [LOCAL FEATURE] 带请求发起时的归因，共享接口也能落到具体小项。
+                attribution = rpcEntity.attributionKey,
             )
         }.onFailure { Log.printStackTrace(TAG, "风控分级失败", it) }.getOrNull()
         val needsGlobalOffline = verdict?.needsGlobalOffline == true
@@ -491,6 +518,16 @@ class AriverRpcBridge : RpcBridge {
                     }
                     val parsedRequest = localParseObjectMethod.invoke(null, rpcEntity.rpcFullRequestData)
                     val sent = RpcIntervalLimit.dispatch(requestMethod) {
+                    if (RpcIntervalLimit.isCircuitOpen(requestMethod)) {
+                        captureNote = "blocked_by_circuit"
+                        val remainingSeconds = RpcIntervalLimit.circuitRemainingMs(requestMethod) / 1000L
+                        rpcEntity.setResponseObject(
+                            null,
+                            RpcFallbackJsonFactory.build("RPC 熔断中(剩余${remainingSeconds}s)", requestMethod),
+                        )
+                        rpcEntity.setError()
+                        return@dispatch false
+                    }
                     if (!RpcDailyCircuit.isSameSession(identity)) {
                         rpcEntity.settingsRefresh?.failed = true
                         return@dispatch false
@@ -510,7 +547,7 @@ class AriverRpcBridge : RpcBridge {
                     // 同模块的其它功能与其它大项照常请求。
                     // 归因优先用显式上下文，其次按本次 RPC 方法名反查；
                     // 只有确实定位到具体小项时才拦截，大项级交由 ModelTask.check() 整项跳过。
-                    val blockedItem = resolveBlockedItem(requestMethod)
+                    val blockedItem = resolveBlockedItem(requestMethod, rpcEntity.attributionKey)
                     if (blockedItem != null) {
                         captureNote = "blocked_by_item_risk:$blockedItem"
                         rpcEntity.settingsRefresh?.failed = true
@@ -650,10 +687,17 @@ class AriverRpcBridge : RpcBridge {
                     )
                     true
                     }
-                    if (!sent) return if (captureNote == "blocked_by_daily_risk_stop") rpcEntity else null
+                    if (!sent) {
+                        return if (captureNote == "blocked_by_daily_risk_stop" || captureNote == "blocked_by_circuit") {
+                            rpcEntity
+                        } else {
+                            null
+                        }
+                    }
 
                     if (!rpcEntity.hasResult) {
                         rpcEntity.settingsRefresh?.failed = true
+                        RpcIntervalLimit.recordFailure(requestMethod)
                         logNullResponse(rpcEntity, "无响应结果", count)
                         if (count < normalizedTryCount) {
                             // RPC 未返回结果时采用公共指数退避，避免无响应情况下立即连发。
@@ -671,6 +715,7 @@ class AriverRpcBridge : RpcBridge {
                     rpcEntity.settingsRefresh?.observeResponse(rawResponse)
                     if (RpcOfflineRisk.isHardBlocked(rawResponse)) {
                         hardBlocked = true
+                        RpcIntervalLimit.recordFailure(requestMethod)
                         RpcDailyCircuit.markBlockedToday(identity, requestMethod)
                         rpcEntity.setError()
                         val code = RpcOfflineRisk.extractCode(rawResponse)
@@ -701,6 +746,7 @@ class AriverRpcBridge : RpcBridge {
                     }
                     if (businessResult != null && rawResponse.opt("success") == false) {
                         maxErrorCount.set(0)
+                        RpcIntervalLimit.recordSuccess(requestMethod)
                         rpcEntity.setError()
                         Log.error(
                             TAG,
@@ -715,6 +761,7 @@ class AriverRpcBridge : RpcBridge {
                     val explicitFailure = rawResponse.opt("success") == false || rawResponse.opt("isSuccess") == false
                     if (!rpcEntity.hasError && !(explicitRetryable != null && explicitFailure)) {
                         maxErrorCount.set(0)
+                        RpcIntervalLimit.recordSuccess(requestMethod)
                         captureSucceeded = true
                         return rpcEntity
                     }
@@ -729,6 +776,7 @@ class AriverRpcBridge : RpcBridge {
                         val methodName = rpcEntity.requestMethod
 
                         if (isAuthLikeError(errorCode, errorMessage)) {
+                            RpcIntervalLimit.recordFailure(methodName.orEmpty())
                             return handleAuthLikeError(
                                 rpcEntity = rpcEntity,
                                 methodName = methodName,
@@ -740,28 +788,19 @@ class AriverRpcBridge : RpcBridge {
                             )
                         }
 
-                        if (errorCode == "2000" && errorMessage.contains("登录超时")) {
-                            return handleAuthLikeError(
-                                rpcEntity = rpcEntity,
-                                methodName = methodName,
-                                code = errorCode,
-                                message = errorMessage,
-                                reason = "登录超时: $errorCode/$errorMessage",
-                                count = count,
-                            )
-                        }
-
                         if (explicitRetryable != null) {
                             rpcEntity.setError()
+                            if (explicitRetryable) RpcIntervalLimit.recordFailure(methodName.orEmpty())
                             Log.error(TAG, "RPC业务失败 method=$methodName retryable=$explicitRetryable raw=$response")
-                            if (explicitRetryable && count < normalizedTryCount) {
-                                // 仅在响应明确允许重试且次数未耗尽时退避，给可恢复的业务失败留出恢复窗口。
+                            if (explicitRetryable && count < transientAttemptLimit(normalizedTryCount)) {
+                                // 仅在响应明确允许重试且风险模式允许的重试次数未耗尽时退避。
                                 CoroutineUtils.sleepCompat(computeRetryDelayMs(retryInterval, count))
                                 continue@requestLoop
                             }
                             return rpcEntity
                         }
                         if (isRetryableRpcError(errorCode, errorMessage)) {
+                            RpcIntervalLimit.recordFailure(methodName.orEmpty())
                             val currentErrorCount = maxErrorCount.incrementAndGet()
                             if (!io.github.aoguai.sesameag.hook.ApplicationHookConstants.offline) {
                                 var enteredOffline = false
@@ -798,7 +837,7 @@ class AriverRpcBridge : RpcBridge {
                             }
 
                             logNullResponse(rpcEntity, "网络错误: $errorCode/$errorMessage", count)
-                            if (count < normalizedTryCount) {
+                            if (count < transientAttemptLimit(normalizedTryCount)) {
                                 // 网络类错误采用公共退避，避免故障期间连续重发请求。
                                 CoroutineUtils.sleepCompat(computeRetryDelayMs(retryInterval, count))
                                 continue@requestLoop

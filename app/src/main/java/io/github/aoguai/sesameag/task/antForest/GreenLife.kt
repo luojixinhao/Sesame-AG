@@ -145,7 +145,7 @@ object GreenLife {
                 if (!isSuccessResponse(response)) {
                     val failure = extractMarketFailure(response)
                     return TaskFlowActionResult.failure(
-                        if (failure.code == "1009") TaskRpcFailureType.BUSINESS_LIMIT else TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                        TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                         code = failure.code, message = failure.message, raw = response.toString(),
                         rpc = "AntForestRpcCall.finishCurrentMarketTask",
                     )

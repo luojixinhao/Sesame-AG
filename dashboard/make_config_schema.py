@@ -265,6 +265,9 @@ def pick_options(arg: str, local_text: str, all_sources: dict[str, str]) -> list
         return None
 
     parts = arg.split(".")
+    # `Owner.CONSTANT.field` 是值引用，不是选项数组；继续按枚举兜底会得到常量名。
+    if len(parts) > 2:
+        return None
     field_name = parts[-1]
     owner = parts[0] if len(parts) > 1 else None
 

@@ -212,16 +212,25 @@ object ItemCatalog {
         return null
     }
 
-    /** 由调用栈整体反查：逐帧尝试，取首次命中。 */
+    /**
+     * 由调用栈整体反查：优先返回离调用点最近的小项级匹配。
+     *
+     * [LOCAL FEATURE] 不能取「首次命中」就返回：业务 RPC 类（如 `AntForestRpcCall`）
+     * 会先命中大项别名，若直接返回就永远到不了后面的业务方法帧（如 `collectEnergy`），
+     * 共享接口在请求发起处仍然只能定位到大项。这里先记住大项级兜底，继续往下找小项。
+     */
     @JvmStatic
     fun matchByStack(stackTrace: Array<StackTraceElement>): ItemKey? {
+        var modelFallback: ItemKey? = null
         for (frame in stackTrace) {
             val className = frame.className
             if (!className.startsWith(PACKAGE_PREFIX)) continue
             if (className.contains("ItemCatalog") || className.contains("RiskGovernor")) continue
-            matchByToken("$className.${frame.methodName}")?.let { return it }
+            val matched = matchByToken("$className.${frame.methodName}") ?: continue
+            if (!matched.isModelLevel) return matched
+            if (modelFallback == null) modelFallback = matched
         }
-        return null
+        return modelFallback
     }
 
     /** 由大项类名 + 字段代码构造键；字段未知时返回大项级。 */

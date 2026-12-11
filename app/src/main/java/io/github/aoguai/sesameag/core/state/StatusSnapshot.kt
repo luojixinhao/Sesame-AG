@@ -42,6 +42,16 @@ object StatusSnapshot {
                 ?: (switchStates.maxOfOrNull { (it["runCount"] as? Long) ?: 0L } ?: 0L)
             val failCount = modelStats?.failCount?.takeIf { it > 0L }
                 ?: (switchStates.maxOfOrNull { (it["failCount"] as? Long) ?: 0L } ?: 0L)
+            // “近期”口径：今日 + 前一天最后 (12 - 当前小时) 小时；风控退避也读同一口径。
+            val recentRunCount = modelStats?.let {
+                RecentCounts.of(it.today.runCount, it.previousLateRunCounts, nowMs)
+            } ?: (switchStates.maxOfOrNull { (it["recentRunCount"] as? Long) ?: 0L } ?: 0L)
+            val recentRiskCount = switchStates.sumOf {
+                (it["recentRiskCount"] as? Long) ?: 0L
+            }
+            val recentFailCount = switchStates.sumOf {
+                (it["recentFailCount"] as? Long) ?: 0L
+            }
             // [LOCAL FEATURE] 大项级同样精简：只写面板真正用到的字段。
             val majorOut = linkedMapOf<String, Any?>(
                 "code" to major.code,
@@ -50,6 +60,9 @@ object StatusSnapshot {
                 "state" to state,
                 "runCount" to runCount,
                 "failCount" to failCount,
+                "recentRunCount" to recentRunCount,
+                "recentRiskCount" to recentRiskCount,
+                "recentFailCount" to recentFailCount,
                 "riskCount" to switchStates.sumOf { (it["riskCount"] as? Long) ?: 0L },
                 "lastRunAtMs" to maxOf(
                     modelStats?.lastRunAtMs ?: 0L,
@@ -98,7 +111,7 @@ object StatusSnapshot {
             // 而不是把一堆“未完成”当成真实状态（真机验证时发现过这个误导）。
             "hasRunData" to hasAnyRunData(records, nowMs, dayKey),
             "majors" to majors,
-            "metrics" to MetricStore.exportGroups(activeUserId),
+            "metrics" to buildMetrics(activeUserId),
             "risk" to linkedMapOf<String, Any?>(
                 "blockedCount" to blocked.size,
                 "blocked" to blocked,
@@ -120,6 +133,33 @@ object StatusSnapshot {
             ),
         )
     }
+
+    /**
+     * [LOCAL FEATURE] 导出指标分组，并派生“森林其他来源获得”。
+     *
+     * 服务端今日汇总只给总获得；能量雨/打地鼠由本机结算时各自记录，
+     * 剩余部分作为“其他来源”展示，不额外落盘。
+     */
+    private fun buildMetrics(activeUserId: String?): Map<String, Map<String, Long>> {
+        val groups = LinkedHashMap<String, Map<String, Long>>()
+        MetricStore.exportGroups(activeUserId).forEach { (group, values) ->
+            val visible = values.filterKeys { it !in INTERNAL_METRICS }
+            if (visible.isNotEmpty()) groups[group] = visible
+        }
+        val forest = LinkedHashMap(groups["forest"].orEmpty())
+        val obtained = forest["todayObtained"]
+        if (obtained != null) {
+            val other = obtained -
+                (forest["energyRainToday"] ?: 0L) -
+                (forest["whackMoleToday"] ?: 0L)
+            forest["otherObtainedToday"] = other.coerceAtLeast(0L)
+            groups["forest"] = forest
+        }
+        return groups
+    }
+
+    /** 只用于计算今日新增、不在面板展示的日初基线。 */
+    private val INTERNAL_METRICS = setOf("pointDayStart", "merchantPointDayStart")
 
     /** 是否存在任何小项执行记录（用于面板区分“没跑过”与“跑了但都未完成”）。 */
     private fun hasAnyRunData(
@@ -178,6 +218,20 @@ object StatusSnapshot {
         (record?.runCount ?: 0L).takeIf { it > 0L }?.let { out["runCount"] = it }
         (record?.failCount ?: 0L).takeIf { it > 0L }?.let { out["failCount"] = it }
         (record?.riskCount ?: 0L).takeIf { it > 0L }?.let { out["riskCount"] = it }
+        out["recentRunCount"] = RecentCounts.of(
+            record?.today?.runCount ?: 0L,
+            record?.previousLateRunCounts ?: emptyList(),
+            nowMs,
+        )
+        out["recentRiskCount"] = RecentCounts.of(
+            record?.today?.riskCount ?: 0L,
+            record?.previousLateRiskCounts ?: emptyList(),
+            nowMs,
+        )
+        out["recentFailCount"] =
+            (record?.today?.failCount ?: 0L) +
+                (record?.failCountYesterday ?: 0L) +
+                (record?.failCountDayBefore ?: 0L)
         (record?.lastRunAtMs ?: 0L).takeIf { it > 0L }?.let { out["lastRunAtMs"] = it }
         (record?.lastDoneAtMs ?: 0L).takeIf { it > 0L }?.let { out["lastDoneAtMs"] = it }
         (record?.lastDurationMs ?: 0L).takeIf { it > 0L }?.let { out["lastDurationMs"] = it }
