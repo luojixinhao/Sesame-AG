@@ -17,9 +17,21 @@ import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 object RiskItemSuspender {
     private const val TAG = "风控屏蔽"
 
-    /** 少数命名不一致的来源显式登记，优先级高于自动推断。 */
+    /**
+     * 少数命名不一致的来源显式登记，优先级高于自动推断。
+     *
+     * [LOCAL FEATURE] 只登记「来源 → 唯一小项」的确定映射：
+     * 共享查询接口（queryHomePage/enterFarm/queryPropList 等）会被多个功能复用，
+     * 不能在这里猜一个小项，否则风控会屏蔽错误的功能。
+     */
     private val explicitTargets = listOf(
         "AntMember.goldTicket.consume" to "AntMember|enableGoldTicketConsume",
+        "com.alipay.neverland.biz.rpc.queryItemList" to "AntSports|sportsEnergyExchange",
+        "com.alipay.mcaplatformunit.common.mobile.service.GreenFinanceUserInteractionQueryService.queryRankingList" to
+            "GreenFinance|greenFinancePointFriend",
+        "com.alipay.antfarm.queryExpiredAchievementsInfoV2" to "AntFarm|useDollTool",
+        "alipay.antforest.forest.h5.queryAnimalAndPiece" to "AntForestPatrol|combineAnimalPiece",
+        "alipay.antforest.forest.h5.fillUserRobFlag" to "AntForest|batchRobEnergy",
     ).sortedByDescending { it.first.length }
 
     /** RPC 方法名/包名片段 → 模型，用于风控归因；命中后优先匹配具体小项。 */

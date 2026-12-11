@@ -3157,8 +3157,6 @@ class AntOcean : ModelTask() {
                     "OP_REPEAT_CHECK",
                     "SYSTEM_BUSY",
                     "NETWORK_ERROR",
-                    "1009",
-                    "I07",
                     "USER_FREQUENTLY_LOCK",
                 ) ||
                 isOceanFailureMarkedRetryable(response) -> {

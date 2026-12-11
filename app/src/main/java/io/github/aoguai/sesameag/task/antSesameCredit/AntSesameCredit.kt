@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.task.antSesameCredit
 
 
 import android.annotation.SuppressLint
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.Status.Companion.hasFlagToday
 import io.github.aoguai.sesameag.data.Status.Companion.setFlagToday
@@ -2579,6 +2580,11 @@ class AntSesameCredit : ModelTask() {
                 }
                 store.remove(pendingKey)
                 failed = false
+                // [LOCAL FEATURE] 累加今日炼金产出，供 dashboard 展示。
+                MetricStore.add(
+                    MetricStore.Keys.SESAME_ALCHEMY_GOLD_TODAY,
+                    alData.optInt("goldNum", 0).toLong(),
+                )
                 Log.sesame("芝麻炼金[炼金已确认]#获得${alData.optInt("goldNum")}金 | 芝麻粒余额${refreshed.optLong("zmlBalance", -1L)}")
                 data = refreshed
                 levelFull = alData.optBoolean("levelFull", false) || data.optBoolean("levelFull", false)
@@ -2613,10 +2619,30 @@ class AntSesameCredit : ModelTask() {
             Log.error(TAG, "芝麻炼金⚗️[$action]失败 raw=$homeRes")
             return null
         }
-        return homeJo.optJSONObject("data") ?: run {
-            Log.error(TAG, "芝麻炼金⚗️[$action]缺少data raw=$homeRes")
-            null
-        }
+        val data =
+            homeJo.optJSONObject("data") ?: run {
+                Log.error(TAG, "芝麻炼金⚗️[$action]缺少data raw=$homeRes")
+                null
+            }
+        if (data != null) recordSesameAlchemyMetrics(data)
+        return data
+    }
+
+    /** [LOCAL FEATURE] 记录炼金首页里的进度字段；一次查询只落盘一次。 */
+    private fun recordSesameAlchemyMetrics(data: JSONObject) {
+        fun value(key: String): Long? =
+            if (data.has(key) && !data.isNull(key)) data.optLong(key) else null
+        runCatching {
+            MetricStore.putAll(
+                linkedMapOf(
+                    MetricStore.Keys.SESAME_ALCHEMY_FINISH_COUNT to value("finishAlchemyCount"),
+                    MetricStore.Keys.SESAME_ALCHEMY_GOLD_BALANCE to value("goldBalance"),
+                    MetricStore.Keys.SESAME_ALCHEMY_FREE_NUM to value("freeAlchemyNum"),
+                    MetricStore.Keys.SESAME_ALCHEMY_AVAILABLE_NUM to value("alchemyNum"),
+                    MetricStore.Keys.SESAME_ALCHEMY_COST to value("alchemyCostZml"),
+                ),
+            )
+        }.onFailure { Log.printStackTrace(TAG, "记录芝麻炼金指标失败", it) }
     }
 
     private data class SesameAlchemyWithdrawState(

@@ -25,6 +25,14 @@ class RpcEntity @JvmOverloads constructor(
     internal var requestIdentity: AccountSessionIdentity? = null
     internal var settingsRefresh: ExchangeSettingsRefreshContext? = null
 
+    /**
+     * [LOCAL FEATURE] 请求发起时捕获的小项归因。
+     *
+     * 共享查询接口（queryHomePage/enterFarm 等）在响应阶段无法从方法名反查，
+     * 必须在请求线程上先固定上下文，由桥层用于风控屏蔽与响应归因。
+     */
+    internal var attributionKey: io.github.aoguai.sesameag.core.catalog.ItemKey? = null
+
     @Volatile
     var hasResult = false
     @Volatile

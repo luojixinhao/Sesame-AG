@@ -17,6 +17,8 @@ import io.github.aoguai.sesameag.entity.OtherEntityProvider.listEcoLifeOptions
 import io.github.aoguai.sesameag.entity.OtherEntityProvider.listHealthcareOptions
 import io.github.aoguai.sesameag.entity.VitalityStore
 import io.github.aoguai.sesameag.entity.VitalityStore.Companion.getNameById
+import io.github.aoguai.sesameag.core.guard.ErrorKind
+import io.github.aoguai.sesameag.core.guard.ErrorPolicy
 import io.github.aoguai.sesameag.hook.ActiveAccountSession
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.AccountSessionIdentity
@@ -4198,25 +4200,21 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     isContinue = false
                     break
                 }
+                // 错误语义统一由 ErrorPolicy 判定：1009 是 VERIFY（屏蔽后按阶梯恢复），
+                // 3000 是瞬时失败（退避后重试），这里都不再各自维护码表。
                 val errorCode = jo.optString("error")
-                if ("1009" == errorCode) {
-                    Log.error(
-                        TAG,
-                        "module=森林 action=friendWater rpc=AntForestRpcCall.transferEnergy " +
-                            "code=1009 msg=访问被拒绝 classification=BUSINESS_LIMIT " +
-                            "decision=STOP_CURRENT_CHAIN target=${UserMap.getMaskName(userId)}"
-                    )
-                    isContinue = false
-                    break
-                } else if ("3000" == errorCode) {
-                    Log.error(
-                        TAG,
-                        "module=森林 action=friendWater rpc=AntForestRpcCall.transferEnergy " +
-                            "code=3000 msg=系统错误 classification=RETRYABLE_RPC " +
-                            "decision=RETRY_LATER target=${UserMap.getMaskName(userId)}"
-                    )
-                    isContinue = false
-                    break
+                if (errorCode.isNotBlank()) {
+                    val decision = ErrorPolicy.classify(errorCode, jo.optString("errorMessage"))
+                    if (decision.kind == ErrorKind.VERIFY || decision.kind == ErrorKind.TRANSIENT) {
+                        Log.error(
+                            TAG,
+                            "module=森林 action=friendWater rpc=AntForestRpcCall.transferEnergy " +
+                                "code=$errorCode classification=${decision.kind} " +
+                                "decision=STOP_CURRENT_CHAIN target=${UserMap.getMaskName(userId)}"
+                        )
+                        isContinue = false
+                        break
+                    }
                 }
 
                 val resultCode = jo.optString("resultCode")

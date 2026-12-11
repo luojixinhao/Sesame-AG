@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.hook
 
 import android.Manifest
 import androidx.annotation.RequiresPermission
+import io.github.aoguai.sesameag.core.guard.ItemContext
 import io.github.aoguai.sesameag.entity.RpcEntity
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
 import io.github.aoguai.sesameag.hook.rpc.bridge.RpcBridge
@@ -266,6 +267,11 @@ object RequestManager {
         check(refresh?.failed != true) { "兑换列表刷新已失败，停止后续请求" }
         rpcEntity.requestIdentity = identity
         rpcEntity.settingsRefresh = refresh
+        // [LOCAL FEATURE] 归因必须在请求线程固定：响应回调线程上已看不到业务调用栈。
+        // 同一个 RpcEntity 重试时保留首次捕获结果，避免重试线程不同导致归因漂移。
+        if (rpcEntity.attributionKey == null) {
+            rpcEntity.attributionKey = ItemContext.captureForRpc()
+        }
 
         if (!RpcDailyCircuit.isSameSession(identity) || (refresh != null && !RpcDailyCircuit.isSameSession(refresh.identity))) {
             refresh?.failed = true

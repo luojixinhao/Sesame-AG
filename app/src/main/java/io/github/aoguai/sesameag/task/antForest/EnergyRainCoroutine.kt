@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.task.antForest
 
 import android.net.Uri
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.Toast
@@ -265,6 +266,8 @@ object EnergyRainCoroutine {
                     val s = "收获能量雨🌧️[${sum}g]"
                     Toast.show(s)
                     Log.forest(s)
+                    // [LOCAL FEATURE] 记录今日能量雨获得，供 dashboard 单列展示。
+                    MetricStore.add(MetricStore.Keys.FOREST_ENERGY_RAIN_TODAY, sum.toLong())
                     randomDelay(300, 400) // 结算成功后保留能量雨的随机请求间隔，再交回外层流程
                     return EnergyRainGameExecutionResult.CONFIRMED_DONE
                 }

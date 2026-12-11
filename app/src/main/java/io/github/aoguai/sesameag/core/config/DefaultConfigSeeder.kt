@@ -47,6 +47,7 @@ object DefaultConfigSeeder {
     private val OPTIMAL_PARAMS: Map<String, Int> = mapOf(
         // 主轮询与超时
         "BaseModel/checkInterval" to 50,
+        "BaseModel/riskMode" to 1,
         "BaseModel/offlineCooldown" to 0,
         "BaseModel/taskExecutionRounds" to 1,
         "BaseModel/taskMaxConcurrency" to 1,

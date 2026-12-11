@@ -3,7 +3,9 @@ package io.github.aoguai.sesameag.core.state
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.catalog.ItemTier
 import io.github.aoguai.sesameag.storage.StoreAccess
 import io.github.aoguai.sesameag.util.Files
 import io.github.aoguai.sesameag.util.Log
@@ -25,6 +27,7 @@ object ItemStateStore {
     private const val TAG = "ItemStateStore"
     const val FILE_NAME = "lxself-state.json"
     const val BACKUP_FILE_NAME = "lxself-state.backup.json"
+    const val SCHEMA_VERSION = 3
 
     /** 状态写盘最短间隔（毫秒）；节流期间的最新快照由 [flushPending] 补齐。 */
     private const val PERSIST_MIN_INTERVAL_MS = 3_000L
@@ -35,7 +38,7 @@ object ItemStateStore {
     /** 落盘结构：小项键 → 状态。 */
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class Snapshot(
-        val schemaVersion: Int = 1,
+        val schemaVersion: Int = SCHEMA_VERSION,
         val dayKey: String = "",
         val updatedAtMs: Long = 0L,
         val items: MutableMap<String, ItemStateRecord> = LinkedHashMap(),
@@ -84,8 +87,16 @@ object ItemStateStore {
         val blockedSource: String = "",
         val pausedUntilMs: Long = 0L,
         val pauseReason: String = "",
+        val sessionEpoch: Long = 0L,
+        val nextEligibleAtMs: Long = 0L,
+        val completionKind: String = "",
+        val checkpoint: String = "",
         val runCount: Long = 0L,
         val failCount: Long = 0L,
+        /** 昨天的失败次数（跨天时从 today.failCount 迁移）。 */
+        val failCountYesterday: Long = 0L,
+        /** 前天的失败次数（跨天时从 failCountYesterday 迁移）。 */
+        val failCountDayBefore: Long = 0L,
         val riskCount: Long = 0L,
         val lastRunAtMs: Long = 0L,
         val lastDoneAtMs: Long = 0L,
@@ -93,6 +104,14 @@ object ItemStateStore {
         val intervalMs: Long = 0L,
         val dependsOn: List<String> = emptyList(),
         val today: ItemTodayCounters = ItemTodayCounters(),
+        /** 当前日 12:00-24:00 的每小时执行次数，下标 = hour - 12。 */
+        val lateRunCounts: List<Long> = RecentCounts.empty(),
+        /** 前一天 12:00-24:00 的每小时执行次数。 */
+        val previousLateRunCounts: List<Long> = RecentCounts.empty(),
+        /** 当前日 12:00-24:00 的每小时风控次数。 */
+        val lateRiskCounts: List<Long> = RecentCounts.empty(),
+        /** 前一天 12:00-24:00 的每小时风控次数。 */
+        val previousLateRiskCounts: List<Long> = RecentCounts.empty(),
         val errors: List<ItemError> = emptyList(),
         /**
          * [LOCAL FEATURE] 最近一次登记执行时使用的大项执行令牌。
@@ -136,12 +155,37 @@ object ItemStateStore {
     fun dayKey(nowMs: Long = System.currentTimeMillis()): String =
         java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(nowMs))
 
+    private fun hourOf(nowMs: Long): Int =
+        java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+            .get(java.util.Calendar.HOUR_OF_DAY)
+
+    private fun yesterdayKey(nowMs: Long): String =
+        dayKey(
+            java.util.Calendar.getInstance().apply {
+                timeInMillis = nowMs
+                add(java.util.Calendar.DAY_OF_YEAR, -1)
+            }.timeInMillis,
+        )
+
+    /** 从目录策略派生当日完成语义；目录未就绪时按 SHOULD_DO 兜底。 */
+    @JvmStatic
+    fun completionKindOf(key: ItemKey): CompletionKind {
+        val policy = runCatching { ItemCatalog.item(key)?.policy }.getOrNull()
+            ?: return CompletionKind.SHOULD_DO
+        return when {
+            policy.timeWindow != null -> CompletionKind.WINDOWED
+            policy.onceDaily || policy.tier == ItemTier.ONCE_DAILY -> CompletionKind.MUST_DONE
+            policy.tier == ItemTier.LOW -> CompletionKind.BEST_EFFORT
+            else -> CompletionKind.SHOULD_DO
+        }
+    }
+
     /** 载入缓存；与 [mutate] 共用同一把锁，避免锁顺序不一致。 */
     private fun load(owner: String): Snapshot = synchronized(stateLock) {
         if (loaded[owner] == true) {
             return@synchronized cache[owner] ?: Snapshot()
         }
-        val snapshot = runCatching {
+        val loadedSnapshot = runCatching {
             val file = stateFile(owner)
             if (!file.exists() || file.length() <= 0L) {
                 Snapshot(dayKey = dayKey())
@@ -152,10 +196,58 @@ object ItemStateStore {
             Log.printStackTrace(TAG, "读取状态文件失败，使用空状态", error)
             Snapshot(dayKey = dayKey())
         }
+        // 旧状态文件没有新字段时使用默认值；这里只升级版本号，下次 mutate 时落盘。
+        val versioned = if (loadedSnapshot.schemaVersion >= SCHEMA_VERSION) {
+            loadedSnapshot
+        } else {
+            loadedSnapshot.copy(schemaVersion = SCHEMA_VERSION)
+        }
+        // [LOCAL FEATURE] 修复旧版跨天滚动的污染：状态文件已滚到当天，
+        // 但 `state=DONE` 仍来自昨天。这里按 `lastDoneAtMs` 归位，
+        // 否则 `isDoneToday()` 与 DailyPlan 会把昨天完成的小项当成今天已完成。
+        val snapshot = normalizeStaleDayStates(versioned, dayKey())
         loaded[owner] = true
         cache[owner] = snapshot
         currentOwner = owner
         snapshot
+    }
+
+    /**
+     * 把不属于当天的 DONE/FAILED/SKIPPED 归位为 PENDING。
+     *
+     * 只处理“状态文件已经是当天、但状态本身来自更早日期”的旧数据；
+     * 仍在生效的 BLOCKED/PAUSED 保持不变。
+     */
+    private fun normalizeStaleDayStates(
+        snapshot: Snapshot,
+        today: String,
+    ): Snapshot {
+        if (snapshot.dayKey != today || snapshot.items.isEmpty()) return snapshot
+        val now = System.currentTimeMillis()
+        val normalized = LinkedHashMap<String, ItemStateRecord>(snapshot.items.size)
+        var changed = false
+        snapshot.items.forEach { (rawKey, record) ->
+            val holding = record.blockedUntilMs > now || record.pausedUntilMs > now
+            val staleDone =
+                record.state == ItemRunState.DONE.name &&
+                    (record.lastDoneAtMs <= 0L || dayKey(record.lastDoneAtMs) != today)
+            val staleRun =
+                (record.state == ItemRunState.FAILED.name || record.state == ItemRunState.SKIPPED.name) &&
+                    record.lastRunAtMs > 0L &&
+                    dayKey(record.lastRunAtMs) != today
+            if (!holding && (staleDone || staleRun)) {
+                changed = true
+                normalized[rawKey] = record.copy(
+                    state = ItemRunState.PENDING.name,
+                    nextEligibleAtMs = 0L,
+                    checkpoint = "",
+                    runToken = "",
+                )
+            } else {
+                normalized[rawKey] = record
+            }
+        }
+        return if (changed) snapshot.copy(items = normalized) else snapshot
     }
 
     private fun persist(
@@ -207,13 +299,40 @@ object ItemStateStore {
         items: Map<String, ItemStateRecord>,
         today: String,
     ): LinkedHashMap<String, ItemStateRecord> {
+        val now = System.currentTimeMillis()
+        val yesterday = yesterdayKey(now)
         val rolled = LinkedHashMap<String, ItemStateRecord>(items.size)
         items.forEach { (key, record) ->
             rolled[key] =
                 if (record.today.dayKey == today) {
                     record
                 } else {
-                    record.copy(today = ItemTodayCounters(dayKey = today))
+                    // [LOCAL FEATURE] 跨天只保留“按时间生效”的屏蔽/暂停；
+                    // DONE/FAILED/SKIPPED 是日态，必须回到 PENDING，否则
+                    // `isDoneToday()` / DailyPlan 会把昨天完成的小项当成今天已完成，
+                    // 整个大项在 RETRY/CATCH_UP 模式下直接被跳过。
+                    val holding = record.blockedUntilMs > now || record.pausedUntilMs > now
+                    // 只有上一天的数据才能进入“前期”滚动；中间停跑多天则丢弃，避免拿旧数据。
+                    val previousFromYesterday = record.today.dayKey == yesterday
+                    record.copy(
+                        state = if (holding) record.state else ItemRunState.PENDING.name,
+                        nextEligibleAtMs = if (holding) record.nextEligibleAtMs else 0L,
+                        checkpoint = if (holding) record.checkpoint else "",
+                        runToken = "",
+                        failCountYesterday =
+                            if (previousFromYesterday) record.today.failCount else 0L,
+                        failCountDayBefore =
+                            if (previousFromYesterday) record.failCountYesterday else 0L,
+                        today = ItemTodayCounters(dayKey = today),
+                        previousLateRunCounts =
+                            if (previousFromYesterday) RecentCounts.normalized(record.lateRunCounts)
+                            else RecentCounts.empty(),
+                        lateRunCounts = RecentCounts.empty(),
+                        previousLateRiskCounts =
+                            if (previousFromYesterday) RecentCounts.normalized(record.lateRiskCounts)
+                            else RecentCounts.empty(),
+                        lateRiskCounts = RecentCounts.empty(),
+                    )
                 }
         }
         return rolled
@@ -225,6 +344,7 @@ object ItemStateStore {
         today: String,
     ): Snapshot =
         loaded.copy(
+            schemaVersion = SCHEMA_VERSION,
             dayKey = today,
             items = rollToDay(loaded.items, today),
             moduleRiskHints = LinkedHashMap(loaded.moduleRiskHints),
@@ -258,7 +378,8 @@ object ItemStateStore {
         // [LOCAL FEATURE] items 必须是独立副本：跨天 copy() 后若直接改原 map，
         // 缓存里的旧对象会被同步污染；这里统一深拷贝一层，改完再整体替换。
         val snapshot = if (loadedSnapshot.dayKey == today) {
-            loadedSnapshot.copy(items = LinkedHashMap(loadedSnapshot.items),
+            loadedSnapshot.copy(schemaVersion = SCHEMA_VERSION,
+                items = LinkedHashMap(loadedSnapshot.items),
                 moduleRiskHints = LinkedHashMap(loadedSnapshot.moduleRiskHints),
                 unattributedRisks = ArrayList(loadedSnapshot.unattributedRisks))
         } else {
@@ -304,6 +425,17 @@ object ItemStateStore {
         mutate(owner) { snapshot -> snapshot.rotationStartModel = "" }
     }
 
+    /** 读快照；跨天时在内存里滚动一次，供高频只读路径使用（不主动落盘）。 */
+    private fun readSnapshot(owner: String): Snapshot {
+        val current = load(owner)
+        val today = dayKey()
+        if (current.dayKey == today) return current
+        val rolled = rollSnapshot(current, today)
+        cache[owner] = rolled
+        loaded[owner] = true
+        return rolled
+    }
+
     /**
      * 当前账号的完整快照（只读）。 */
     @JvmStatic
@@ -319,20 +451,12 @@ object ItemStateStore {
                     Files.writeAtomically(json, stateFile(owner))
                 }.onFailure { Log.printStackTrace(TAG, "读取前刷新状态失败", it) }
             }
-            load(owner).let { current ->
-                val today = dayKey()
-                // 导出前同样滚动当天计数，否则面板会显示昨天的“今日次数”；
-                // 同时清掉昨天的未归因风控，避免把旧命中当成今天的持续拒绝。
-                val rolled = if (current.dayKey == today) {
-                    current
-                } else {
-                    rollSnapshot(current, today)
-                }
-                // 已在当天滚动过 dayKey 的旧状态文件不会再走上面的分支，
-                // 这里按 atMs 再兜底剔除一次，保证升级后第一天就能干净。
-                pruneStaleUnattributed(rolled, today)
-                rolled
-            }
+            val today = dayKey()
+            val current = readSnapshot(owner)
+            // 已在当天滚动过 dayKey 的旧状态文件不会再走上面的分支，
+            // 这里按 atMs 再兜底剔除一次，保证升级后第一天就能干净。
+            pruneStaleUnattributed(current, today)
+            current
         }
     }
 
@@ -340,7 +464,8 @@ object ItemStateStore {
      * 读取单个小项状态。
      *
      * 走缓存而不触发落盘：该方法是高频调用（每个小项判定都会用），
-     * 让它 flush 会引入不必要的 IO。需要与磁盘一致的场景请用 [snapshot]。
+     * 让它 flush 会引入不必要的 IO。跨天时会在内存里滚动一次，
+     * 保证凌晨还没发生写入时也能按“近期”口径读到前一天尾段。
      */
     @JvmStatic
     fun recordOf(
@@ -349,7 +474,7 @@ object ItemStateStore {
     ): ItemState? {
         val owner = ownerKey(userId)
         return synchronized(stateLock) {
-            load(owner).items[key.toString()]?.toStateOrNull()
+            readSnapshot(owner).items[key.toString()]?.toStateOrNull()
         }
     }
 
@@ -365,8 +490,15 @@ object ItemStateStore {
             blockedSource = blockedSource,
             pausedUntilMs = pausedUntilMs,
             pauseReason = pauseReason,
+            sessionEpoch = sessionEpoch,
+            nextEligibleAtMs = nextEligibleAtMs,
+            completionKind = runCatching { CompletionKind.valueOf(completionKind) }
+                .getOrDefault(completionKindOf(parsed)),
+            checkpoint = checkpoint,
             runCount = runCount,
             failCount = failCount,
+            failCountYesterday = failCountYesterday,
+            failCountDayBefore = failCountDayBefore,
             riskCount = riskCount,
             lastRunAtMs = lastRunAtMs,
             lastDoneAtMs = lastDoneAtMs,
@@ -374,6 +506,10 @@ object ItemStateStore {
             intervalMs = intervalMs,
             dependsOn = dependsOn,
             today = today,
+            lateRunCounts = RecentCounts.normalized(lateRunCounts),
+            previousLateRunCounts = RecentCounts.normalized(previousLateRunCounts),
+            lateRiskCounts = RecentCounts.normalized(lateRiskCounts),
+            previousLateRiskCounts = RecentCounts.normalized(previousLateRiskCounts),
             errors = errors,
             runToken = runToken,
         )
@@ -395,8 +531,14 @@ object ItemStateStore {
             blockedSource = blockedSource,
             pausedUntilMs = pausedUntilMs,
             pauseReason = pauseReason,
+            sessionEpoch = sessionEpoch,
+            nextEligibleAtMs = nextEligibleAtMs,
+            completionKind = completionKind.name.ifBlank { completionKindOf(key).name },
+            checkpoint = checkpoint,
             runCount = runCount,
             failCount = failCount,
+            failCountYesterday = failCountYesterday,
+            failCountDayBefore = failCountDayBefore,
             riskCount = riskCount,
             lastRunAtMs = lastRunAtMs,
             lastDoneAtMs = lastDoneAtMs,
@@ -404,6 +546,10 @@ object ItemStateStore {
             intervalMs = intervalMs,
             dependsOn = dependsOn,
             today = todayCounters,
+            lateRunCounts = RecentCounts.normalized(lateRunCounts),
+            previousLateRunCounts = RecentCounts.normalized(previousLateRunCounts),
+            lateRiskCounts = RecentCounts.normalized(lateRiskCounts),
+            previousLateRiskCounts = RecentCounts.normalized(previousLateRiskCounts),
             errors = errors.take(ItemState.MAX_ERRORS),
             runToken = runToken,
         )
@@ -455,11 +601,20 @@ object ItemStateStore {
                 return@update state.copy(lastRunAtMs = now, state = ItemRunState.PENDING)
             }
             val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            val currentEpoch = runCatching {
+                io.github.aoguai.sesameag.hook.AccountSessionCoordinator.currentSessionEpoch()
+            }.getOrDefault(0L)
             state.copy(
                 state = ItemRunState.PENDING,
                 lastRunAtMs = now,
+                sessionEpoch = if (currentEpoch > 0L) currentEpoch else state.sessionEpoch,
+                nextEligibleAtMs = 0L,
                 runCount = state.runCount + 1,
-                today = today.copy(runCount = today.runCount + 1),
+                today = today.copy(
+                    runCount = today.runCount + 1,
+                    attemptCount = today.attemptCount + 1,
+                ),
+                lateRunCounts = RecentCounts.increment(state.lateRunCounts, hourOf(now)),
                 runToken = runToken.ifBlank { state.runToken },
             )
         }
@@ -484,15 +639,17 @@ object ItemStateStore {
                     state = ItemRunState.DONE,
                     lastDoneAtMs = now,
                     lastDurationMs = durationMs,
+                    nextEligibleAtMs = 0L,
                     today = today,
                 )
             } else if (alreadySettled) {
-                state.copy(lastDurationMs = durationMs, today = today)
+                state.copy(lastDurationMs = durationMs, nextEligibleAtMs = 0L, today = today)
             } else {
                 state.copy(
                     state = ItemRunState.FAILED,
                     failCount = state.failCount + 1,
                     lastDurationMs = durationMs,
+                    nextEligibleAtMs = 0L,
                     today = today.copy(failCount = today.failCount + 1),
                     runToken = runToken.ifBlank { state.runToken },
                 )
@@ -531,10 +688,58 @@ object ItemStateStore {
             }
             state.copy(
                 runCount = (state.runCount - 1).coerceAtLeast(0L),
-                today = today.copy(runCount = (today.runCount - 1).coerceAtLeast(0L)),
+                today = today.copy(
+                    runCount = (today.runCount - 1).coerceAtLeast(0L),
+                    attemptCount = (today.attemptCount - 1).coerceAtLeast(0L),
+                ),
+                // 回滚登记时按开始时间回滚对应小时桶，避免“近期”把中断的尝试算进去。
+                lateRunCounts = RecentCounts.decrement(state.lateRunCounts, hourOf(state.lastRunAtMs)),
                 lastDurationMs = durationMs,
             )
         }
+    }
+
+    /**
+     * [LOCAL FEATURE] 会话档位切换后清理旧会话的未完成状态。
+     *
+     * - `PENDING/FAILED`：撤销等待、检查点和执行令牌，回到 PENDING；
+     * - `DONE/SKIPPED/BLOCKED/PAUSED`：保留业务结论，只更新 sessionEpoch；
+     * - 旧版本没有 sessionEpoch（0）的记录只补写当前档位，不做重置。
+     */
+    @JvmStatic
+    fun discardStaleEpoch(
+        currentEpoch: Long,
+        userId: String? = null,
+    ): Int {
+        if (currentEpoch <= 0L) return 0
+        var changed = 0
+        mutate(ownerKey(userId)) { snapshot ->
+            snapshot.items.forEach { (rawKey, record) ->
+                val stale = record.sessionEpoch > 0L && record.sessionEpoch != currentEpoch
+                val state = runCatching { ItemRunState.valueOf(record.state) }
+                    .getOrDefault(ItemRunState.PENDING)
+                val reset = stale && (state == ItemRunState.PENDING || state == ItemRunState.FAILED)
+                val next = when {
+                    reset -> record.copy(
+                        state = ItemRunState.PENDING.name,
+                        sessionEpoch = currentEpoch,
+                        nextEligibleAtMs = 0L,
+                        checkpoint = "",
+                        runToken = "",
+                    )
+                    record.sessionEpoch != currentEpoch -> record.copy(sessionEpoch = currentEpoch)
+                    else -> record
+                }
+                if (next != record) {
+                    snapshot.items[rawKey] = next
+                    changed++
+                }
+            }
+        }
+        if (changed > 0) {
+            Log.record(TAG, "会话档位 $currentEpoch 切换，已清理 $changed 个旧会话小项状态")
+        }
+        return changed
     }
 
     /** 写当日完成标记（每日一次性动作）。 */
@@ -548,8 +753,14 @@ object ItemStateStore {
             state.copy(
                 state = ItemRunState.DONE,
                 lastDoneAtMs = now,
-                today = ItemTodayCounters(dayKey = dayKey(now), runCount = state.today.runCount, failCount = state.today.failCount, riskCount = state.today.riskCount)
-                    .let { if (state.today.dayKey == dayKey(now)) state.today else it },
+                nextEligibleAtMs = 0L,
+                today = ItemTodayCounters(
+                    dayKey = dayKey(now),
+                    runCount = state.today.runCount,
+                    failCount = state.today.failCount,
+                    riskCount = state.today.riskCount,
+                    attemptCount = state.today.attemptCount,
+                ).let { if (state.today.dayKey == dayKey(now)) state.today else it },
             )
         }
     }
@@ -560,7 +771,11 @@ object ItemStateStore {
         key: ItemKey,
         userId: String? = null,
     ): Boolean = recordOf(key, userId)?.let { state ->
-        state.today.dayKey == dayKey() && state.state == ItemRunState.DONE
+        // [LOCAL FEATURE] 以完成时间判定，不能只看 today.dayKey：
+        // 旧版跨天滚动会把 today.dayKey 更新为当天却保留昨天的 DONE。
+        state.state == ItemRunState.DONE &&
+            state.lastDoneAtMs > 0L &&
+            dayKey(state.lastDoneAtMs) == dayKey()
     } ?: false
 
     /**
@@ -590,8 +805,10 @@ object ItemStateStore {
                 blockReason = reason,
                 blockDays = if (days > 0) days else state.blockDays,
                 blockedSource = source.ifBlank { state.blockedSource },
+                nextEligibleAtMs = maxOf(state.nextEligibleAtMs, untilMs),
                 riskCount = state.riskCount + 1,
                 today = today.copy(riskCount = today.riskCount + 1),
+                lateRiskCounts = RecentCounts.increment(state.lateRiskCounts, hourOf(now)),
             )
             if (error != null) next.withError(error) else next
         }
@@ -622,12 +839,66 @@ object ItemStateStore {
         reason: String,
         userId: String? = null,
     ) {
+        val now = System.currentTimeMillis()
         update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
             state.copy(
                 state = ItemRunState.PAUSED,
                 pausedUntilMs = maxOf(state.pausedUntilMs, untilMs),
                 pauseReason = reason,
+                nextEligibleAtMs = maxOf(state.nextEligibleAtMs, untilMs),
+                // 频控也是风控事件；退避阶梯读取“近期风控”，这里必须同步累计。
+                riskCount = state.riskCount + 1,
+                today = today.copy(riskCount = today.riskCount + 1),
+                lateRiskCounts = RecentCounts.increment(state.lateRiskCounts, hourOf(now)),
             )
+        }
+    }
+
+    /**
+     * [LOCAL FEATURE] 延迟到指定时间再尝试。
+     *
+     * 只写 `nextEligibleAtMs`，不改变 `state`：
+     * `effectiveState()` 会派生为 `NOT_DUE`，到期后自动恢复 `PENDING`。
+     */
+    @JvmStatic
+    fun defer(
+        key: ItemKey,
+        untilMs: Long,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state ->
+            state.copy(nextEligibleAtMs = maxOf(state.nextEligibleAtMs, untilMs))
+        }
+    }
+
+    /** 保存多步骤流程检查点。 */
+    @JvmStatic
+    fun setCheckpoint(
+        key: ItemKey,
+        checkpoint: String,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state -> state.copy(checkpoint = checkpoint) }
+    }
+
+    /** 清除检查点（流程完成或确认不可续跑时调用）。 */
+    @JvmStatic
+    fun clearCheckpoint(
+        key: ItemKey,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state -> state.copy(checkpoint = "") }
+    }
+
+    /** 标记为跳过（当日尝试次数耗尽/窗口已错过）。 */
+    @JvmStatic
+    fun skip(
+        key: ItemKey,
+        userId: String? = null,
+    ) {
+        update(key, userId) { state ->
+            state.copy(state = ItemRunState.SKIPPED, nextEligibleAtMs = 0L)
         }
     }
 
@@ -646,6 +917,7 @@ object ItemStateStore {
                 blockedSource = "",
                 pausedUntilMs = 0L,
                 pauseReason = "",
+                nextEligibleAtMs = 0L,
             )
         }
     }
@@ -670,6 +942,7 @@ object ItemStateStore {
                     blockedSource = if (blocked) "" else record.blockedSource,
                     pausedUntilMs = if (paused) 0L else record.pausedUntilMs,
                     pauseReason = if (paused) "" else record.pauseReason,
+                    nextEligibleAtMs = 0L,
                 )
             }
         }
@@ -744,7 +1017,7 @@ object ItemStateStore {
     @JvmStatic
     fun resetUser(userId: String? = null) {
         val owner = ownerKey(userId)
-        val fresh = Snapshot(dayKey = dayKey(), updatedAtMs = System.currentTimeMillis())
+        val fresh = Snapshot(dayKey = dayKey(), updatedAtMs = System.currentTimeMillis(), schemaVersion = SCHEMA_VERSION)
         cache[owner] = fresh
         loaded[owner] = true
         persist(owner, fresh)

@@ -137,7 +137,7 @@ class Config private constructor() {
             }
 
             val json = Files.readFromFile(configV2File) ?: return@transaction true
-            val formatted = JsonUtil.formatJson(INSTANCE) ?: return@transaction true
+            val formatted = toSaveV3Str() ?: return@transaction true
             return@transaction formatted != json
         }
 
@@ -223,7 +223,7 @@ class Config private constructor() {
             }
 
             val json = try {
-                JsonUtil.formatJson(INSTANCE)
+                toSaveV3Str()
                     ?: throw IllegalStateException("配置格式化失败，返回的 JSON 为空")
             } catch (e: Exception) {
                 Log.printStackTrace(TAG, e)
@@ -234,6 +234,7 @@ class Config private constructor() {
             return try {
                 val actualUserId = userId?.takeIf { it.isNotEmpty() } ?: "默认"
                 val file = if (userId.isNullOrEmpty()) Files.getDefaultConfigV2File() else Files.getConfigV2File(userId)
+                backupLegacyConfigIfNeeded(file)
                 val success = Files.writeAtomically(json, file)
 
                 if (!success) {
@@ -359,7 +360,16 @@ class Config private constructor() {
         private fun loadAccount(userId: String?): Config {
             val file = if (userId == null) Files.getDefaultConfigV2File() else Files.getConfigV2File(userId)
             val source = if (file.exists()) file else Files.getDefaultConfigV2File()
-            val json = source.takeIf { it.exists() }?.let(Files::readText)
+            val rawJson = source.takeIf { it.exists() }?.let(Files::readText)
+            // [LOCAL FEATURE] 配置 v3 读取兼容：先转成 Jackson 能吃的 modelFieldsMap 结构。
+            // 文件是否是 v3 由 schemaVersion/schedule 判定；写回仍走 v3 + legacy 镜像。
+            val json = rawJson?.let {
+                if (io.github.aoguai.sesameag.core.config.ConfigV3Adapter.isV3(it)) {
+                    io.github.aoguai.sesameag.core.config.ConfigV3Adapter.v3ToV2Json(it)
+                } else {
+                    it
+                }
+            }
             if (json != null) require(JsonUtil.toNode(json)?.isObject == true) { "配置文件内容无效: ${source.name}" }
             val previousJson = toSaveStr()
             val previousUserId = INSTANCE.loadedUserId
@@ -369,7 +379,7 @@ class Config private constructor() {
                 INSTANCE.setModelFieldsMap(null)
                 if (json != null) {
                     JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(json, Config::class.java)
-                    syncExtraFieldsFromJson(json)
+                    syncExtraFieldsFromJson(rawJson)
                 }
                 INSTANCE.sanitizeFriendSelectionFields(userId)
                 if (!file.exists()) {
@@ -377,7 +387,7 @@ class Config private constructor() {
                     runCatching {
                         io.github.aoguai.sesameag.core.config.DefaultConfigSeeder.apply(userId, force = true)
                     }.onFailure { Log.printStackTrace(TAG, "应用默认配置失败", it) }
-                    check(Files.writeAtomically(requireNotNull(toSaveStr()), file)) { "创建配置文件失败" }
+                    check(Files.writeAtomically(requireNotNull(toSaveV3Str()), file)) { "创建配置文件失败" }
                 }
                 INSTANCE.loadedUserId = userId
                 INSTANCE.isInit = true
@@ -425,6 +435,35 @@ class Config private constructor() {
          */
         @JvmStatic
         fun toSaveStr(): String? = JsonUtil.formatJson(INSTANCE)
+
+        /**
+         * [LOCAL FEATURE] v3 保存字符串。
+         *
+         * v2 `modelFieldsMap` 仍在 `legacyModelFieldsMap` 中保留一份，
+         * 让旧版设置页/HTML 编辑器在 P1-3 更新前仍能读取。
+         */
+        @JvmStatic
+        fun toSaveV3Str(): String? {
+            val v2 = toSaveStr() ?: return null
+            return runCatching {
+                io.github.aoguai.sesameag.core.config.ConfigV3Adapter.v2ToV3JsonWithLegacyMirror(v2)
+            }.onFailure {
+                Log.printStackTrace(TAG, "生成 v3 配置失败，回退 v2", it)
+            }.getOrElse { v2 }
+        }
+
+        /** 首次从 v2 写成 v3 前，保留一份 v2 原文用于回滚。 */
+        private fun backupLegacyConfigIfNeeded(file: File) {
+            if (!file.exists() || file.length() <= 0L) return
+            val current = Files.readFromFile(file) ?: return
+            if (io.github.aoguai.sesameag.core.config.ConfigV3Adapter.isV3(current)) return
+            val parent = file.parentFile ?: return
+            val backup = File(parent, "lxself-config.v2.backup.json")
+            if (backup.exists() && backup.length() > 0L) return
+            runCatching { Files.writeAtomically(current, backup) }
+                .onSuccess { Log.record(TAG, "已备份 v2 配置: ${backup.name}") }
+                .onFailure { Log.printStackTrace(TAG, "备份 v2 配置失败", it) }
+        }
 
         private fun syncExtraFieldsFromJson(json: String?) {
             val acceptedVersion = when {
@@ -499,7 +538,7 @@ class Config private constructor() {
 
             return try {
                 load(userId)
-                toSaveStr()
+                toSaveV3Str()
             } catch (t: Throwable) {
                 Log.printStackTrace(TAG, "初始化法律确认配置骨架失败", t)
                 previousJson

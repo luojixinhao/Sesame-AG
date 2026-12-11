@@ -101,6 +101,9 @@ webui_debug*
 # Local device deployment tools (autotask watchdog scripts, dashboard)
 /tools/
 
+# Local docs / plans / audit notes (not for upstream)
+/docs/
+
 # Local AI coding assistant state
 /.commandcode/
 /.agents/

@@ -3391,7 +3391,7 @@ class AntMember : ModelTask() {
                 TaskRpcFailureType.NON_RETRYABLE_INVALID
 
             isMemberDomainMarkedRetryable(responseObject) ||
-                code in setOf("3000", "1009", "I07", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
+                code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
                 containsAny(message, "系统出错", "系统繁忙", "稍后", "繁忙", "频繁", "重试", "需要验证", "访问异常") ->
                 TaskRpcFailureType.RETRYABLE_RPC
 
@@ -10476,7 +10476,7 @@ class AntMember : ModelTask() {
                 code in setOf("20020012", "TASK_ID_INVALID", "ILLEGAL_ARGUMENT", "PROMISE_TEMPLATE_NOT_EXIST") ->
                     TaskRpcFailureType.NON_RETRYABLE_INVALID
 
-                code in setOf("3000", "1009", "I07", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ->
+                code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ->
                     TaskRpcFailureType.RETRYABLE_RPC
 
                 code.startsWith("100010") ||

@@ -2733,7 +2733,6 @@ class AntStall : ModelTask() {
                     "OP_REPEAT_CHECK",
                     "SYSTEM_BUSY",
                     "NETWORK_ERROR",
-                    "I07",
                     "USER_FREQUENTLY_LOCK",
                 ) ||
                 containsAnyStall(message, "系统出错", "系统繁忙", "稍后", "繁忙", "频繁", "重试", "需要验证", "访问被拒绝") ||

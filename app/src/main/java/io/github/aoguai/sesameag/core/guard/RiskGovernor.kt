@@ -2,6 +2,8 @@ package io.github.aoguai.sesameag.core.guard
 
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.config.RiskModeRuntime
+import io.github.aoguai.sesameag.core.config.RiskProfiles
 import io.github.aoguai.sesameag.core.state.ItemError
 import io.github.aoguai.sesameag.core.state.ItemRunState
 import io.github.aoguai.sesameag.core.state.ItemStateStore
@@ -41,10 +43,10 @@ object RiskGovernor {
      *
      * 现在只有「窗口内多个不同大项都报会话失效」才升级全局离线；
      * 单个大项的信号按小项退避处理，并主动重登，其余任务继续。
+     *
+     * 证据窗口与所需大项数由 [RiskProfiles] 提供，不再写死在这里。
      */
-    private const val SESSION_EVIDENCE_WINDOW_MS = 5 * 60_000L
-
-    private const val SESSION_EVIDENCE_MODELS = 2
+    private const val MINUTE_MS = 60_000L
 
     @Volatile
     private var offlineSink: OfflineSink? = null
@@ -79,8 +81,9 @@ object RiskGovernor {
     private fun noteSessionEvidence(
         model: String,
         now: Long,
+        windowMs: Long,
     ): Int = synchronized(sessionEvidence) {
-        sessionEvidence.entries.removeAll { now - it.value > SESSION_EVIDENCE_WINDOW_MS }
+        sessionEvidence.entries.removeAll { now - it.value > windowMs }
         sessionEvidence[model.ifBlank { "unknown" }] = now
         sessionEvidence.size
     }
@@ -91,47 +94,65 @@ object RiskGovernor {
      * @param source 来源描述（RPC 方法名或调用栈摘要）
      * @param response 原始响应
      * @param fallbackModel 已知大项代码
+     * @param attribution 请求发起时捕获的小项归因（共享接口定位的关键）
      * @return 判定结果，便于调用方决定是否终止当前流程
      */
     @JvmStatic
+    @JvmOverloads
     fun onResponse(
         source: String,
         response: org.json.JSONObject,
         fallbackModel: String? = null,
+        attribution: ItemKey? = null,
     ): RiskVerdict {
         val key = ItemContext.resolve(fallbackModel)
-        val priorRiskCount = key?.let { ItemStateStore.recordOf(it)?.riskCount?.toInt() } ?: 0
+        val priorRiskCount = riskTargetOf(key, attribution)
+            ?.let { ItemStateStore.recordOf(it)?.recentRiskCount()?.toInt() } ?: 0
         val verdict = RiskSignal.classify(response, priorRiskCount = priorRiskCount)
         if (!verdict.isRisk) return verdict
-        return handle(source, key, verdict)
+        return handle(source, key, verdict, attribution)
     }
 
     /** 直接按码/文案处理（无 JSON 时使用）。 */
     @JvmStatic
+    @JvmOverloads
     fun onSignal(
         source: String,
         code: String,
         message: String,
         fallbackModel: String? = null,
+        attribution: ItemKey? = null,
     ): RiskVerdict {
         val key = ItemContext.resolve(fallbackModel)
-        val priorRiskCount = key?.let { ItemStateStore.recordOf(it)?.riskCount?.toInt() } ?: 0
+        val priorRiskCount = riskTargetOf(key, attribution)
+            ?.let { ItemStateStore.recordOf(it)?.recentRiskCount()?.toInt() } ?: 0
         val verdict = RiskSignal.classify(code, message, priorRiskCount = priorRiskCount)
         if (!verdict.isRisk) return verdict
-        return handle(source, key, verdict)
+        return handle(source, key, verdict, attribution)
     }
+
+    /** 能精确到小项时才用于查历史风控次数；大项级不算。 */
+    private fun riskTargetOf(
+        key: ItemKey?,
+        attribution: ItemKey?,
+    ): ItemKey? = attribution?.takeUnless { it.isModelLevel }
+        ?: key?.takeUnless { it.isModelLevel }
 
     /** 处理一次已判级的信号，返回回填了「是否升级全局离线」的判定。 */
     private fun handle(
         source: String,
         key: ItemKey?,
         verdict: RiskVerdict,
+        attribution: ItemKey? = null,
     ): RiskVerdict {
         val now = System.currentTimeMillis()
         // [LOCAL FEATURE] 只屏蔽确实定位到的小项。
         // 大项级 key 表示"只知道是哪个模块、不知道是哪个功能"，此时屏蔽会连带停掉同模块其它功能，
-        // 与"命中项停掉、其余任务继续"冲突；先尝试按 source 精确到字段，仍不行才放弃。
-        val target = key?.takeUnless { it.isModelLevel }
+        // 与"命中项停掉、其余任务继续"冲突。
+        // 优先用请求发起时捕获的归因：共享查询接口在响应阶段已无法从方法名/调用栈反查，
+        // 只有请求线程上的归因才能把它对到真正发起该请求的小项。
+        val target = attribution?.takeUnless { it.isModelLevel }
+            ?: key?.takeUnless { it.isModelLevel }
             ?: io.github.aoguai.sesameag.util.RiskItemSuspender.resolveItemKey(source)
 
         // [LOCAL FEATURE] 会话级信号（登录超时 / 2000 / I07）不再一律全局离线。
@@ -158,13 +179,21 @@ object RiskGovernor {
                 )
                 return verdict
             }
-            val model = target?.model ?: io.github.aoguai.sesameag.core.catalog.ItemCatalog
-                .matchByToken(source)?.model.orEmpty()
-            val evidence = noteSessionEvidence(model, now)
+            // 会话证据按「请求发起时所在大项」累计，比按共享接口名反查更准确。
+            val model = target?.model
+                ?: attribution?.model?.takeIf { it.isNotBlank() }
+                ?: key?.model?.takeIf { it.isNotBlank() }
+                ?: io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByToken(source)?.model.orEmpty()
+            val profile = RiskModeRuntime.profile()
+            val evidence = noteSessionEvidence(
+                model = model,
+                now = now,
+                windowMs = profile.sessionEvidenceWindowMinutes * MINUTE_MS,
+            )
             // 先尝试真实重登：冷却期内干等不会自愈，旧版本正是靠这条广播把登录态拉回来。
             runCatching { reloginSink?.invoke() }
                 .onFailure { Log.printStackTrace(TAG, "触发重新登录失败", it) }
-            if (evidence >= SESSION_EVIDENCE_MODELS) {
+            if (evidence >= profile.sessionEvidenceModels) {
                 target?.let { ItemStateStore.addError(it, errorOf(now, source, verdict)) }
                 enterGlobalOffline(source, verdict)
                 return verdict.copy(offlineEscalated = true)
@@ -175,19 +204,15 @@ object RiskGovernor {
                     "会话失效信号（单个大项），未升级为全局离线 | $source code=${verdict.code} | " +
                         "msg=${verdict.message.take(120)}",
                 )
-                runCatching {
-                    ItemStateStore.noteUnattributedRisk(
-                        level = verdict.level.name,
-                        code = verdict.code,
-                        message = verdict.message,
-                        source = source,
-                    )
-                }.onFailure { Log.printStackTrace(TAG, "记录未归因风控失败", it) }
+                // [LOCAL FEATURE] 会话级信号不再写「未归因风控」：
+                // 共享查询接口（queryHomePage/enterFarm 等）本来就无法精确到小项，
+                // 单个 2000 只代表该接口被拒、不代表具体功能受限，且重登已在这里触发。
+                // 记进面板只会让同一类登录超时刷出一整屏无法处理的告警。
                 return verdict
             }
             // 落到具体的那个小项上退避，不拖停其它大项。
             val backoffMs = RiskSignal.backoffMs(
-                ItemStateStore.recordOf(target)?.riskCount?.toInt() ?: 0,
+                ItemStateStore.recordOf(target)?.recentRiskCount()?.toInt() ?: 0,
             )
             ItemStateStore.block(
                 key = target,
@@ -250,7 +275,7 @@ object RiskGovernor {
 
             RiskLevel.FREQUENCY -> {
                 val backoff = RiskSignal.frequencyBackoffMs(
-                    ItemStateStore.recordOf(target)?.riskCount?.toInt() ?: 0,
+                    ItemStateStore.recordOf(target)?.recentRiskCount()?.toInt() ?: 0,
                 )
                 ItemStateStore.pause(
                     key = target,
@@ -275,9 +300,9 @@ object RiskGovernor {
             -> {
                 // [LOCAL FEATURE] 验证/硬阻断只屏蔽命中的小项，不再拖停整个工作流。
                 // 用户要求：所有任务都要跑，命中风控的项停掉，其余继续。
-                // 时长走阶梯退避（1h→2h→4h→8h→24h），同一小项反复命中会逐级拉长。
+                // 时长走“近期风控”决定的阶梯（均衡默认 5→10→20→40→60 分钟）。
                 val backoffMs = RiskSignal.backoffMs(
-                    ItemStateStore.recordOf(target)?.riskCount?.toInt() ?: 0,
+                    ItemStateStore.recordOf(target)?.recentRiskCount()?.toInt() ?: 0,
                 )
                 ItemStateStore.block(
                     key = target,

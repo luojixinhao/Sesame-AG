@@ -10,6 +10,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.fasterxml.jackson.databind.JsonNode
 import io.github.aoguai.sesameag.BuildConfig
+import io.github.aoguai.sesameag.core.state.CompletionKind
+import io.github.aoguai.sesameag.core.state.DailyCloseStore
+import io.github.aoguai.sesameag.core.state.DailyPlanStore
+import io.github.aoguai.sesameag.core.state.PlanItemState
 import io.github.aoguai.sesameag.data.DailyActionCatalog
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ActiveAccountSession
@@ -437,6 +441,8 @@ object StatusExport {
                 Log.printStackTrace(TAG, "构建大项/小项快照失败", error)
                 emptyMap<String, Any?>()
             },
+            // [LOCAL FEATURE] 当日计划完成度、剩余项与日结报告
+            "dailyPlan" to buildDailyPlan(activeUserId, session, now),
             // [LOCAL FEATURE] 风控屏蔽列表、record.log 尾部与业务指标（兼容旧面板）
             "riskSuspended" to suspendedItems(),
             "recordLogTail" to recordLogTail(),
@@ -449,6 +455,108 @@ object StatusExport {
             "dailyActions" to buildDailyActions(activeUserId),
             "lastRun" to buildLastRun(run),
             "schedules" to buildSchedules(),
+        )
+    }
+
+    /**
+     * [LOCAL FEATURE] 当日计划摘要：完成度、剩余项、下一次可执行时间与日结报告。
+     *
+     * 只读计划文件；缺失或跨天时生成一次，不在这里频繁写盘。
+     */
+    private fun buildDailyPlan(
+        activeUserId: String?,
+        session: ActiveAccountSession?,
+        now: Long,
+    ): Map<String, Any?> {
+        if (activeUserId.isNullOrBlank()) return emptyMap()
+        val today = io.github.aoguai.sesameag.core.state.ItemStateStore.dayKey(now)
+        val existing = runCatching { DailyPlanStore.load(activeUserId) }.getOrNull()
+        val plan = when {
+            existing != null && existing.dayKey == today ->
+                runCatching { DailyPlanStore.refresh(existing, now) }.getOrDefault(existing)
+            else -> runCatching {
+                DailyPlanStore.ensureForToday(activeUserId, session?.sessionEpoch ?: 0L, now)
+            }.getOrNull()
+        } ?: return emptyMap()
+
+        val counts = plan.countsByKind()
+        val remaining = plan.remainingItems().sortedWith(compareBy({ it.priority }, { it.key }))
+        val mustRemaining = plan.mustDoneIncomplete()
+        val completed = plan.items.values.count { it.state == PlanItemState.DONE }
+        val blocked = plan.items.values.count { it.state == PlanItemState.BLOCKED }
+        val failed = plan.items.values.count { it.state == PlanItemState.FAILED }
+
+        val items = remaining.take(80).map { item ->
+            linkedMapOf(
+                "key" to item.key,
+                "model" to item.model,
+                "kind" to item.completionKind.name,
+                "state" to item.state.name,
+                "priority" to item.priority,
+                "attemptCount" to item.attemptCount,
+                "nextEligibleAtMs" to item.nextEligibleAtMs,
+                "lastErrorCode" to item.lastErrorCode,
+                "timeWindow" to item.timeWindow,
+                "deadlineAtMs" to item.deadlineAtMs,
+            )
+        }
+
+        // 日结独立落盘：跨天结算后计划会被重建，报告必须从 lxself-close.json 读。
+        val closeHistory = runCatching { DailyCloseStore.load(activeUserId) }.getOrDefault(emptyList())
+        val report = closeHistory.firstOrNull()?.let { close ->
+            linkedMapOf(
+                "generatedAtMs" to close.settledAtMs,
+                "dayKey" to close.dayKey,
+                "mustDoneTotal" to close.mustDoneTotal,
+                "mustDoneDone" to close.mustDoneDone,
+                "completed" to close.completed,
+                "remaining" to close.remaining,
+                "mustDoneRemaining" to close.mustDoneOpen.size,
+                "blocked" to close.blocked,
+                "failed" to close.failed,
+                "items" to close.mustDoneOpen.take(40).map { item ->
+                    linkedMapOf(
+                        "key" to item.key,
+                        "model" to item.model,
+                        "state" to item.state,
+                        "attemptCount" to item.attemptCount,
+                        "lastErrorCode" to item.lastErrorCode,
+                    )
+                },
+            )
+        }
+
+        return linkedMapOf(
+            "schemaVersion" to plan.schemaVersion,
+            "dayKey" to plan.dayKey,
+            "sessionEpoch" to plan.sessionEpoch,
+            "generatedAtMs" to plan.generatedAtMs,
+            "fullRunAtMs" to plan.fullRunAtMs,
+            "deadlineAtMs" to plan.deadlineAtMs,
+            "counts" to
+                linkedMapOf(
+                    "mustDoneTotal" to (counts[CompletionKind.MUST_DONE] ?: 0),
+                    "shouldDoTotal" to (counts[CompletionKind.SHOULD_DO] ?: 0),
+                    "bestEffortTotal" to (counts[CompletionKind.BEST_EFFORT] ?: 0),
+                    "windowedTotal" to (counts[CompletionKind.WINDOWED] ?: 0),
+                ),
+            "completed" to completed,
+            "remaining" to remaining.size,
+            "mustDoneRemaining" to mustRemaining.size,
+            "blocked" to blocked,
+            "failed" to failed,
+            "items" to items,
+            "report" to report,
+            "history" to closeHistory.take(7).map { close ->
+                linkedMapOf(
+                    "dayKey" to close.dayKey,
+                    "settledAtMs" to close.settledAtMs,
+                    "mustDoneTotal" to close.mustDoneTotal,
+                    "mustDoneDone" to close.mustDoneDone,
+                    "completed" to close.completed,
+                    "remaining" to close.remaining,
+                )
+            },
         )
     }
 

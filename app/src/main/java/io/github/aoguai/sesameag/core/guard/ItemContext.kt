@@ -122,6 +122,34 @@ object ItemContext {
         return io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)
     }
 
+    /**
+     * [LOCAL FEATURE] 在 **RPC 发起线程** 上捕获归因，随请求带到响应处理阶段。
+     *
+     * 响应回调通常在宿主/网络线程执行，此时再扫调用栈只剩桥接框架，
+     * 共用查询接口（queryHomePage/enterFarm 等）就永远无法定位到具体小项。
+     * 请求发起时业务调用栈仍在，可以先固定下来：
+     *
+     * 1. 显式小项上下文优先；
+     * 2. 否则用调用栈在目录里反查小项（同一大项内才采用，避免误归因）；
+     * 3. 都没有时保留显式大项，至少能确定模块。
+     */
+    @JvmStatic
+    fun captureForRpc(
+        stack: Array<StackTraceElement> = Thread.currentThread().stackTrace,
+    ): ItemKey? {
+        val explicit = current()
+        if (explicit != null && !explicit.isModelLevel) return explicit
+        val fromStack = runCatching {
+            io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)
+        }.getOrNull()
+        return when {
+            explicit == null -> fromStack
+            fromStack == null || fromStack.isModelLevel -> explicit
+            fromStack.model == explicit.model -> fromStack
+            else -> explicit
+        }
+    }
+
     /** 清理当前线程上下文（任务结束/取消时调用，避免线程复用串味）。 */
     @JvmStatic
     fun clear() {

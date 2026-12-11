@@ -1,6 +1,8 @@
 package io.github.aoguai.sesameag.util
 
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
+import io.github.aoguai.sesameag.core.guard.ErrorKind
+import io.github.aoguai.sesameag.core.guard.ErrorPolicy
 import io.github.aoguai.sesameag.core.guard.ItemContext
 import org.json.JSONException
 import org.json.JSONObject
@@ -30,6 +32,16 @@ object ResChecker {
         "PROMISE_TODAY_FINISH_TIMES_LIMIT",
         "ROB_EXPAND_CARD_IN_USE",
         "FRIEND_COLLECTED_LIMIT"
+    )
+    private val SILENT_POLICY_KINDS = setOf(
+        ErrorKind.LOCAL_IO,
+        ErrorKind.OFFLINE_ECHO,
+        ErrorKind.DAILY_CIRCUIT_STOP,
+        ErrorKind.TERMINAL_DONE,
+        ErrorKind.DAILY_LIMIT,
+        ErrorKind.BUSINESS_LIMIT,
+        ErrorKind.UNSUPPORTED,
+        ErrorKind.INVALID_REQUEST,
     )
     private val silentFailureKeywords = listOf(
         "权益获取次数超过上限",
@@ -84,6 +96,17 @@ object ResChecker {
     }
 
     private fun isSilentFailure(info: FailureInfo): Boolean {
+        // 统一语义：本地失败、离线回声、每日熔断、业务终态/额度/上限/不支持/非法参数
+        // 都属于“不需要按异常刷日志”的失败，具体码表见 ErrorPolicy。
+        val policyMessage = sequenceOf(info.desc, info.memo, info.resultDesc)
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        val policyKind = ErrorPolicy.classify(
+            info.code.ifBlank { info.resultCode },
+            policyMessage,
+        ).kind
+        if (policyKind in SILENT_POLICY_KINDS) return true
+
         if (silentFailureCodes.contains(info.code) || silentFailureKeywords.any { keyword ->
                 info.desc.contains(keyword)
             }) {

@@ -2,6 +2,13 @@ package io.github.aoguai.sesameag.task
 
 import android.annotation.SuppressLint
 import android.os.SystemClock
+import io.github.aoguai.sesameag.core.config.RiskModeRuntime
+import io.github.aoguai.sesameag.core.state.CompletionKind
+import io.github.aoguai.sesameag.core.state.DailyPlan
+import io.github.aoguai.sesameag.core.state.DailyPlanPolicy
+import io.github.aoguai.sesameag.core.state.DailyPlanStore
+import io.github.aoguai.sesameag.core.state.PlanItemState
+import io.github.aoguai.sesameag.core.state.RunMode
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.AccountSessionCheck
@@ -58,6 +65,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
 
         private const val DEFAULT_MAX_CONCURRENCY = 1
 
+        /** 增量模式下单大项的总时长预算；FULL 模式不设总预算，只受空闲超时约束。 */
+        private const val INCREMENTAL_BUDGET_MS = 15 * 60 * 1000L
+
         /** [LOCAL FEATURE] 未在 ItemPolicies 登记的大项统一放到最后一波，保证不被漏跑。 */
         private const val FALLBACK_WAVE = 9
 
@@ -71,6 +81,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
     }
 
     private val taskList: List<ModelTask> = allModels.filterIsInstance<ModelTask>()
+
+    @Volatile
+    private var currentRunMode: RunMode = RunMode.FULL
 
     // 统计数据
     private val allTasksSucceeded = AtomicBoolean(true)
@@ -101,6 +114,13 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             logSessionInvalid("runner_start", startSessionCheck)
             return@coroutineScope
         }
+        // [LOCAL FEATURE] 会话档位切换（进程重建/重登）后，旧会话的 PENDING/FAILED 工作作废。
+        runCatching {
+            io.github.aoguai.sesameag.core.state.ItemStateStore.discardStaleEpoch(
+                runSessionEpoch,
+                runSessionOwnerUserId,
+            )
+        }.onFailure { Log.printStackTrace(TAG, "清理旧会话状态失败", it) }
 
         try {
             // 手动任务优先，但合法跳过仍须经过 finally 安排下一轮。
@@ -113,13 +133,40 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                 resetCounters()
             }
 
-            maxConcurrency = BaseModel.taskMaxConcurrency.value ?: DEFAULT_MAX_CONCURRENCY
+            // [LOCAL FEATURE] 并发上限由 riskMode 决定：配置里的 taskMaxConcurrency
+            // 只能在该上限内进一步收紧，不能突破风险模式。保守/均衡强制串行，激进最多 2。
+            val riskMode = RiskModeRuntime.current()
+            val riskProfile = RiskModeRuntime.profile()
+            maxConcurrency =
+                (BaseModel.taskMaxConcurrency.value ?: DEFAULT_MAX_CONCURRENCY)
+                    .coerceIn(1, riskProfile.maxConcurrency)
             taskConcurrencyLimiter = Semaphore(maxConcurrency)
-            Log.record(TAG, "🚀 开始执行任务流程 (并发数: $maxConcurrency)")
+            Log.record(
+                TAG,
+                "🚀 开始执行任务流程 (风险模式: ${riskMode.displayName}, 并发数: $maxConcurrency, " +
+                    "瞬时重试: ${riskProfile.transientRetries})",
+            )
             runStarted = true
             StatusExport.beginRun()
 
             CustomSettings.loadForTaskRunner()
+            val loadedPlan = runCatching {
+                DailyPlanStore.ensureForToday(runSessionOwnerUserId, runSessionEpoch)
+            }.onFailure { Log.printStackTrace(TAG, "生成每日计划失败", it) }.getOrNull()
+            val runMode = loadedPlan?.let {
+                DailyPlanPolicy.decide(it, System.currentTimeMillis(), TaskCommon.IS_ENERGY_TIME)
+            } ?: RunMode.FULL
+            val dailyPlan = if (loadedPlan != null && runMode == RunMode.FULL) {
+                runCatching { DailyPlanStore.markFullRun(loadedPlan, runSessionOwnerUserId) }
+                    .getOrDefault(loadedPlan)
+            } else {
+                loadedPlan
+            }
+            Log.record(
+                TAG,
+                "🗓 今日计划: ${dailyPlan?.items?.size ?: 0} 项，" +
+                    "MUST_DONE 待补 ${dailyPlan?.mustDoneIncomplete()?.size ?: 0} 项，模式=$runMode",
+            )
             val status = CustomSettings.getOnceDailyStatus(enableLog = true)
 
             // 自定义 RPC（配置文件 + 定时执行）：每个调度周期执行一次（对每条最多执行 1 次）
@@ -142,7 +189,33 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                     break
                 }
                 val round = roundIndex + 1
-                executeRound(round, rounds, status)
+                executeRound(round, rounds, status, dailyPlan, runMode)
+            }
+
+            // [LOCAL FEATURE] 计划收尾：把本轮结果同步回 DailyPlan，供下一轮/重启后续跑。
+            runCatching {
+                io.github.aoguai.sesameag.core.state.DailyPlanStore.ensureForToday(
+                    runSessionOwnerUserId,
+                    runSessionEpoch,
+                )
+            }.onFailure { Log.printStackTrace(TAG, "刷新每日计划失败", it) }
+
+            // [LOCAL FEATURE] 日结：CLOSE 模式结算“上一天”并立即刷新面板。
+            // 结算发生在次日日界之后，避免 23:50 仍在执行的任务被提前判为未完成。
+            if (runMode == RunMode.CLOSE) {
+                runCatching {
+                    val settled = DailyPlanStore.load(runSessionOwnerUserId)
+                    if (settled != null) {
+                        val report = DailyPlanStore.settle(settled, runSessionOwnerUserId)
+                        Log.record(
+                            TAG,
+                            "🧾 日结 ${report.dayKey}: MUST_DONE ${report.mustDoneDone}/${report.mustDoneTotal}，" +
+                                "完成 ${report.completed}，剩余 ${report.remaining}",
+                        )
+                    }
+                }.onFailure { Log.printStackTrace(TAG, "结算上一天失败", it) }
+                runCatching { StatusExport.requestWrite("daily_close", immediate = true) }
+                    .onFailure { Log.printStackTrace(TAG, "刷新日结状态失败", it) }
             }
 
             // [LOCAL FEATURE] 循环继续游标收尾：屏蔽失效后回到默认波次顺序。
@@ -169,10 +242,23 @@ class CoroutineTaskRunner(allModels: List<Model>) {
                     Log.record(TAG, "⏸ 检测到离线模式，不设置 ${StatusFlags.FLAG_ONCE_DAILY_FINISHED} 标记")
                 } else if (TaskCommon.IS_MODULE_SLEEP_TIME) {
                     Log.record(TAG, "💤 当前处于模块休眠时间，不设置 ${StatusFlags.FLAG_ONCE_DAILY_FINISHED} 标记")
-                } else if (!allTasksSucceeded.get()) {
-                    Log.record(TAG, "仍有失败、中断或待续接任务，不设置 ${StatusFlags.FLAG_ONCE_DAILY_FINISHED} 标记")
                 } else {
-                    Status.setFlagToday(StatusFlags.FLAG_ONCE_DAILY_FINISHED)
+                    val planForClose = runCatching {
+                        DailyPlanStore.ensureForToday(runSessionOwnerUserId, runSessionEpoch)
+                    }.getOrNull()
+                    val canFinish = if (planForClose == null) {
+                        allTasksSucceeded.get()
+                    } else {
+                        planForClose.mustDoneIncomplete().isEmpty()
+                    }
+                    if (!canFinish) {
+                        Log.record(
+                            TAG,
+                            "仍有 MUST_DONE / 失败 / 待续接任务，不设置 ${StatusFlags.FLAG_ONCE_DAILY_FINISHED} 标记",
+                        )
+                    } else {
+                        Status.setFlagToday(StatusFlags.FLAG_ONCE_DAILY_FINISHED)
+                    }
                 }
             }
 
@@ -203,7 +289,14 @@ class CoroutineTaskRunner(allModels: List<Model>) {
     /**
      * 执行一轮任务 (并发模式)
      */
-    private suspend fun executeRound(round: Int, totalRounds: Int, status: CustomSettings.OnceDailyStatus) = coroutineScope {
+    private suspend fun executeRound(
+        round: Int,
+        totalRounds: Int,
+        status: CustomSettings.OnceDailyStatus,
+        plan: DailyPlan?,
+        mode: RunMode,
+    ) = coroutineScope {
+        currentRunMode = mode
         val roundStartTime = System.currentTimeMillis()
         val roundSessionCheck = runSessionCheck()
         if (roundSessionCheck !is AccountSessionCheck.Current) {
@@ -226,7 +319,8 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             task.isEnable() &&
                 !CustomSettings.isOnceDailyBlackListed(task.getName(), status) &&
                 (!energyOnlyMode || task is AntForest) &&
-                !isBlockedByRisk(task)
+                !isBlockedByRisk(task) &&
+                planAllowsTask(task, plan, mode)
         }
 
         val excludedCount = taskList.count { it.isEnable() } - tasksToRun.size
@@ -235,8 +329,14 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         if (energyOnlyMode) {
             Log.record(TAG, "⏸ 当前为只收能量时间【${BaseModel.energyTime.value}】，本轮仅保留蚂蚁森林任务")
         }
+        if (tasksToRun.isEmpty()) {
+            Log.record(TAG, "✅ [第 $round/$totalRounds 轮] 模式=$mode 今日没有待执行任务")
+            return@coroutineScope
+        }
 
-        val taskBatches = buildExecutionBatches(tasksToRun)
+        val taskBatches = buildExecutionBatches(tasksToRun).map { batch ->
+            batch.sortedWith(compareBy({ planUrgency(it, plan) }, { it.getName().orEmpty() }))
+        }
         updateRunningTaskOrder(taskBatches.flatten().map { it.getName() })
         Log.record(TAG, "🔄 [第 $round/$totalRounds 轮] 开始，共 ${tasksToRun.size} 个任务，分 ${taskBatches.size} 个批次")
 
@@ -379,6 +479,61 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         }.getOrDefault(false)
     }
 
+    /** 仍需尝试的计划项状态。 */
+    private val pendingPlanStates = setOf(
+        PlanItemState.PENDING,
+        PlanItemState.DEFERRED,
+        PlanItemState.FAILED,
+    )
+
+    private fun planItemsFor(
+        task: ModelTask,
+        plan: DailyPlan?,
+    ): List<io.github.aoguai.sesameag.core.state.PlanItem> {
+        if (plan == null) return emptyList()
+        val model = task.javaClass.simpleName
+        return plan.items.values.filter { it.model == model }
+    }
+
+    private fun planAllowsTask(
+        task: ModelTask,
+        plan: DailyPlan?,
+        mode: RunMode,
+    ): Boolean {
+        if (plan == null) return true
+        val items = planItemsFor(task, plan)
+        if (items.isEmpty()) return mode == RunMode.FULL
+        return when (mode) {
+            RunMode.FULL -> true
+            RunMode.CLOSE -> items.any {
+                it.completionKind == CompletionKind.MUST_DONE &&
+                    it.state != PlanItemState.DONE &&
+                    it.state != PlanItemState.SKIPPED
+            }
+            RunMode.RETRY,
+            RunMode.CATCH_UP,
+            -> items.any { it.state in pendingPlanStates }
+            RunMode.WINDOW -> task is AntForest ||
+                items.any { it.completionKind == CompletionKind.WINDOWED && it.state in pendingPlanStates }
+        }
+    }
+
+    /** 同波次内的优先级：MUST_DONE > WINDOWED > SHOULD_DO > BEST_EFFORT。 */
+    private fun planUrgency(
+        task: ModelTask,
+        plan: DailyPlan?,
+    ): Int {
+        if (plan == null) return 9
+        val pending = planItemsFor(task, plan).filter { it.state in pendingPlanStates }
+        return when {
+            pending.any { it.completionKind == CompletionKind.MUST_DONE } -> 0
+            pending.any { it.completionKind == CompletionKind.WINDOWED } -> 1
+            pending.any { it.completionKind == CompletionKind.SHOULD_DO } -> 2
+            pending.any { it.completionKind == CompletionKind.BEST_EFFORT } -> 3
+            else -> 4
+        }
+    }
+
     /**
      * [LOCAL FEATURE] 循环继续：把上轮命中风控的大项排到本轮队尾，从它之后的大项起跑。
      *
@@ -462,35 +617,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             return emptyList()
         }
 
-        if (BaseModel.taskOrderMode.value == BaseModel.TaskOrderMode.MANUAL) {
-            val priorities = BaseModel.taskOrderPriority.value.orEmpty().toMap()
-            val orderedTasks = batches.flatMapIndexed { batchIndex, batch ->
-                batch.map { task -> batchIndex to task }
-            }.sortedBy { (_, task) ->
-                priorities[task.javaClass.simpleName]?.takeIf { it > 0 }?.toLong() ?: Long.MAX_VALUE
-            }
-            val orderedBatches = mutableListOf<MutableList<ModelTask>>()
-            var previousBatchIndex: Int? = null
-            for ((batchIndex, task) in orderedTasks) {
-                // 只合并相邻的同源批次任务，保留手动顺序，不新增原本跨批的并发组合。
-                if (batchIndex != previousBatchIndex) {
-                    orderedBatches.add(mutableListOf())
-                }
-                orderedBatches.last().add(task)
-                previousBatchIndex = batchIndex
-            }
-            return orderedBatches
-        }
-
-        return batches.map { batch ->
-            val positions = batch.indices.filter { batch[it].javaClass in BaseModel.taskOrderModelClasses }
-            if (positions.size < 2) return@map batch
-            val orderedTasks = positions.map { batch[it] }.shuffled()
-            // 默认只重排同批独立模块，保留依赖批次和资源消费模块的原位置。
-            batch.toMutableList().apply {
-                positions.forEachIndexed { index, position -> this[position] = orderedTasks[index] }
-            }
-        }
+        // [LOCAL FEATURE] 执行顺序完全交由 DailyPlan 决定：波次 + 计划优先级 + 依赖。
+        // 不再支持手动排序/同批随机，避免与计划的 MUST_DONE 优先相冲突。
+        return batches
     }
 
     /**
@@ -562,8 +691,9 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             val releaseSlot = { if (slotReleased.compareAndSet(false, true)) limiter.release() }
             job.invokeOnCompletion { releaseSlot() }
             releaseOnReturn = false
+            val totalBudgetMs = if (currentRunMode == RunMode.FULL) 0L else INCREMENTAL_BUDGET_MS
             val outcome = try {
-                awaitTaskOutcome(task, job, taskId, timeout)
+                awaitTaskOutcome(task, job, taskId, timeout, totalBudgetMs)
             } finally {
                 if (!job.isCompleted) {
                     withContext(NonCancellable) {
@@ -608,6 +738,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
         job: Deferred<TaskExecutionOutcome>,
         taskId: String,
         timeoutMs: Long,
+        totalBudgetMs: Long = 0L,
     ): TaskExecutionOutcome {
         val startedAtElapsedMs = SystemClock.elapsedRealtime()
         while (!job.isCompleted) {
@@ -617,10 +748,17 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             val cancelled = job.isCancelled
             val activityUntil = task.executionActivityUntilElapsedMs(job)
                 ?: startedAtElapsedMs
-            val idleMs = (SystemClock.elapsedRealtime() - activityUntil).coerceAtLeast(0L)
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            val idleMs = (nowElapsedMs - activityUntil).coerceAtLeast(0L)
+            val totalElapsedMs = (nowElapsedMs - startedAtElapsedMs).coerceAtLeast(0L)
+            val budgetExceeded = totalBudgetMs > 0L && totalElapsedMs >= totalBudgetMs
             val interrupted = sessionCheck !is AccountSessionCheck.Current || offline || cancelled
-            if (interrupted || idleMs >= timeoutMs) {
+            if (interrupted || idleMs >= timeoutMs || budgetExceeded) {
                 if (job.isCompleted) break
+                if (budgetExceeded && !interrupted && idleMs < timeoutMs) {
+                    Log.record(TAG, "⏳ 任务 $taskId 达到增量预算 ${totalBudgetMs}ms，转待续接")
+                    return TaskExecutionOutcome.DEFERRED
+                }
                 val reason = when {
                     sessionCheck !is AccountSessionCheck.Current -> runSessionCheckDescription(sessionCheck)
                     offline -> "离线模式"

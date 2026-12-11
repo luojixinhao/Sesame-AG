@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.greenFinance
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.task.greenFinance.GreenFinanceRpcCall.taskQuery
 import io.github.aoguai.sesameag.task.greenFinance.GreenFinanceRpcCall.taskTrigger
 import org.json.JSONArray
@@ -117,6 +118,11 @@ class GreenFinance : ModelTask() {
             val mcaGreenLeafResult = result.optJSONObject("mcaGreenLeafResult")
             val greenLeafList = mcaGreenLeafResult?.optJSONArray("greenLeafList")
             if (greenLeafList != null) {
+                // [LOCAL FEATURE] 记录当前可收绿叶数，供 dashboard 展示。
+                MetricStore.put(
+                    MetricStore.Keys.GREEN_FINANCE_GREEN_LEAF_COUNT,
+                    greenLeafList.length().toLong(),
+                )
                 var currentCode: String? = null
                 var bsnIds = JSONArray()
 
@@ -165,6 +171,7 @@ class GreenFinance : ModelTask() {
             val joSelfCollect = JsonUtil.parseJSONObject(s)
             if (joSelfCollect.optBoolean("success")) {
                 val totalCollectPoint = joSelfCollect.optJSONObject("result")?.optInt("totalCollectPoint") ?: 0
+                MetricStore.add(MetricStore.Keys.GREEN_FINANCE_COLLECTED_TODAY, totalCollectPoint.toLong())
                 Log.greenFinance("绿色经营📊收集获得$totalCollectPoint")
             } else {
                 Log.runtime("$TAG.batchSelfCollect", joSelfCollect.optString("resultDesc"))
@@ -435,6 +442,9 @@ class GreenFinance : ModelTask() {
             return
         }
         Log.greenFinance("绿色经营🤩收[$nickname]${JsonUtil.getValueByPath(jsonObject, "result.totalCollectPoint")}金币")
+        JsonUtil.getValueByPath(jsonObject, "result.totalCollectPoint").toLongOrNull()?.let { collected ->
+            MetricStore.add(MetricStore.Keys.GREEN_FINANCE_STOLEN_TODAY, collected)
+        }
     }
 
     private fun extractStealableBsnIds(points: JSONArray): JSONArray {

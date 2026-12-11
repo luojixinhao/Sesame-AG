@@ -50,9 +50,16 @@
     gap: 12px; align-items: start; margin-bottom: 12px;
   }
   .card-row > * { margin-bottom: 0; min-width: 0; }
+  /* 左窄右宽：正在执行进度与本轮日志并排，进度只占 1/4 */
+  .card-row.wide-right { grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); }
+  .card-row.wide-right .progress { align-content: flex-start; }
+  .card-row.wide-right .progress .chip { white-space: normal; }
+  /* 窄列内上下堆叠：正在执行在上、循环继续在下 */
+  .run-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .run-side > * { margin-bottom: 0; }
   /* 窄屏放不下两栏时退回上下排列 */
   @media (max-width: 1080px) {
-    .card-row { grid-template-columns: minmax(0, 1fr); }
+    .card-row, .card-row.wide-right { grid-template-columns: minmax(0, 1fr); }
   }
 
   /* 指标：按功能分组，同一模块的余额与当日数据挨在一起 */
@@ -131,6 +138,7 @@
     background: rgba(210, 153, 34, .12); border-color: #7a5c12; border-left-color: var(--orange);
   }
   .alert.suggest .icon { color: var(--orange); }
+  .alert.suggest .title { color: var(--orange); }
   /* 未归因风控：没有屏蔽任何任务，但请求持续被拒，必须比普通告警更醒目 */
   .alert.danger {
     background: rgba(182, 35, 36, .28); border: 1px solid var(--red);
@@ -430,6 +438,7 @@ const PLAN_KIND_LABELS = {
 const METRIC_GROUPS = [
   ["森林", [
     "forest.currentEnergy", "forest.todayObtained", "forest.todayRobbed",
+    "forest.energyRainToday", "forest.whackMoleToday", "forest.otherObtainedToday",
     "forest.todayCollected", "forest.todayHelped", "forest.todayWatered",
   ]],
   ["农场", [
@@ -437,8 +446,13 @@ const METRIC_GROUPS = [
     "farm.manureSpreadToday", "farm.manureSpreadTodayYeb",
   ]],
   ["庄园家庭", ["farm.familyTotalIntimate", "farm.familyTodayIntimate"]],
-  ["会员", ["member.point", "member.merchantPoint"]],
-  ["芝麻信用", ["sesame.grain"]],
+  ["会员", ["member.point", "member.pointToday", "member.merchantPoint", "member.merchantPointToday"]],
+  ["芝麻信用", [
+    "sesame.grain", "sesame.alchemyGoldToday", "sesame.alchemyGoldBalance",
+    "sesame.alchemyFinishCount", "sesame.alchemyFreeNum", "sesame.alchemyAvailableNum",
+    "sesame.alchemyCost",
+  ]],
+  ["绿色经营", ["greenFinance.greenLeafCount", "greenFinance.collectedToday", "greenFinance.stolenToday"]],
   ["金豆", ["goldenBean.balance"]],
   ["网商银行", ["mybank.welfarePoint"]],
   ["运动", ["sports.todaySteps", "sports.donatedSteps"]],
@@ -450,6 +464,9 @@ const METRIC_LABELS = {
   "forest.todayObtained": ["今日获得", "g"],
   "forest.todayRobbed":   ["今日被收", "g"],
   "forest.currentEnergy": ["当前能量", "g"],
+  "forest.energyRainToday": ["能量雨获得", "g"],
+  "forest.whackMoleToday": ["打地鼠获得", "g"],
+  "forest.otherObtainedToday": ["其他来源", "g"],
   "forest.todayCollected":["今日收取", "g"],
   "forest.todayHelped":   ["今日帮助", "次"],
   "forest.todayWatered":  ["今日浇水", "g"],
@@ -460,8 +477,19 @@ const METRIC_LABELS = {
   "farm.familyTodayIntimate": ["今日亲密度", ""],
   "farm.familyTotalIntimate": ["总亲密度", ""],
   "member.point": ["会员积分", ""],
+  "member.pointToday": ["积分今日新增", ""],
   "member.merchantPoint": ["商家积分", ""],
+  "member.merchantPointToday": ["商家今日新增", ""],
   "sesame.grain": ["芝麻粒", ""],
+  "sesame.alchemyGoldToday": ["今日炼金产出", "金"],
+  "sesame.alchemyGoldBalance": ["炼金金余额", "金"],
+  "sesame.alchemyFinishCount": ["炼金完成", "次"],
+  "sesame.alchemyFreeNum": ["免费剩余", "次"],
+  "sesame.alchemyAvailableNum": ["可用次数", "次"],
+  "sesame.alchemyCost": ["炼金消耗", "粒"],
+  "greenFinance.greenLeafCount": ["可收绿叶", ""],
+  "greenFinance.collectedToday": ["今日自收", "金币"],
+  "greenFinance.stolenToday": ["今日好友", "金币"],
   "goldenBean.balance": ["金豆", ""],
   "mybank.welfarePoint": ["福利金", ""],
   "sports.todaySteps": ["今日步数", "步"],
@@ -714,42 +742,56 @@ function renderAlerts(risk) {
   //
   // 只展示当天的条目：后端已按天清理，这里再按本地日期兜底过滤，
   // 避免旧状态文件（升级前的导出）把 12-07 的命中一直挂在 12-08 的面板上。
+  //
+  // OFFLINE 会话级信号不再展示：单个接口的 2000/登录超时无法定位到具体小项，
+  // 后端只触发重登、不记录未归因；旧版状态文件里的历史条目也在这里一并过滤，
+  // 否则同一类“登录超时”会把面板刷满一屏无法处理的告警。
   const localDayKey = (ms) => {
     const d = new Date(Number(ms));
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   };
   const now = new Date();
   const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  unattributed.filter(u => u.atMs && localDayKey(u.atMs) === todayKey).forEach(u => {
-    const times = Number(u.count) > 1 ? ` ｜ 已发生 ${esc(u.count)} 次` : "";
-    out.push(`<div class="alert danger">
-      <div class="icon">⛔</div>
-      <div class="body">
-        <div class="title">风控命中但无法定位到具体小项（未屏蔽任何任务）</div>
-        <div class="meta">
-          ${esc(u.level || "")}${u.code ? ` ｜ ${esc(u.code)}` : ""} ｜ 最近 ${fmtTime(u.atMs)}${times}
+  unattributed
+    .filter(u => u.atMs && localDayKey(u.atMs) === todayKey && u.level !== "OFFLINE")
+    .forEach(u => {
+      const times = Number(u.count) > 1 ? ` ｜ 已发生 ${esc(u.count)} 次` : "";
+      out.push(`<div class="alert danger">
+        <div class="icon">⛔</div>
+        <div class="body">
+          <div class="title">风控命中但无法定位到具体小项（未屏蔽任何任务）</div>
+          <div class="meta">
+            ${esc(u.level || "")}${u.code ? ` ｜ ${esc(u.code)}` : ""} ｜ 最近 ${fmtTime(u.atMs)}${times}
+          </div>
+          ${u.message ? `<div class="meta">${esc(u.message)}</div>` : ""}
+          ${u.source ? `<div class="meta mono">来源 ${esc(u.source)}</div>` : ""}
+          <div class="meta">该请求可能持续被拒绝，请把“来源”反馈以补充精确归因规则。</div>
         </div>
-        ${u.message ? `<div class="meta">${esc(u.message)}</div>` : ""}
-        ${u.source ? `<div class="meta mono">来源 ${esc(u.source)}</div>` : ""}
-        <div class="meta">该请求可能持续被拒绝，请把“来源”反馈以补充精确归因规则。</div>
-      </div>
-    </div>`);
-  });
+      </div>`);
+    });
 
   blocked.forEach(b => {
     const isPause = b.state === "暂停";
     const days = Number(b.blockDays) || 0;
-    const scope = days > 0 ? `${days} 天` : (b.remainingText || "退避");
+    const code = String(b.blockReason || "").trim();
+    const remain = String(b.remainingText || "退避").replace(/分$/, "分钟");
+    // 只有从服务端文案解析出“N 天”的 PUNISH 才是支付宝侧明确惩罚；
+    // 1009（验证）、2000（登录超时）、频控的时长都是本模块自己的退避阶梯，
+    // 只代表“服务端拒绝了这次请求”，不能读成“服务端限制这么久”。
+    const action = days > 0
+      ? `服务端明确限制 ${days} 天`
+      : `${isPause ? "本地暂停" : "本地退避"} ${esc(remain)}${code ? `（服务端返回 ${esc(code)}）` : ""}`;
     const title = b.modelLevel
-      ? `${esc(b.name || b.model)} · 整个模块${isPause ? "已暂停" : "被限制"} ${esc(scope)}`
-      : `${esc(b.name || b.item)} · ${isPause ? "已暂停" : "被服务端限制"} ${esc(scope)}`;
-    out.push(`<div class="alert">
-      <div class="icon">⚠</div>
+      ? `${esc(b.name || b.model)} · 整个模块${days > 0 ? "被" : ""}${action}`
+      : `${esc(b.name || b.item)} · ${action}`;
+    // 真正的服务端惩罚用红色（danger），本模块自己的退避用橙色（suggest）。
+    out.push(`<div class="alert ${days > 0 ? "danger" : "suggest"}">
+      <div class="icon">${days > 0 ? "⚠" : "⏳"}</div>
       <div class="body">
         <div class="title">${title}</div>
         <div class="meta">
           ${esc(b.item)} ｜ 到期 ${fmtTime(b.blockedUntilMs)}
-          ${b.blockReason ? ` ｜ ${esc(b.blockReason)}` : ""}
+          ${days > 0 && code ? ` ｜ ${esc(code)}` : ""}
           ${b.blockedSource ? ` ｜ 来源 ${esc(b.blockedSource)}` : ""}
         </div>
       </div>
@@ -766,20 +808,25 @@ function renderAlerts(risk) {
     </div>`);
   });
 
-  // [LOCAL FEATURE] 循环继续：上一轮命中风控的大项会被排到队尾，
-  // 下一轮从它之后开始跑，避免整轮时间都耗在确定被拒的模块上。
-  const rotation = risk && risk.rotationStartModel;
-  if (rotation) {
-    out.push(`<div class="alert suggest">
-      <div class="icon">↻</div>
-      <div class="body">
-        <div class="title">循环继续已启用</div>
-        <div class="meta">上一轮「${esc(rotation)}」命中风控，下一轮从它之后的大项开始跑；屏蔽到期后自动回到默认顺序。</div>
-      </div>
-    </div>`);
-  }
-
   return out.length ? `<div class="alerts">${out.join("")}</div>` : "";
+}
+
+/**
+ * [LOCAL FEATURE] 循环继续：上一轮命中风控的大项会被排到队尾，
+ * 下一轮从它之后开始跑，避免整轮时间都耗在确定被拒的模块上。
+ *
+ * 单独成卡，放在「正在执行」下面的窄列里，执行进度与顺序调整一起看。
+ */
+function renderRotationAlert(risk) {
+  const rotation = risk && risk.rotationStartModel;
+  if (!rotation) return "";
+  return `<div class="alert suggest">
+    <div class="icon">↻</div>
+    <div class="body">
+      <div class="title">循环继续已启用</div>
+      <div class="meta">上一轮「${esc(rotation)}」命中风控，下一轮从它之后的大项开始跑；屏蔽到期后自动回到默认顺序。</div>
+    </div>
+  </div>`;
 }
 
 /**
@@ -1322,6 +1369,15 @@ function renderDeviceBody(core, deviceId, data) {
     ? `<div class="card-row">${metricsHtml}${roundsHtml}</div>`
     : metricsHtml + roundsHtml;
 
+  // 正在执行（含循环继续提示）与本轮 record.log 并排：窄列只占 1/4，日志吃满剩余宽度。
+  // 没有日志时不套两栏容器，避免独占的 1/4 空位。
+  const runSide = renderProgress(data || {}) + renderRotationAlert(core.risk);
+  const sideHtml = runSide ? `<div class="run-side">${runSide}</div>` : "";
+  const logHtml = renderRecordLog(data || {});
+  const runRow = sideHtml && logHtml
+    ? `<div class="card-row wide-right">${sideHtml}${logHtml}</div>`
+    : sideHtml + logHtml;
+
   // 今日计划与日结报告并排，放在 record.log 之后：
   // 日志是过程证据，计划/结算才是不用展开折叠块就能看到的结论。
   const planHtml = renderDailyPlan(data || {});
@@ -1333,9 +1389,8 @@ function renderDeviceBody(core, deviceId, data) {
   return [
     notice,
     topRow,
-    renderRecordLog(data || {}),
+    runRow,
     planRow,
-    renderProgress(data || {}),
     renderAlerts(core.risk),
     majors.map(m => renderMajor(m, deviceId, roundIndex, exactNames)).join("") || `<div class="empty-device">暂无大项数据</div>`,
   ].join("");

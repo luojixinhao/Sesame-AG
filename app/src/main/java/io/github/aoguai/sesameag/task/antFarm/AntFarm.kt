@@ -80,6 +80,8 @@ import io.github.aoguai.sesameag.util.JsonUtil
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.RandomUtil
 import io.github.aoguai.sesameag.util.ResChecker
+import io.github.aoguai.sesameag.core.guard.ErrorKind
+import io.github.aoguai.sesameag.core.guard.ErrorPolicy
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
 import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.util.TimeCounter
@@ -4658,7 +4660,6 @@ modelFields.addField(
         val code = extractFarmRpcErrorCode(jo)
         return when {
             code == "331" ||
-                code == "1009" ||
                 isFarmTaskQuotaReachedResponse(jo) ||
                 code == "CAMP_TRIGGER_ERROR" ||
                 code == "DRAW_MACHINE07" ->
@@ -6803,10 +6804,12 @@ modelFields.addField(
         jo: JSONObject,
         authLikeSnapshot: ApplicationHookConstants.AuthLikeOfflineSnapshot?
     ): Boolean {
+        // 1009 不再单独硬编码：统一由 ErrorPolicy 判为 VERIFY，与其它模块保持一致。
         val code = extractFarmRpcErrorCode(jo)
         val riskContext = resolveSpecialFoodRiskContext(jo, authLikeSnapshot)
-        return code == "1009" ||
-            riskContext.sourceCode == "1009" ||
+        val verify = ErrorPolicy.classify(code, jo.optString("memo")).kind == ErrorKind.VERIFY ||
+            ErrorPolicy.classify(riskContext.sourceCode, riskContext.sourceMessage).kind == ErrorKind.VERIFY
+        return verify ||
             RpcOfflineRisk.isOfflineRisk(riskContext.sourceCode, riskContext.sourceMessage) ||
             (code == "I07" && riskContext.sourceMethod == SPECIAL_FOOD_USE_FARM_FOOD_RPC && authLikeSnapshot != null)
     }

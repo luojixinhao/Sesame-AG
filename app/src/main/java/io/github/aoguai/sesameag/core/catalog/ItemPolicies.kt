@@ -118,8 +118,8 @@ object ItemPolicies {
         val switchAndParam = buildMap {
         // ---------- 基础 ----------
         putAll(params("BaseModel",
-            "checkInterval", "offlineCooldown", "taskExecutionRounds",
-            "taskMaxConcurrency", "taskOrderMode", "taskOrderPriority", "taskTimeout",
+            "checkInterval", "riskMode", "dailyDeadline", "offlineCooldown", "taskExecutionRounds",
+            "taskMaxConcurrency", "taskTimeout",
             "modelSleepTime", "execAtTimeList", "wakenAtTimeList", "energyTime",
             "timedTaskModel", "waitWhenException", "exceptionPauseThreshold",
             "setMaxErrorCount", "logTotalSizeCapMb", "sendHookDataUrl", "toastPerfix",

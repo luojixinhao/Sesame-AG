@@ -97,6 +97,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import io.github.aoguai.sesameag.core.config.ConfigFieldPolicy
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -686,7 +687,15 @@ private fun ModelList(
             }
             items(group.models, key = { it.code }) { model ->
                 ListItem(
-                    supportingContent = { Text("${model.fields.size} 个字段") },
+                    supportingContent = {
+                        Text(
+                            if (model.code == "BaseModel") {
+                                "${ConfigFieldPolicy.SIMPLE_BASE_FIELDS.size} 个常用字段"
+                            } else {
+                                "${model.fields.size} 个字段"
+                            },
+                        )
+                    },
                     trailingContent = {
                         if (model.fields.any { state.savedValues[it.key] != state.drafts[it.key] }) {
                             Text("已修改", color = MaterialTheme.colorScheme.primary)
@@ -725,6 +734,19 @@ private fun ModelFields(
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
+    var showAdvanced by rememberSaveable(model.code) { mutableStateOf(false) }
+    val visibleFields = remember(model.code, model.fields, showAdvanced) {
+        when {
+            showAdvanced -> model.fields
+            model.code == "BaseModel" ->
+                model.fields.filter { it.key.fieldCode in ConfigFieldPolicy.SIMPLE_BASE_FIELDS }
+            else -> model.fields.filter { field ->
+                field.key.fieldCode == "enable" ||
+                    (field.type == "BOOLEAN" &&
+                        field.key.fieldCode !in ConfigFieldPolicy.DERIVED_MODULE_FIELDS)
+            }
+        }
+    }
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize(),
@@ -734,7 +756,31 @@ private fun ModelFields(
         item {
             Text(model.name, style = MaterialTheme.typography.titleLarge)
         }
-        items(model.fields, key = { "${it.key.modelCode}-${it.key.fieldCode}" }) { field ->
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("只显示常用设置", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (model.code == "BaseModel") {
+                            "关闭时只保留调度、风控、日结等日常字段；高级项包含日志、调试、并发等。"
+                        } else {
+                            "关闭时只保留总开关和功能开关；高级项包含好友、策略、间隔等参数。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = showAdvanced,
+                    onCheckedChange = { showAdvanced = it },
+                )
+            }
+        }
+        items(visibleFields, key = { "${it.key.modelCode}-${it.key.fieldCode}" }) { field ->
             FieldEditor(
                 field = field,
                 value = state.drafts[field.key].orEmpty(),
@@ -778,8 +824,6 @@ private fun FieldEditor(
     onRunAction: () -> Unit,
 ) {
     val hasTodayFlag = field.todayClearableFlagKeys.isNotEmpty()
-    val isTaskOrder = field.key.modelCode == BaseModel::class.java.simpleName &&
-        field.key.fieldCode == BaseModel.taskOrderPriority.code
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = if (hasTodayFlag) {
@@ -872,7 +916,7 @@ private fun FieldEditor(
             "TEXT", "READ_TEXT" -> ReadOnlyValue(decodeJsonString(value))
             "URL_TEXT" -> UrlValue(decodeJsonString(value))
             "SELECT" -> ValueButton(selectionSummary(value)) { onOpenSelection(false) }
-            "SELECT_AND_COUNT" -> ValueButton(mapSummary(value, if (isTaskOrder) "顺序" else "次数")) {
+            "SELECT_AND_COUNT" -> ValueButton(mapSummary(value, "次数")) {
                 onOpenSelection(true)
             }
             "FRIEND_SELECTION", "FRIEND_SELECTION_COUNT" -> ValueButton(friendSummary(value, field.type)) {
@@ -1088,8 +1132,6 @@ private fun SelectionEditorDialog(
     var values by rememberSaveable(request.field.key.modelCode, request.field.key.fieldCode, value) {
         mutableStateOf(parseSelectionValues(value, request))
     }
-    val isTaskOrder = request.field.key.modelCode == BaseModel::class.java.simpleName &&
-        request.field.key.fieldCode == BaseModel.taskOrderPriority.code
     val options = (optionsState as? FieldOptionsState.Ready)?.options.orEmpty()
     val filtered = options.filter { it.name.contains(search, true) || it.id.contains(search, true) }
 
@@ -1142,7 +1184,6 @@ private fun SelectionEditorDialog(
                                 selected = option.id in values,
                                 count = values[option.id],
                                 withCount = request.withCount,
-                                isOrder = isTaskOrder,
                                 onChange = { selected, count ->
                                     values = if (selected) {
                                         values + (option.id to count)
@@ -1158,8 +1199,7 @@ private fun SelectionEditorDialog(
                     TextButton(onClick = onDismiss) { Text("取消") }
                     TextButton(
                         onClick = { onSave(serializeSelectionValues(values, request)) },
-                        enabled = optionsState is FieldOptionsState.Ready &&
-                            (!isTaskOrder || values.values.all { it > 0 }),
+                        enabled = optionsState is FieldOptionsState.Ready,
                     ) { Text("完成") }
                 }
             }
@@ -1173,7 +1213,6 @@ private fun SelectionOptionRow(
     selected: Boolean,
     count: Int?,
     withCount: Boolean,
-    isOrder: Boolean,
     onChange: (Boolean, Int) -> Unit,
 ) {
     ListItem(
@@ -1186,24 +1225,11 @@ private fun SelectionOptionRow(
         },
         trailingContent = if (withCount && selected) {
             {
-                var orderText by rememberSaveable(option.id) { mutableStateOf((count ?: 1).toString()) }
-                val invalidOrder = isOrder && orderText.toIntOrNull()?.let { it > 0 } != true
                 OutlinedTextField(
-                    value = if (isOrder) orderText else (count ?: 1).toString(),
-                    onValueChange = { raw ->
-                        if (isOrder) {
-                            orderText = raw
-                            onChange(true, raw.toIntOrNull()?.takeIf { it > 0 } ?: 0)
-                        } else {
-                            raw.toIntOrNull()?.let { onChange(true, it) }
-                        }
-                    },
-                    modifier = Modifier.width(if (isOrder) 112.dp else 88.dp),
-                    label = { Text(if (isOrder) "顺序" else "次数") },
-                    isError = invalidOrder,
-                    supportingText = if (invalidOrder) {
-                        { Text("请输入正整数") }
-                    } else null,
+                    value = (count ?: 1).toString(),
+                    onValueChange = { raw -> raw.toIntOrNull()?.let { onChange(true, it) } },
+                    modifier = Modifier.width(88.dp),
+                    label = { Text("次数") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )

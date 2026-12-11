@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antForest
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.task.TaskExecutionReport
@@ -130,6 +131,8 @@ object WhackMole {
             if (ResChecker.checkRes(TAG, settleResp)) {
                 val total = settleResp.optInt("totalEnergy", 0)
                 Log.forest("森林能量⚡️[拼手速完成(打${settlementIds.size}个) 总能量+${total}g]")
+                // [LOCAL FEATURE] 记录今日打地鼠获得，供 dashboard 单列展示。
+                MetricStore.add(MetricStore.Keys.FOREST_WHACK_MOLE_TODAY, total.toLong())
                 return true
             }
             Log.error(TAG, "拼手速结算未通过，本局配置=$config，地鼠=$moleInfoArray，普通地鼠=$settlementIds，开局响应后耗时=${System.currentTimeMillis() - startedAt}ms")

@@ -33,6 +33,12 @@ object MetricStore {
         const val FOREST_TODAY_COLLECTED = "forest.todayCollected"
         const val FOREST_TODAY_HELPED = "forest.todayHelped"
         const val FOREST_TODAY_WATERED = "forest.todayWatered"
+        /** 今日能量雨结算获得（g）。 */
+        const val FOREST_ENERGY_RAIN_TODAY = "forest.energyRainToday"
+        /** 今日打地鼠结算获得（g）。 */
+        const val FOREST_WHACK_MOLE_TODAY = "forest.whackMoleToday"
+        /** 今日其他来源获得 = 今日获得 - 能量雨 - 打地鼠；导出时派生，不落盘。 */
+        const val FOREST_OTHER_OBTAINED_TODAY = "forest.otherObtainedToday"
 
         // 农场
         const val FARM_FERTILIZER_BALANCE = "farm.fertilizerBalance"
@@ -46,9 +52,27 @@ object MetricStore {
         // 会员
         const val MEMBER_POINT = "member.point"
         const val MEMBER_MERCHANT_POINT = "member.merchantPoint"
+        /** 当日首次观测到的会员积分余额；今日新增按它与当前余额的差计算。 */
+        const val MEMBER_POINT_DAY_START = "member.pointDayStart"
+        const val MEMBER_POINT_TODAY = "member.pointToday"
+        const val MEMBER_MERCHANT_POINT_DAY_START = "member.merchantPointDayStart"
+        const val MEMBER_MERCHANT_POINT_TODAY = "member.merchantPointToday"
 
         // 芝麻信用
         const val SESAME_GRAIN = "sesame.grain"
+
+        // 芝麻炼金
+        const val SESAME_ALCHEMY_GOLD_TODAY = "sesame.alchemyGoldToday"
+        const val SESAME_ALCHEMY_GOLD_BALANCE = "sesame.alchemyGoldBalance"
+        const val SESAME_ALCHEMY_FINISH_COUNT = "sesame.alchemyFinishCount"
+        const val SESAME_ALCHEMY_FREE_NUM = "sesame.alchemyFreeNum"
+        const val SESAME_ALCHEMY_AVAILABLE_NUM = "sesame.alchemyAvailableNum"
+        const val SESAME_ALCHEMY_COST = "sesame.alchemyCost"
+
+        // 绿色经营
+        const val GREEN_FINANCE_GREEN_LEAF_COUNT = "greenFinance.greenLeafCount"
+        const val GREEN_FINANCE_COLLECTED_TODAY = "greenFinance.collectedToday"
+        const val GREEN_FINANCE_STOLEN_TODAY = "greenFinance.stolenToday"
 
         // 金豆
         const val GOLDEN_BEAN = "goldenBean.balance"
@@ -82,6 +106,18 @@ object MetricStore {
         Keys.SPORTS_TODAY_STEPS,
         Keys.SPORTS_DONATED_STEPS,
         Keys.OCEAN_CLEAN_TODAY,
+        Keys.FOREST_ENERGY_RAIN_TODAY,
+        Keys.FOREST_WHACK_MOLE_TODAY,
+        Keys.FOREST_OTHER_OBTAINED_TODAY,
+        Keys.MEMBER_POINT_DAY_START,
+        Keys.MEMBER_POINT_TODAY,
+        Keys.MEMBER_MERCHANT_POINT_DAY_START,
+        Keys.MEMBER_MERCHANT_POINT_TODAY,
+        Keys.SESAME_ALCHEMY_GOLD_TODAY,
+        Keys.SESAME_ALCHEMY_FREE_NUM,
+        Keys.SESAME_ALCHEMY_AVAILABLE_NUM,
+        Keys.GREEN_FINANCE_COLLECTED_TODAY,
+        Keys.GREEN_FINANCE_STOLEN_TODAY,
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -182,6 +218,53 @@ object MetricStore {
         mutate(ownerKey(userId)) { snapshot ->
             snapshot.values[key] = (snapshot.values[key] ?: 0L) + delta
             snapshot.updatedAt[key] = System.currentTimeMillis()
+        }
+    }
+
+    /** 批量写入指标，避免一次查询触发多次落盘。null 值忽略。 */
+    @JvmStatic
+    fun putAll(
+        values: Map<String, Long?>,
+        userId: String? = null,
+    ) {
+        if (values.isEmpty()) return
+        mutate(ownerKey(userId)) { snapshot ->
+            val now = System.currentTimeMillis()
+            values.forEach { (key, value) ->
+                if (key.isBlank() || value == null) return@forEach
+                snapshot.values[key] = value
+                snapshot.updatedAt[key] = now
+            }
+        }
+    }
+
+    /**
+     * 记录余额类指标，并维护“日初基线 → 今日增量”。
+     *
+     * 当日第一次观测时把 [value] 记为 [baselineKey]；之后 [deltaKey] = 当前余额 - 日初基线，
+     * 余额被消耗导致下降时按 0 处理。跨天由 [DAILY_KEYS] 清空后重新建基线。
+     */
+    @JvmStatic
+    fun observeDailyDelta(
+        balanceKey: String,
+        baselineKey: String,
+        deltaKey: String,
+        value: Long?,
+        userId: String? = null,
+    ) {
+        if (value == null || value < 0L) return
+        if (balanceKey.isBlank() || baselineKey.isBlank() || deltaKey.isBlank()) return
+        mutate(ownerKey(userId)) { snapshot ->
+            val now = System.currentTimeMillis()
+            if (snapshot.values[baselineKey] == null) {
+                snapshot.values[baselineKey] = value
+                snapshot.updatedAt[baselineKey] = now
+            }
+            val start = snapshot.values[baselineKey] ?: value
+            snapshot.values[balanceKey] = value
+            snapshot.updatedAt[balanceKey] = now
+            snapshot.values[deltaKey] = (value - start).coerceAtLeast(0L)
+            snapshot.updatedAt[deltaKey] = now
         }
     }
 

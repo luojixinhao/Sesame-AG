@@ -2958,7 +2958,7 @@ class AntSports : ModelTask() {
             code in setOf("20020012", "TASK_ID_INVALID", "ILLEGAL_ARGUMENT", "PROMISE_TEMPLATE_NOT_EXIST") ->
                 TaskRpcFailureType.NON_RETRYABLE_INVALID
 
-            code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR", "1009", "I07", "USER_FREQUENTLY_LOCK") ||
+            code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR", "USER_FREQUENTLY_LOCK") ||
                 isSportsFailureMarkedRetryable(result) ->
                 TaskRpcFailureType.RETRYABLE_RPC
 
@@ -2999,11 +2999,11 @@ class AntSports : ModelTask() {
     }
 
     private fun shouldTemporarilyStopSportsTask(errorCode: String): Boolean =
-        errorCode in setOf("1009", "I07", "USER_FREQUENTLY_LOCK")
+        errorCode in setOf("I07", "USER_FREQUENTLY_LOCK")
 
     private fun shouldCooldownSportsHomeBubbleTask(result: JSONObject): Boolean {
         val errorCode = extractSportsHomeBubbleErrorCode(result)
-        return errorCode in setOf("CAMP_TRIGGER_ERROR", "1009", "I07")
+        return errorCode in setOf("CAMP_TRIGGER_ERROR", "I07")
     }
 
     private fun buildSportsHomeBubbleCandidates(data: JSONObject): JSONArray {

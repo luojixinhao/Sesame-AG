@@ -519,7 +519,7 @@ class MyBankWelfare : ModelTask() {
                 message in setOf("参数错误", "模板不存在", "任务ID非法") ->
                 TaskRpcFailureType.NON_RETRYABLE_INVALID
 
-            code in setOf("3000", "1009", "I07", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
+            code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
                 message in setOf("系统繁忙", "请稍后再试", "操作频繁", "请重试") ||
                 isRetryableMarked(response) ->
                 TaskRpcFailureType.RETRYABLE_RPC
@@ -1101,7 +1101,7 @@ class MyBankWelfare : ModelTask() {
                     ) ->
                     TaskRpcFailureType.NON_RETRYABLE_INVALID
 
-                code in setOf("3000", "1009", "I07", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
+                code in setOf("3000", "REMOTE_INVOKE_EXCEPTION", "OP_REPEAT_CHECK", "SYSTEM_BUSY", "NETWORK_ERROR") ||
                     message in setOf("系统繁忙", "请稍后再试", "操作频繁", "请重试") ||
                     isRetryableMarked(response) ->
                     TaskRpcFailureType.RETRYABLE_RPC
