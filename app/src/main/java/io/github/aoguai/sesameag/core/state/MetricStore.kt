@@ -207,6 +207,22 @@ object MetricStore {
         }
     }
 
+    /** 仅当新值大于当前值时写入，用于“今日最大值”这类单调指标。 */
+    @JvmStatic
+    fun putMax(
+        key: String,
+        value: Long?,
+        userId: String? = null,
+    ) {
+        if (value == null || key.isBlank()) return
+        mutate(ownerKey(userId)) { snapshot ->
+            val current = snapshot.values[key]
+            if (current != null && value <= current) return@mutate
+            snapshot.values[key] = value
+            snapshot.updatedAt[key] = System.currentTimeMillis()
+        }
+    }
+
     /** 累加当日类指标（如今日获得肥料）。 */
     @JvmStatic
     fun add(

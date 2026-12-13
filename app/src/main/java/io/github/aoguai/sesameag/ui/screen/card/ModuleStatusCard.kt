@@ -8,14 +8,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +30,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -42,7 +39,6 @@ import io.github.aoguai.sesameag.data.General
 import io.github.aoguai.sesameag.ui.compose.CommonAlertDialog
 import io.github.aoguai.sesameag.ui.extension.openUrl
 import io.github.aoguai.sesameag.ui.permissions.PermissionHealthSnapshot
-import io.github.aoguai.sesameag.ui.permissions.PermissionRequirement
 import io.github.aoguai.sesameag.ui.screen.components.DelayedLoadingIndicator
 import io.github.aoguai.sesameag.ui.viewmodel.MainViewModel
 import io.github.aoguai.sesameag.util.ModuleStatus.MIN_SUPPORTED_LIBXPOSED_API
@@ -51,19 +47,12 @@ import io.github.aoguai.sesameag.util.ModuleStatus.MIN_SUPPORTED_LIBXPOSED_API
 fun ModuleStatusCard(
     status: MainViewModel.ModuleStatus,
     permissionHealth: PermissionHealthSnapshot,
-    hasActiveUser: Boolean,
     onExternalNavigation: () -> Unit,
     onDialogVisibilityChange: (Boolean) -> Unit,
-    isLegalAccepted: Boolean,
-    isSavingLegalAcceptance: Boolean,
     onRefresh: () -> Unit,
-    onLegalAcceptedChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     var showActivationSteps by rememberSaveable { mutableStateOf(false) }
-    val canConfirmLegal = (!hasActiveUser ||
-        permissionHealth.item(PermissionRequirement.MODULE_FILE)?.isGranted == true) &&
-        !isSavingLegalAcceptance
     val title = when (status) {
         MainViewModel.ModuleStatus.Loading -> "正在检查模块"
         MainViewModel.ModuleStatus.NotActivated -> "模块未激活"
@@ -120,8 +109,6 @@ fun ModuleStatusCard(
                     Text(
                         when {
                             !permissionHealth.areRequiredPermissionsGranted -> "必需权限未就绪"
-                            isSavingLegalAcceptance -> "正在保存协议确认"
-                            !isLegalAccepted -> "请勾选使用协议"
                             else -> "正在确认激活条件"
                         },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -153,7 +140,6 @@ fun ModuleStatusCard(
                             showActivationSteps = true
                         }
                     },
-                    enabled = !isSavingLegalAcceptance,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
                     Text(
@@ -163,33 +149,15 @@ fun ModuleStatusCard(
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null)
                 }
             }
-            Column {
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
-                        value = isLegalAccepted,
-                        enabled = canConfirmLegal,
-                        role = Role.Checkbox,
-                        onValueChange = onLegalAcceptedChange,
-                    ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(checked = isLegalAccepted, onCheckedChange = null, enabled = canConfirmLegal)
-                    Text(
-                        "我已阅读、理解并接受 LICENSE 与 LEGAL 中的相关说明",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        onClick = { onExternalNavigation(); context.openUrl("https://github.com/Sesame-AG/Sesame-AG/blob/dev/LICENSE") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text("LICENSE") }
-                    TextButton(
-                        onClick = { onExternalNavigation(); context.openUrl("https://github.com/Sesame-AG/Sesame-AG/blob/dev/LEGAL.md") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text("LEGAL") }
-                }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { onExternalNavigation(); context.openUrl("https://github.com/Sesame-AG/Sesame-AG/blob/dev/LICENSE") },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("LICENSE") }
+                TextButton(
+                    onClick = { onExternalNavigation(); context.openUrl("https://github.com/Sesame-AG/Sesame-AG/blob/dev/LEGAL.md") },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("LEGAL") }
             }
         }
     }

@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.task.greenFinance
 
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.guard.ItemContext
 import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.task.greenFinance.GreenFinanceRpcCall.taskQuery
 import io.github.aoguai.sesameag.task.greenFinance.GreenFinanceRpcCall.taskTrigger
@@ -153,8 +155,8 @@ class GreenFinance : ModelTask() {
             signIn("PLAY102632271")
             signIn("PLAY102232206")
             behaviorTick()
-            donation()
-            batchStealFriend()
+            inItem("greenFinanceDonation") { donation() }
+            inItem("greenFinancePointFriend") { batchStealFriend() }
             prizes()
             doTask("AP13159535", TAG, "绿色经营📊")
         } catch (th: Throwable) {
@@ -214,12 +216,22 @@ class GreenFinance : ModelTask() {
     }
 
     private suspend fun behaviorTick() {
-        if (greenFinanceLsxd?.value == true) doTick("lsxd")
-        if (greenFinanceLscg?.value == true) doTick("lscg")
-        if (greenFinanceLswl?.value == true) doTick("lswl")
-        if (greenFinanceLsbg?.value == true) doTick("lsbg")
-        if (greenFinanceWdxd?.value == true) doTick("wdxd")
+        if (greenFinanceLsxd?.value == true) inItem("greenFinanceLsxd") { doTick("lsxd") }
+        if (greenFinanceLscg?.value == true) inItem("greenFinanceLscg") { doTick("lscg") }
+        if (greenFinanceLswl?.value == true) inItem("greenFinanceLswl") { doTick("lswl") }
+        if (greenFinanceLsbg?.value == true) inItem("greenFinanceLsbg") { doTick("lsbg") }
+        if (greenFinanceWdxd?.value == true) inItem("greenFinanceWdxd") { doTick("wdxd") }
     }
+
+    /**
+     * [LOCAL FEATURE] 绿色经营的多个小项共用 `GreenFinanceTickService.submitTick`，
+     * 请求参数里的 `firstBehaviorType` 在响应回调阶段已不可见，只能由调用点声明归属。
+     * 不标注时风控只能记成模块级，无法屏蔽到具体打卡分类。
+     */
+    private suspend fun <T> inItem(
+        fieldCode: String,
+        block: suspend () -> T,
+    ): T = ItemContext.withSuspend(ItemKey("GreenFinance", fieldCode), block)
 
     private suspend fun doTick(type: String) {
         try {

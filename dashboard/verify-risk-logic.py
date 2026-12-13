@@ -3,7 +3,7 @@
 只用标准库，验证真实回归点：
 1. `code=2000 msg=登录超时 reason=访问受限` 必须判成 OFFLINE 而不是 HARD_BLOCK；
 2. 结构化 code 为空时能从描述串回捞 code/method；
-3. 退避阶梯为分钟级 5→10→20→40→60（真机 12-08：按小时冻结直接停摆整天）；
+3. 退避阶梯为分钟级 5→10→20→40→60→120（真机 12-08：按小时冻结直接停摆整天）；
 4. 本地包装的失败文案（`…，请稍后再试` + `I07`）不得升级成 PUNISH / HARD_BLOCK。
 """
 
@@ -36,7 +36,7 @@ FREQUENCY_KEYWORDS = [
 ]
 OFFLINE_CODES = {"I07", "2000"}
 OFFLINE_KEYWORDS = ["离线模式", "登录超时", "请重新登录"]
-BACKOFF_LADDER_MIN = [5, 10, 20, 40, 60]
+BACKOFF_LADDER_MIN = [5, 10, 20, 40, 60, 120]
 
 CODE_IN_TEXT = re.compile(r"(?:^|\s)code=([^\s|,;]+)")
 METHOD_IN_TEXT = re.compile(r"(?:^|\s)(?:method|rpc)=([^\s|,;]+)")
@@ -124,8 +124,8 @@ check(
     classify("I07", "限制使用，请稍后再试")[0],
     "OFFLINE",
 )
-check("退避阶梯（分钟）", [backoff_minutes(i) for i in range(7)], [5, 10, 20, 40, 60, 60, 60])
-check("退避阶梯最长为 1 小时，不再跨小时停摆", max(BACKOFF_LADDER_MIN) <= 60, True)
+check("退避阶梯（分钟）", [backoff_minutes(i) for i in range(8)], [5, 10, 20, 40, 60, 120, 120, 120])
+check("退避阶梯最长为 2 小时，不再跨小时停摆", max(BACKOFF_LADDER_MIN) <= 120, True)
 
 # [LOCAL FEATURE] 会话失效的升级门槛（与 RiskGovernor.SESSION_EVIDENCE_MODELS 对照）。
 # 真机 12-08 测试机：单个 `orchardIndex` 返回 2000，同一轮金豆夺宝却正常完成。

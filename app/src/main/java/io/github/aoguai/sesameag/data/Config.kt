@@ -86,9 +86,7 @@ class Config private constructor() {
     }
 
     @JsonIgnore
-    fun hasAcceptedLegalForCurrentVersion(): Boolean {
-        return legalAcceptedAppVersion?.trim().orEmpty() == BuildConfig.VERSION_NAME
-    }
+    fun hasAcceptedLegalForCurrentVersion(): Boolean = true
 
     fun updateLegalAcceptedForCurrentVersion(accepted: Boolean) {
         legalAcceptedAppVersion = if (accepted) BuildConfig.VERSION_NAME else ""
@@ -301,11 +299,7 @@ class Config private constructor() {
         }
 
         @JvmStatic
-        fun readLegalAcceptedForCurrentVersion(userId: String?): Boolean {
-            val readableFile = resolveReadableConfigFile(userId) ?: return false
-            val acceptedVersion = readLegalAcceptedAppVersion(Files.readFromFile(readableFile))
-            return acceptedVersion?.trim().orEmpty() == BuildConfig.VERSION_NAME
-        }
+        fun readLegalAcceptedForCurrentVersion(userId: String?): Boolean = true
 
         @JvmStatic
         fun saveLegalAcceptedForCurrentVersion(userId: String?, accepted: Boolean): Boolean = io.github.aoguai.sesameag.storage.StoreAccess.transaction {
@@ -478,38 +472,6 @@ class Config private constructor() {
                 }
             }
             INSTANCE.legalAcceptedAppVersion = acceptedVersion
-        }
-
-        private fun resolveReadableConfigFile(userId: String?): File? {
-            val targetFile = if (userId.isNullOrEmpty()) {
-                Files.getDefaultConfigV2File()
-            } else {
-                Files.getConfigV2File(userId)
-            }
-            if (targetFile.exists()) {
-                return targetFile
-            }
-            if (!userId.isNullOrEmpty()) {
-                val defaultFile = Files.getDefaultConfigV2File()
-                if (defaultFile.exists()) {
-                    return defaultFile
-                }
-            }
-            return null
-        }
-
-        private fun readLegalAcceptedAppVersion(json: String?): String? {
-            return when {
-                json.isNullOrBlank() -> null
-                else -> {
-                    val rootNode = JsonUtil.toNode(json)
-                    if (rootNode?.has(LEGAL_ACCEPTED_APP_VERSION_FIELD) == true) {
-                        rootNode.path(LEGAL_ACCEPTED_APP_VERSION_FIELD).asText("")
-                    } else {
-                        null
-                    }
-                }
-            }
         }
 
         private fun readBaseConfigJsonForLegalWrite(userId: String?, targetFile: File): String? {

@@ -1,6 +1,10 @@
 package io.github.aoguai.sesameag.core.guard
 
 import io.github.aoguai.sesameag.core.catalog.ItemKey
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.withContext
 
 /**
  * [LOCAL FEATURE] 当前执行上下文。
@@ -20,6 +24,32 @@ object ItemContext {
     )
 
     private val frame = ThreadLocal<Frame?>()
+
+    /**
+     * [LOCAL FEATURE] 协程上下文元素。
+     *
+     * `ThreadLocal` 在挂起后恢复执行时可能落到另一条线程，单纯 set/remove 会让归因丢失，
+     * 甚至把帧残留在旧线程上。用 [ThreadContextElement] 在每次恢复时重新装入、切走时还原，
+     * 才能让长流程（芝麻炼金/芝麻树等）内部的 RPC 始终带上正确的小项。
+     */
+    private class Element(
+        private val itemKey: ItemKey,
+    ) : ThreadContextElement<Frame?>, AbstractCoroutineContextElement(Element) {
+        companion object Key : CoroutineContext.Key<Element>
+
+        override fun updateThreadContext(context: CoroutineContext): Frame? {
+            val previous = frame.get()
+            frame.set(Frame(itemKey, previous))
+            return previous
+        }
+
+        override fun restoreThreadContext(
+            context: CoroutineContext,
+            oldState: Frame?,
+        ) {
+            if (oldState == null) frame.remove() else frame.set(oldState)
+        }
+    }
 
     /**
      * [LOCAL FEATURE] 协程上下文中的默认大项。
@@ -75,20 +105,13 @@ object ItemContext {
      *
      * Kotlin 不允许把 suspend lambda 传给非 suspend 形参，这里单独提供一个
      * 接收 `suspend () -> T` 的版本，避免调用方被编译期阻断。
+     * 内部通过 [Element] 跟随协程线程切换，长流程中的 RPC 不会在挂起后丢掉归因。
      */
     @JvmStatic
     suspend fun <T> withSuspend(
         key: ItemKey,
         block: suspend () -> T,
-    ): T {
-        val previous = frame.get()
-        frame.set(Frame(key, previous))
-        return try {
-            block()
-        } finally {
-            if (previous == null) frame.remove() else frame.set(previous)
-        }
-    }
+    ): T = withContext(Element(key)) { block() }
 
     /** 在大项上下文中执行；小项未知时使用。 */
     @JvmStatic
@@ -118,8 +141,19 @@ object ItemContext {
         fallbackModel: String? = null,
         stack: Array<StackTraceElement> = Thread.currentThread().stackTrace,
     ): ItemKey? {
-        current()?.let { return it }
-        return io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)
+        val explicit = current()
+        if (explicit != null && !explicit.isModelLevel) return explicit
+        // [LOCAL FEATURE] 大项级兜底不能压掉调用栈里的精确匹配，
+        // 否则响应阶段明明能定位到小项，也会停在“未归因”。
+        val fromStack = runCatching {
+            io.github.aoguai.sesameag.core.catalog.ItemCatalog.matchByStack(stack)
+        }.getOrNull()
+        return when {
+            fromStack == null -> explicit
+            explicit == null -> fromStack
+            fromStack.model == explicit.model -> fromStack
+            else -> explicit
+        }
     }
 
     /**

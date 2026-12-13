@@ -12,7 +12,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
  * 旧实现的屏蔽记录（`riskItemSuspendRecords`，默认 24 小时，且会写配置）已整体移除：
  * 时长统一由 [io.github.aoguai.sesameag.core.guard.RiskSignal] 的分钟级阶梯决定，
  * 屏蔽状态统一落在 `lxself-state.json`。真机 12-08 测试机 证据：旧路径把一次 1009
- * 记成 17 小时，RiskGovernor 算出的 5→60 分钟退避被覆盖，命中一次就停一整天。
+ * 记成 17 小时，RiskGovernor 算出的 5→120 分钟退避被覆盖，命中一次就停一整天。
  */
 object RiskItemSuspender {
     private const val TAG = "风控屏蔽"

@@ -162,7 +162,11 @@ object ResChecker {
             // 这样 USER_HAS_BEEN_PUNISHED 之类只在文案里出现的惩罚才能落到对的小项上，
             // 而不是回退到整模块或直接丢弃。
             val frames = Thread.currentThread().stackTrace
-            val attributedKey = ItemContext.current() ?: ItemCatalog.matchByStack(frames)
+            // [LOCAL FEATURE] 协程兜底上下文只有大项时，继续用调用栈找小项：
+            // 否则所有响应都会停在模块级，既记不到小项异常，也无法精确屏蔽。
+            val currentKey = ItemContext.current()
+            val attributedKey = currentKey?.takeUnless { it.isModelLevel }
+                ?: ItemCatalog.matchByStack(frames)
             val callerInfo = getString(frames)
             if (attributedKey != null) {
                 ItemContext.with(attributedKey) { RpcOfflineRisk.enterOfflineIfNeeded(tag, jo) }

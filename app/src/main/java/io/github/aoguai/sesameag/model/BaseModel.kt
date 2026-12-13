@@ -166,7 +166,7 @@ class BaseModel : Model() {
             )
 
         // [LOCAL FEATURE] `riskItemSuspendHours` 已移除：
-        // 屏蔽时长统一由 RiskSignal 的阶梯决定（5→10→20→40→60 分钟，服务端声明天数时按天），
+        // 屏蔽时长统一由 RiskSignal 的阶梯决定（5→10→20→40→60→120 分钟，服务端声明天数时按天），
         // 而旧字段是「命中一次固定 24 小时」，真机 12-08 测试机 因此出现 17 小时的 1009 屏蔽。
 
         /** [LOCAL FEATURE] 风控屏蔽态已移出配置：清单由 lxself-state.json 提供，配置里不再保留该字段。 */

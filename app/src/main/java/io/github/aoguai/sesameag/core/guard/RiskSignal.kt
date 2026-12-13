@@ -145,7 +145,7 @@ object RiskSignal {
         nowMs: Long = System.currentTimeMillis(),
     ): Long = ErrorPolicy.parseDurationMs(message)
 
-    /** 无天数时的退避时长，阶梯由当前风险模式决定（均衡默认 5→10→20→40→60 分钟）。 */
+    /** 无天数时的退避时长，阶梯由当前风险模式决定（均衡默认 5→10→20→40→60→120 分钟）。 */
     fun backoffMs(
         priorRiskCount: Int,
         profile: io.github.aoguai.sesameag.core.config.RiskProfile =

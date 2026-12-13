@@ -740,13 +740,13 @@ const CONFIG_SCHEMA = {
      "code": "energyBombCardType",
      "name": "能量炸弹卡 | 消耗类型",
      "type": "CHOICE",
-     "default": "若开启了保护罩，则不会使用炸弹卡",
+     "default": "保护罩优先，无可用保护罩且当前无生效保护罩时回退使用炸弹卡",
      "options": [
       "关闭",
       "所有道具",
       "限时道具"
      ],
-     "desc": "配置能量炸弹卡的自动使用策略；开启保护罩时不会使用炸弹卡。"
+     "desc": "配置能量炸弹卡的自动使用策略；保护罩优先，仅在无可用保护罩且当前无生效保护罩时回退使用。"
     },
     "robExpandCard": {
      "code": "robExpandCard",

@@ -160,6 +160,8 @@ class AntMember : ModelTask() {
     internal var merchantSign: BooleanModelField? = null
     internal var merchantKmdk: BooleanModelField? = null
     internal var merchantMoreTask: BooleanModelField? = null
+    @Volatile
+    private var lastMerchantPointMetricAt: Long = 0L
     internal var beanSignIn: BooleanModelField? = null
     internal var beanExchangeRight: BooleanModelField? = null
     internal var beanDrawPrize: BooleanModelField? = null
@@ -721,6 +723,7 @@ class AntMember : ModelTask() {
     }
 
     internal suspend fun runMerchantWorkflow() {
+        refreshMerchantPointMetric()
         val needKmdkSignIn =
             merchantKmdk?.value == true &&
                 !hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNIN_DONE) &&
@@ -766,6 +769,23 @@ class AntMember : ModelTask() {
                 if (kmdkSignUp()) {
                     setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNUP_DONE)
                 }
+            }
+        }
+    }
+
+    /**
+     * 商家积分余额只用于面板展示，独立于商家签到链路查询，
+     * 避免签到项被风控屏蔽时面板一直缺失商家积分。
+     */
+    private fun refreshMerchantPointMetric() {
+        val now = System.currentTimeMillis()
+        if (now - lastMerchantPointMetricAt < MERCHANT_POINT_METRIC_INTERVAL_MS) {
+            return
+        }
+        lastMerchantPointMetricAt = now
+        runCatching {
+            io.github.aoguai.sesameag.core.guard.ItemContext.withModel("AntMember") {
+                AntMemberRpcCall.merchantPointInfo()
             }
         }
     }
@@ -7428,10 +7448,11 @@ class AntMember : ModelTask() {
         if (signUpModule == null) {
             val riskMsg = data?.optString("hitRiskControlMsg").orEmpty()
             if (data?.optBoolean("hitRiskControl", false) == true || riskMsg.isNotBlank()) {
-                Log.member("游戏中心🎮[赚现金签到业务受限，跳过]#$riskMsg")
-            } else {
-                Log.member("游戏中心🎮[赚现金暂无签到模块]")
+                // 风控是临时状态，不能写当日标记，否则后面的轮次会直接跳过签到。
+                Log.member("游戏中心🎮[赚现金签到业务受限，保留后续重试]#$riskMsg")
+                return DailyTaskProcessResult.RETRYABLE_FAILURE
             }
+            Log.member("游戏中心🎮[赚现金暂无签到模块]")
             DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
             return DailyTaskProcessResult.HANDLED
         }
@@ -9445,6 +9466,7 @@ class AntMember : ModelTask() {
         private const val MERCHANT_UNCLOSED_AD_TASK_CODE = "SYH_RTB_SHOW_TASK_INDEX_1"
         private const val INSURED_GOLD_WAIT_LIST_QUERY_LIMIT = 3
         private const val MEMBER_POINT_EXCHANGE_MAX_CONSECUTIVE_FAILURES = 3
+        private const val MERCHANT_POINT_METRIC_INTERVAL_MS = 30 * 60 * 1000L
         private const val MEMBER_CALL_APP_VERIFY_RETRY_LIMIT = 5
         private const val BEAN_DRAW_PLAN_ID = "INSP29990111"
 

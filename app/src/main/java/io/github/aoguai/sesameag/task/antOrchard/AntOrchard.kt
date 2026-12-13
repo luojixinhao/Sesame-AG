@@ -519,6 +519,7 @@ class AntOrchard : ModelTask() {
 
         var totalWatered = Status.getIntFlagToday(statusKey) ?: 0
         var fertilizerReplenishTried = false
+        var waterGiftChecked = false
 
         Log.orchard(
             if (waterToLimit) {
@@ -724,8 +725,11 @@ class AntOrchard : ModelTask() {
                     Log.orchard("施肥💩[$sceneName] 成功|累计:$totalWatered")
                 }
 
-                // 检查施肥后礼盒
-                extraInfoGet(from = "water")
+                // 检查施肥后礼盒：每次施肥批次只查一次，未领到时下一轮继续查。
+                if (!waterGiftChecked) {
+                    waterGiftChecked = true
+                    extraInfoGet(from = "water")
+                }
                 tryReceiveSpreadManureActivityAwardByQueryIndex()
             } finally {
                 // 连续施肥遵守 executeInterval 配置；失败或提前退出本轮也保留相同请求间隔。
@@ -813,26 +817,43 @@ class AntOrchard : ModelTask() {
                 val data = jo.optJSONObject("data") ?: return
                 val extraData = data.optJSONObject("extraData") ?: return
                 val fertilizerPacket = extraData.optJSONObject("fertilizerPacket") ?: return
+                val status = fertilizerPacket.optString("status")
+                val num = fertilizerPacket.optInt("todayFertilizerNum")
 
-                // 状态为 waitTake 时领取
-                if (fertilizerPacket.optString("status") == "todayFertilizerWaitTake") {
-                    val num = fertilizerPacket.optInt("todayFertilizerNum")
-                    val setResponse = JSONObject(AntOrchardRpcCall.extraInfoSet(source))
-                    if (setResponse.getString("resultCode") == "100") {
-                        val typeName = if (from == "water") "礼盒" else "每日"
-                        Log.orchard("领取${typeName}肥料💩[${num}g]")
-                        RuntimeMetrics.addFertilizerGained(num.toLong())
+                when {
+                    status == "todayFertilizerWaitTake" -> {
+                        val setResponse = JSONObject(AntOrchardRpcCall.extraInfoSet(source))
+                        if (setResponse.getString("resultCode") == "100") {
+                            val typeName = if (from == "water") "礼盒" else "每日"
+                            Log.orchard("领取${typeName}肥料💩[${num}g]")
+                            RuntimeMetrics.addFertilizerGained(num.toLong())
+                            DailyActionGuard.markHandled(fertilizerFlag)
+                        }
+                    }
+
+                    // 只有服务端明确已领/已终结的状态才能写当日标记。
+                    isFertilizerPacketTaken(status) -> {
                         DailyActionGuard.markHandled(fertilizerFlag)
                     }
-                } else {
-                    // [LOCAL FEATURE] 服务端已确认当前不是今日待领状态，写入当日标记避免逐轮查询。
-                    DailyActionGuard.markHandled(fertilizerFlag)
+
+                    // 7 点前的“明日可领”、状态缺失或临时不可领都不算完成，保留后续轮次继续查。
+                    else -> {
+                        if (num > 0) {
+                            Log.orchard("每日肥料待领取[from=$from status=$status num=${num}g]，保留后续轮次")
+                        }
+                    }
                 }
             }
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "extraInfoGet err:", t)
         }
     }
+
+    private fun isFertilizerPacketTaken(status: String): Boolean =
+        status.contains("Taken", ignoreCase = true) ||
+            status.contains("Received", ignoreCase = true) ||
+            status.contains("Finished", ignoreCase = true) ||
+            status.contains("Expired", ignoreCase = true)
 
     internal fun checkLotteryPlus() {
         try {

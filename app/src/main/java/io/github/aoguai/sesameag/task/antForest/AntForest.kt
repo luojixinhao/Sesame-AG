@@ -742,8 +742,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         modelFields.addField(
             ChoiceModelField(
                 "energyBombCardType", "能量炸弹卡 | 消耗类型", ApplyPropType.CLOSE,
-                ApplyPropType.nickNames, "若开启了保护罩，则不会使用炸弹卡"
-            ).withDesc("配置能量炸弹卡的自动使用策略；开启保护罩时不会使用炸弹卡。").also { energyBombCardType = it })
+                ApplyPropType.nickNames, "保护罩优先，无可用保护罩且当前无生效保护罩时回退使用炸弹卡"
+            ).withDesc("配置能量炸弹卡的自动使用策略；保护罩优先，仅在无可用保护罩且当前无生效保护罩时回退使用。").also { energyBombCardType = it })
         modelFields.addField(
             ChoiceModelField(
                 "robExpandCard",
@@ -6505,8 +6505,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
              *    - needDouble: 双击卡开关已打开，且当前没有生效的双击卡。
              *    - needRobMultiplierCard: 收好友N倍卡开关已打开，且当前目标是好友能量；具体是否使用由倍率/延期策略决定。
              *    - needStealth: 隐身卡开关已打开，且当前没有生效的隐身卡。
-             *    - needShield: 保护罩开关已打开，炸弹卡开关已关闭，且剩余时间不足七天；按续用阈值及库存到期时间选择。
-             *    - needEnergyBombCard: 炸弹卡开关已打开，保护罩开关已关闭，且炸弹卡剩余时间不足三天。
+             *    - needShield: 保护罩开关已打开且剩余时间不足七天；保护罩优先于炸弹卡，按续用阈值及库存到期时间选择。
+             *    - needEnergyBombCard: 炸弹卡开关已打开且剩余时间不足三天；保护罩关闭时直接使用，保护罩开启时仅在无可用保护罩且当前无生效保护罩时回退使用。
              *    - needBubbleBoostCard: 加速卡开关已打开。
              * 4. 如果有任何一个道具需要使用，则同步查询背包信息，并调用相应的使用道具方法。
              */
@@ -6524,12 +6524,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 stealthCard!!.value != ApplyPropType.CLOSE && stealthEndTime < now
 
             // 保护罩判断
-            val needShield =
-                (shieldCard!!.value != ApplyPropType.CLOSE) && energyBombCardType!!.value == ApplyPropType.CLOSE
-                        && shouldRenewShield(shieldEndTime, now)
-            // 炸弹卡判断
+            val shieldConfigured = shieldCard!!.value != ApplyPropType.CLOSE
+            val needShield = shieldConfigured && shouldRenewShield(shieldEndTime, now)
+            // 炸弹卡判断：保护罩关闭时直接使用，保护罩开启时仅在当前无生效保护罩时作为兜底
             val needEnergyBombCard =
-                (energyBombCardType!!.value != ApplyPropType.CLOSE) && shieldCard!!.value == ApplyPropType.CLOSE
+                (energyBombCardType!!.value != ApplyPropType.CLOSE)
+                        && (!shieldConfigured || shieldEndTime <= now)
                         && shouldRenewEnergyBomb(energyBombCardEndTime, now)
 
             val needBubbleBoostCard = bubbleBoostCard!!.value != ApplyPropType.CLOSE
@@ -6561,7 +6561,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     }
                     if (needShield) {
                         Log.forest("尝试使用保护罩")
-                        useShieldCard(bagObject)
+                        val shieldUsed = useShieldCard(bagObject)
+                        if (!shieldUsed && needEnergyBombCard && shieldEndTime <= System.currentTimeMillis()) {
+                            Log.forest("无可用保护罩且当前无生效保护罩，回退尝试炸弹卡")
+                            useEnergyBombCard(bagObject)
+                        }
                     } else if (needEnergyBombCard) {
                         Log.forest("准备使用能量炸弹卡")
                         useEnergyBombCard(bagObject)
@@ -7676,12 +7680,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      *
      * @param bagObject 当前背包的 JSON 对象（可能为 null）
      */
-    private fun useShieldCard(bagObject: JSONObject?) {
+    private fun useShieldCard(bagObject: JSONObject?): Boolean {
         try {
             val now = System.currentTimeMillis()
             val choice = shieldCard?.value ?: ApplyPropType.CLOSE
             if (choice == ApplyPropType.CLOSE || !shouldRenewShield(shieldEndTime, now)) {
-                return
+                return false
             }
             Log.forest("尝试使用保护罩...")
 
@@ -7724,7 +7728,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             if (availableShields.isEmpty()) {
                 if (!shouldRenewShield(shieldEndTime, now, Long.MAX_VALUE)) {
                     Log.forest("保护罩未到正常续用时机，且无需要提前使用的临期库存")
-                    return
+                    return false
                 }
                 // 2.1 青春特权模块已开启森林道具时，按其服务端回查闭环补货。
                 if (YouthPrivilege.claimForestPropsFromForest()) {
@@ -7750,17 +7754,20 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             if (shieldObj != null) {
                 val propName = getPropName(shieldObj)
                 Log.forest("尝试使用保护罩: $propName")
-                if (usePropBag(shieldObj)) {
+                val used = usePropBag(shieldObj)
+                if (used) {
                     Log.forest("保护罩使用成功: $propName")
                 } else {
                     Log.forest("保护罩使用未确认: $propName，等待下轮状态回查")
                 }
-                return
+                return used
             }
             Log.forest("背包中未找到符合设置的可用保护罩")
+            return false
 
         } catch (th: Throwable) {
             Log.printStackTrace(TAG, "useShieldCard err", th)
+            return false
         }
     }
 

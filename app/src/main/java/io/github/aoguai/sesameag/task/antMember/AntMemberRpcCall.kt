@@ -205,14 +205,32 @@ object AntMemberRpcCall {
                 "alipay.mrchservbase.mrchpoint.sqyj.homepage.v5",
                 """[{"context":{"dispenseTaskItemCode":"ZDH_CONTINUE_QY_ZJ","isGuide":"true","miniAppVersion":20260601,"underTakeTrace":"NULL"}}]""",
             )
+        recordMerchantPointBalance(response)
+        return response
+    }
+
+    /** 官方“我的积分”页使用的商家积分余额查询，余额在 `data.point`。 */
+    @JvmStatic
+    fun merchantPointInfo(): String {
+        val response =
+            RequestManager.requestString(
+                "alipay.mrchservbase.mrchpoint.ball.query.v1",
+                """[{"context":{"userPath":"normalVisit"}}]""",
+            )
+        recordMerchantPointBalance(response)
+        return response
+    }
+
+    private fun recordMerchantPointBalance(response: String) {
         runCatching {
             val root = JSONObject(response)
             val data = root.optJSONObject("data") ?: root
             val balance =
-                findLongValue(
-                    data,
-                    listOf("pointBalance", "merchantPoint", "mrchPoint", "creditAmount", "point", "score", "integral"),
-                )
+                pointValue(data.opt("point"))
+                    ?: findLongValue(
+                        data,
+                        listOf("pointBalance", "merchantPoint", "mrchPoint", "creditAmount", "point", "score", "integral"),
+                    )
             RuntimeMetrics.updateMerchantPoint(balance)
             MetricStore.observeDailyDelta(
                 balanceKey = MetricStore.Keys.MEMBER_MERCHANT_POINT,
@@ -221,8 +239,14 @@ object AntMemberRpcCall {
                 value = balance,
             )
         }
-        return response
     }
+
+    private fun pointValue(value: Any?): Long? =
+        when (value) {
+            is Number -> value.toLong()
+            is String -> value.trim().toLongOrNull()
+            else -> null
+        }
 
     /** [LOCAL FEATURE] 在响应中按常见字段名查找数值，供商家积分等不稳定字段的兼容读取。 */
     private fun findLongValue(

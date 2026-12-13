@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import io.github.aoguai.sesameag.data.Config
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.entity.UserEntity
 import io.github.aoguai.sesameag.hook.AccountSlotRegistry
@@ -130,12 +129,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ))
     val accountSlots: StateFlow<AccountSlotSnapshot> = _accountSlots.asStateFlow()
 
-    private val _isLegalAccepted = MutableStateFlow(false)
-    val isLegalAccepted: StateFlow<Boolean> = _isLegalAccepted.asStateFlow()
-
-    private val _isSavingLegalAcceptance = MutableStateFlow(false)
-    val isSavingLegalAcceptance = _isSavingLegalAcceptance.asStateFlow()
-
     private val _permissionHealth = MutableStateFlow(PermissionHealthSnapshot.EMPTY)
     val permissionHealth: StateFlow<PermissionHealthSnapshot> = _permissionHealth.asStateFlow()
 
@@ -203,9 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _moduleStatus.value = if (LsposedServiceManager.connectionState !is ConnectionState.Connected || frameworkStatus == null) {
             ModuleStatus.NotActivated
         } else if (frameworkStatus.isSupportedLsposed) {
-            if (_permissionHealth.value.areRequiredPermissionsGranted &&
-                _isLegalAccepted.value && !_isSavingLegalAcceptance.value
-            ) {
+            if (_permissionHealth.value.areRequiredPermissionsGranted) {
                 ModuleStatus.Activated(
                     frameworkName = frameworkStatus.frameworkName,
                     frameworkVersion = frameworkStatus.frameworkVersion,
@@ -231,7 +222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         ModuleDiagnostics.state(_permissionHealth.value, config.javaClass.simpleName,
-            (config as? AccountConfigState.Ready)?.userIds?.size, userId, _isLegalAccepted.value, slots)
+            (config as? AccountConfigState.Ready)?.userIds?.size, userId, slots)
         maybeShowAccountGuide()
     }
 
@@ -327,17 +318,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ModuleDiagnostics.event("account_guide", "shown", "trigger=foreground")
     }
 
-    fun showAccountGuideForLegal() {
-        guidanceShown = true
-        val reason = when (_accountConfigState.value) {
-            AccountConfigState.Loading -> "loading"
-            AccountConfigState.Unavailable -> "unreadable"
-            is AccountConfigState.Ready -> "legal"
-        }
-        _accountGuide.value = reason
-        ModuleDiagnostics.event("legal_acceptance", "account_unavailable", "reason=$reason")
-    }
-
     fun dismissAccountGuide() {
         if (_accountGuide.value == null) return
         _accountGuide.value = null
@@ -382,7 +362,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?.takeIf { it.isNotEmpty() }
 
         if (_activeUser.value?.userId != activeUserId) {
-            _isLegalAccepted.value = false
             _accountConfigState.value = AccountConfigState.Loading
             _accountGuide.value = null
         }
@@ -405,9 +384,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             UserMap.setCurrentUserId(null)
         }
 
-        if (activeUserId != null && intent.hasExtra("legalAccepted")) {
-            _isLegalAccepted.value = intent.getBooleanExtra("legalAccepted", false)
-        }
         refreshModuleFrameworkStatus()
     }
 
@@ -442,15 +418,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val active = DataStore.get("activedUser", UserEntity::class.java)
                             ?: recoverActiveUserSnapshot(userIds, expectedUser)
                         val activeId = active?.userId
-                        val accepted = !activeId.isNullOrBlank() && activeId in userIds &&
-                            Config.readLegalAcceptedForCurrentVersion(activeId)
                         val apply: () -> Unit = {
                             _userList.value = users
                             _accountSlots.value = slots
                             _activeUser.value = active
                             UserMap.setCurrentUserId(activeId?.trim()?.takeIf { it.isNotEmpty() })
                             _accountConfigState.value = AccountConfigState.Ready(userIds)
-                            _isLegalAccepted.value = accepted
                         }
                         apply
                     }
@@ -558,46 +531,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setLegalAccepted(accepted: Boolean) {
-        val targetUserId = _activeUser.value?.userId?.trim()?.takeIf { it.isNotEmpty() }
-        val config = _accountConfigState.value as? AccountConfigState.Ready
-        if (targetUserId == null || config == null || targetUserId !in config.userIds) {
-            showAccountGuideForLegal()
-            return
-        }
-        if (!_isSavingLegalAcceptance.compareAndSet(false, true)) return
-        ModuleDiagnostics.event("legal_acceptance", "requested", "account=${ModuleDiagnostics.account(targetUserId)} accepted=$accepted")
-        refreshModuleFrameworkStatus()
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val stillPresent = targetUserId in Files.listExistingUserConfigIds(requireReadable = true)
-                val saveSuccess = stillPresent && Config.saveLegalAcceptedForCurrentVersion(targetUserId, accepted)
-                ModuleDiagnostics.event("legal_acceptance", if (saveSuccess) "saved" else "failed",
-                    "account=${ModuleDiagnostics.account(targetUserId)} accepted=$accepted")
-
-                if (!saveSuccess) {
-                    Log.e(TAG, "Save legal acceptance failed")
-                    ToastUtil.showUiToast(getApplication(), "保存失败，请重试")
-                    refreshLegalAcceptanceState()
-                    return@launch
-                }
-
-                refreshLegalAcceptanceState()
-                sendConfigReloadBroadcast(targetUserId)
-            } catch (e: Exception) {
-                ModuleDiagnostics.event("legal_acceptance", "failed", "account=${ModuleDiagnostics.account(targetUserId)} error=${e.javaClass.simpleName}")
-                Log.e(TAG, "Update legal acceptance failed", e)
-                ToastUtil.showUiToast(getApplication(), "保存失败，请重试")
-                refreshLegalAcceptanceState()
-            } finally {
-                _isSavingLegalAcceptance.value = false
-                refreshModuleFrameworkStatus()
-            }
-        }
-    }
-
-    private fun refreshLegalAcceptanceState() = refreshUserConfigs()
-
     fun fetchOneWord() {
         viewModelScope.launch {
             _isOneWordLoading.value = true
@@ -618,7 +551,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (snapshot.item(PermissionRequirement.MODULE_FILE)?.isGranted != true) {
             configRefreshJob?.cancel()
             _accountConfigState.value = AccountConfigState.Unavailable
-            _isLegalAccepted.value = false
             _accountGuide.value = null
         }
         refreshModuleFrameworkStatus()
@@ -665,21 +597,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-    }
-
-    private fun sendConfigReloadBroadcast(userId: String) {
-        try {
-            getApplication<Application>().sendBroadcast(
-                Intent(ApplicationHookConstants.BroadcastActions.RESTART).apply {
-                    putExtra("userId", userId)
-                    putExtra("configReload", true)
-                }
-            )
-            ModuleDiagnostics.event("config_reload", "sent", "account=${ModuleDiagnostics.account(userId)}")
-        } catch (e: Exception) {
-            ModuleDiagnostics.event("config_reload", "failed", "account=${ModuleDiagnostics.account(userId)} error=${e.javaClass.simpleName}")
-            throw e
-        }
     }
 }
 

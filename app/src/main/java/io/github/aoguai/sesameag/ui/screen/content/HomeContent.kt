@@ -47,9 +47,6 @@ fun HomeContent(
     permissionHealth: PermissionHealthSnapshot,
     oneWord: String,
     isOneWordLoading: Boolean,
-    isLegalAccepted: Boolean,
-    isSavingLegalAcceptance: Boolean,
-    onLegalAcceptedChange: (Boolean) -> Unit,
     onDialogVisibilityChange: (Boolean) -> Unit,
     onExternalNavigation: () -> Unit,
     onOneWordClick: () -> Unit,
@@ -115,13 +112,9 @@ fun HomeContent(
             ModuleStatusCard(
                 status = moduleStatus,
                 permissionHealth = permissionHealth,
-                hasActiveUser = !activeUser?.userId.isNullOrBlank(),
                 onExternalNavigation = onExternalNavigation,
                 onDialogVisibilityChange = { showActivationDialog = it },
-                isLegalAccepted = isLegalAccepted,
-                isSavingLegalAcceptance = isSavingLegalAcceptance,
                 onRefresh = { onEvent(MainActivity.MainUiEvent.RefreshEnvironment) },
-                onLegalAcceptedChange = onLegalAcceptedChange,
             )
         }
 

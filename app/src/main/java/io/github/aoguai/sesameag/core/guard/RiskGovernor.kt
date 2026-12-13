@@ -300,7 +300,7 @@ object RiskGovernor {
             -> {
                 // [LOCAL FEATURE] 验证/硬阻断只屏蔽命中的小项，不再拖停整个工作流。
                 // 用户要求：所有任务都要跑，命中风控的项停掉，其余继续。
-                // 时长走“近期风控”决定的阶梯（均衡默认 5→10→20→40→60 分钟）。
+                // 时长走“近期风控”决定的阶梯（均衡默认 5→10→20→40→60→120 分钟）。
                 val backoffMs = RiskSignal.backoffMs(
                     ItemStateStore.recordOf(target)?.recentRiskCount()?.toInt() ?: 0,
                 )

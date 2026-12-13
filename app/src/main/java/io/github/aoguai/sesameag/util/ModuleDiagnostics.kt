@@ -88,13 +88,12 @@ object ModuleDiagnostics {
         configState: String,
         configCount: Int?,
         userId: String?,
-        legalAccepted: Boolean,
         slots: AccountSlotSnapshot,
     ) {
         val framework = LsposedServiceManager.connectedFrameworkStatus()
         val value = "framework=${framework?.frameworkName ?: "unknown"} api=${framework?.apiVersion ?: "unknown"} " +
             "permissions=${permissions.items.joinToString { "${it.requirement}:${it.status}" }} " +
-            "config=$configState count=${configCount ?: "unknown"} account=${account(userId)} legal=$legalAccepted " +
+            "config=$configState count=${configCount ?: "unknown"} account=${account(userId)} " +
             "slotState=${slots.migrationState} slotError=${slots.errorCode ?: "none"} " +
             "slots=${slots.activeUserIds.joinToString { account(it) }} pending=${account(slots.pendingRuntimeUserId)}"
         if (value == lastState.getAndSet(value)) return

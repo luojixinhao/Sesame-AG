@@ -120,6 +120,7 @@ class AntSports : ModelTask() {
         private const val SYNC_STEP_CHILD_TASK_ID = "syncStep"
         private const val SYNC_STEP_CONFIRM_CHILD_TASK_ID = "syncStepConfirm"
         private const val SYNC_STEP_CONFIRM_TARGET_STEP_KEY = "target_step"
+        private const val STEP_METRIC_REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         const val PERSISTENT_CHILD_KIND = "sports_child_task"
         private const val MOTION_DAILY_QUIZ_REWARD_TASK_ID = "QUIZ_ANSWER_ENERGY_BALL_TASK"
 
@@ -302,6 +303,9 @@ class AntSports : ModelTask() {
     private var tmpStepCount: Int = -1
     private var cachedOriginDailyStep: Int = -1
     private var cachedTargetDailyStep: Int = -1
+    private var cachedStepDayKey: String = ""
+    @Volatile
+    private var lastDailyStepMetricRefreshAt: Long = 0L
     private var syncStepHookLogged: Boolean = false
     private val syncStepInProgress = AtomicBoolean(false)
 
@@ -607,7 +611,11 @@ class AntSports : ModelTask() {
                 val originStep = chain.proceed() as Int
                 rememberCurrentDailyStep(originStep)
                 val targetStep = resolveTargetDailyStep(originStep)
-                if (shouldOverrideDailyStep(originStep, targetStep) && canOverrideDailyStepByHook()) {
+                val overrideStep =
+                    shouldOverrideDailyStep(originStep, targetStep) && canOverrideDailyStepByHook()
+                val effectiveStep = if (overrideStep) targetStep else originStep
+                recordDailyStepMetric(effectiveStep)
+                if (overrideStep) {
                     if (!syncStepHookLogged) {
                         syncStepHookLogged = true
                         Log.sports(
@@ -650,6 +658,7 @@ class AntSports : ModelTask() {
             if (ApplicationHookConstants.isOffline()) return
             registerPersistentSyncStepTask()
             runStepSyncWorkflow()
+            refreshDailyStepMetric()
             if (ApplicationHookConstants.isOffline()) return
 
             // 运动任务面板必须以当前服务端快照为准；签到和问答各自维护确定的日状态。
@@ -1503,6 +1512,7 @@ class AntSports : ModelTask() {
      * @return 步数值（最大 100000）
      */
     fun tmpStepCount(): Int {
+        ensureDailyStepCacheDay()
         if (tmpStepCount >= 0) {
             return tmpStepCount
         }
@@ -1516,18 +1526,25 @@ class AntSports : ModelTask() {
         return tmpStepCount
     }
 
+    private fun ensureDailyStepCacheDay() {
+        val today = TimeUtil.getDateStr()
+        if (cachedStepDayKey == today) {
+            return
+        }
+        cachedStepDayKey = today
+        tmpStepCount = -1
+        cachedOriginDailyStep = -1
+        cachedTargetDailyStep = -1
+        syncStepHookLogged = false
+    }
+
     private fun rememberCurrentDailyStep(originStep: Int) {
         if (originStep < 0) {
             return
         }
+        ensureDailyStepCacheDay()
         val safeOriginStep = originStep.coerceAtLeast(0)
-        // [LOCAL FEATURE] 面板指标：今日真实步数（取当日最大值，跨天自动清零）。
-        runCatching {
-            io.github.aoguai.sesameag.core.state.MetricStore.put(
-                io.github.aoguai.sesameag.core.state.MetricStore.Keys.SPORTS_TODAY_STEPS,
-                safeOriginStep.toLong(),
-            )
-        }
+        // 已经拿到同步后的目标步数时，不能再把它当成原始步数重复叠加自定义步数。
         if (cachedTargetDailyStep > 0 && safeOriginStep >= cachedTargetDailyStep) {
             return
         }
@@ -1537,7 +1554,30 @@ class AntSports : ModelTask() {
         }
     }
 
+    private fun recordDailyStepMetric(step: Int) {
+        if (step < 0) {
+            return
+        }
+        runCatching {
+            io.github.aoguai.sesameag.core.state.MetricStore.putMax(
+                io.github.aoguai.sesameag.core.state.MetricStore.Keys.SPORTS_TODAY_STEPS,
+                step.toLong(),
+            )
+        }
+    }
+
+    /** 当天同步已完成时也要刷新面板步数，单独查询一次服务端步数。 */
+    private fun refreshDailyStepMetric() {
+        val now = System.currentTimeMillis()
+        if (now - lastDailyStepMetricRefreshAt < STEP_METRIC_REFRESH_INTERVAL_MS) {
+            return
+        }
+        lastDailyStepMetricRefreshAt = now
+        queryCurrentWalkStepCount()
+    }
+
     private fun resolveTargetDailyStep(originStep: Int): Int {
+        ensureDailyStepCacheDay()
         val customStep = tmpStepCount()
         val safeOriginStep = originStep.coerceAtLeast(0)
         if (customStep <= 0) {
@@ -1640,6 +1680,7 @@ class AntSports : ModelTask() {
                     null
                 } else {
                     rememberCurrentDailyStep(currentStep)
+                    recordDailyStepMetric(currentStep)
                     currentStep
                 }
             }

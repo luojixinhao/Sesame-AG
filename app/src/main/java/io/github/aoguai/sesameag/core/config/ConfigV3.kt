@@ -99,17 +99,17 @@ enum class RiskMode(
     CONSERVATIVE(
         0,
         "保守",
-        "串行执行，瞬时错误最多重试 1 次，屏蔽退避 10→20→40→60 分钟；适合刚掉线或风控频繁的账号。",
+        "串行执行，瞬时错误最多重试 1 次，屏蔽退避 10→20→40→60→120 分钟；适合刚掉线或风控频繁的账号。",
     ),
     BALANCED(
         1,
         "均衡",
-        "默认。串行执行，瞬时错误最多重试 2 次，屏蔽退避 5→10→20→40→60 分钟；完成率与风控平衡。",
+        "默认。串行执行，瞬时错误最多重试 2 次，屏蔽退避 5→10→20→40→60→120 分钟；完成率与风控平衡。",
     ),
     AGGRESSIVE(
         2,
         "激进",
-        "允许 2 并发，瞬时错误最多重试 3 次，屏蔽退避 3→5→10→20→40 分钟；耗时更短，但风控概率更高。",
+        "允许 2 并发，瞬时错误最多重试 3 次，屏蔽退避 3→5→10→20→40→120 分钟；耗时更短，但风控概率更高。",
     ),
     ;
 
@@ -138,7 +138,7 @@ object RiskProfiles {
         RiskMode.CONSERVATIVE -> RiskProfile(
             maxConcurrency = 1,
             transientRetries = 1,
-            backoffLadderMinutes = listOf(10, 20, 40, 60),
+            backoffLadderMinutes = listOf(10, 20, 40, 60, 120),
             frequencyPauseMinutes = listOf(10, 30, 60),
             sessionEvidenceModels = 2,
             sessionEvidenceWindowMinutes = 5,
@@ -147,7 +147,7 @@ object RiskProfiles {
         RiskMode.BALANCED -> RiskProfile(
             maxConcurrency = 1,
             transientRetries = 2,
-            backoffLadderMinutes = listOf(5, 10, 20, 40, 60),
+            backoffLadderMinutes = listOf(5, 10, 20, 40, 60, 120),
             frequencyPauseMinutes = listOf(2, 10, 30),
             sessionEvidenceModels = 2,
             sessionEvidenceWindowMinutes = 5,
@@ -156,7 +156,7 @@ object RiskProfiles {
         RiskMode.AGGRESSIVE -> RiskProfile(
             maxConcurrency = 2,
             transientRetries = 3,
-            backoffLadderMinutes = listOf(3, 5, 10, 20, 40),
+            backoffLadderMinutes = listOf(3, 5, 10, 20, 40, 120),
             frequencyPauseMinutes = listOf(2, 5, 15),
             sessionEvidenceModels = 2,
             sessionEvidenceWindowMinutes = 5,
