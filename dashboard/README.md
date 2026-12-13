@@ -54,8 +54,8 @@
 
 启动失败时看日志：`%TEMP%\sesame-dashboard-serve.log`。
 
-如果你机器上已经有常驻的 XAMPP Apache，也可以让它托管面板、省掉这个后台进程，
-配置步骤见 [`XAMPP-本地托管.md`](./XAMPP-本地托管.md)。
+如果你机器上已经有常驻的 XAMPP Apache，也可以让它托管面板、省掉这个后台进程；
+本地配置步骤放在 `XAMPP-本地托管.md`，该文件仅本机保留、不提交到仓库。
 
 ### 为什么必须用 http 打开
 
