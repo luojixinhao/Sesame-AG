@@ -129,6 +129,11 @@ android {
         aidl = true
     }
 
+    lint {
+        // 规避 androidx.lifecycle 的 NullSafeMutableLiveData 检测器在 Kotlin 2.2 UAST 下的崩溃。
+        disable += "NullSafeMutableLiveData"
+    }
+
     compileOptions {
         isCoreLibraryDesugaringEnabled = false // 关闭脱糖
         sourceCompatibility = JavaVersion.VERSION_17
