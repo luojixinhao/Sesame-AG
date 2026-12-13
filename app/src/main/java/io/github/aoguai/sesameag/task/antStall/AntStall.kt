@@ -208,7 +208,7 @@ class AntStall : ModelTask() {
     internal fun resumeTasksAfterGoldenBeanProgress() {
         if (!isEnable() || stallAutoTask.value != true) return
         val schedule = registerPersistentChildTask(
-            childId = "TASK",
+            childId = "GOLDEN_BEAN_SIGN",
             group = "TASK",
             triggerAtMs = System.currentTimeMillis(),
         )
@@ -294,9 +294,10 @@ class AntStall : ModelTask() {
             "SH" -> runCloseShopPersistentTask(childId, payload)
             "TASK" -> {
                 if (stallAutoTask.value != true) return TaskExecutionOutcome.SKIPPED
-                if (Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)) return TaskExecutionOutcome.SKIPPED
+                val linkedOnly = childId == "GOLDEN_BEAN_SIGN"
+                if (!linkedOnly && Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)) return TaskExecutionOutcome.SKIPPED
                 loggedTaskMessages.clear()
-                taskList()
+                taskList(allowMarkDone = !linkedOnly, goldenBeanOnly = linkedOnly)
             }
             else -> {
                 Log.stall("未知新村持久子任务[$group][$childId]，跳过")
@@ -1440,9 +1441,10 @@ class AntStall : ModelTask() {
     private fun taskList(
         allowMarkDone: Boolean = true,
         executionState: TaskFlowExecutionState = TaskFlowExecutionState(),
+        goldenBeanOnly: Boolean = false,
     ): TaskExecutionOutcome {
         try {
-            val adapter = StallTaskFlowAdapter()
+            val adapter = StallTaskFlowAdapter(goldenBeanOnly)
             val result =
                 TaskFlowEngine(
                     adapter = adapter,
@@ -1526,7 +1528,7 @@ class AntStall : ModelTask() {
         return items
     }
 
-    private inner class StallTaskFlowAdapter : TaskFlowAdapter {
+    private inner class StallTaskFlowAdapter(private val goldenBeanOnly: Boolean) : TaskFlowAdapter {
         private var querySucceeded = false
         private var latestItems: List<TaskFlowItem> = emptyList()
         private var unknownPhaseSeen = false
@@ -1536,7 +1538,7 @@ class AntStall : ModelTask() {
         override val flowName: String = "新村任务"
 
         override fun isFlowHandledToday(): Boolean =
-            Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
+            !goldenBeanOnly && Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
 
         override fun query(): JSONObject {
             val response = AntStallRpcCall.taskList()
@@ -1551,7 +1553,10 @@ class AntStall : ModelTask() {
         }
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> {
-            val items = buildStallTaskItems(response)
+            val items = buildStallTaskItems(response).filter { item ->
+                !goldenBeanOnly || isStallRewardReadyStatus(item.status) ||
+                    GameCenterPlayRpcCall.describeTask(item.raw).urlParameters["source"] == "goldenbean_farmbubble_xincun_qiandao"
+            }
             latestItems = items
             return items
         }
