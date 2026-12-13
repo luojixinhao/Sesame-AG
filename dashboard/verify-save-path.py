@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -21,7 +22,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 
 BASE = pathlib.Path(__file__).resolve().parent
 PAGE = BASE / "sesame-config-editor.html"
-DEFAULT_CFG = r"D:\Sync\DownloadAndroid_Device3\sesame-AG\status\lxself-config-<账号>.json"
+DEFAULT_CFG = os.environ.get("SESAME_CONFIG_PATH", "")
 
 NODE = r"""
 const fs = require("fs"), vm = require("vm");
@@ -70,7 +71,7 @@ const call = (e, ...a) => { sandbox.__args = a; return vm.runInContext(e, sandbo
 function makeHandle(mode) {
   const written = [];
   return {
-    name: "lxself-config-<账号>.json",
+    name: "lxself-config-test.json",
     queryPermission: async () => (mode === "denied" ? "denied" : "granted"),
     requestPermission: async () => (mode === "denied" ? "denied" : "granted"),
     createWritable: async () => {
@@ -87,7 +88,7 @@ function makeHandle(mode) {
 function load(handle) {
   get("state").doc = get("parseConfig")(cfgText);
   get("state").originalValues = get("collectOriginalValues")();
-  get("state").fileName = "lxself-config-<账号>.json";
+  get("state").fileName = "lxself-config-test.json";
   get("state").fileHandle = handle;
   call("setValue(__args[0], __args[1], __args[2])", "BaseModel", "taskExecutionRounds", 4);
   get("updateDirtyUi")();
@@ -147,7 +148,13 @@ function load(handle) {
 
 
 def main() -> int:
-    cfg = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(DEFAULT_CFG)
+    if len(sys.argv) > 1:
+        cfg = pathlib.Path(sys.argv[1])
+    elif DEFAULT_CFG:
+        cfg = pathlib.Path(DEFAULT_CFG)
+    else:
+        print("请传入配置路径，或设置 SESAME_CONFIG_PATH", file=sys.stderr)
+        return 1
     if not cfg.exists():
         print(f"找不到配置：{cfg}", file=sys.stderr)
         return 1

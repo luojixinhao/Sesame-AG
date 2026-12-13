@@ -104,6 +104,10 @@ webui_debug*
 # Local docs / plans / audit notes (not for upstream)
 /docs/
 
+# Local machine / private docs (paths, IPs, credentials)
+/dashboard/XAMPP-本地托管.md
+/dashboard/device-dirs.local.js
+
 # Local AI coding assistant state
 /.commandcode/
 /.agents/

@@ -63,7 +63,7 @@ object StatusExport {
     private const val WRITE_INTERVAL_MS = 15_000L
     // [LOCAL FEATURE] 运行期刷新间隔 60 秒。
     //
-    // 注意：这里**不是** Syncthing 冲突的原因。实测（测试机）证明根因是写入方式——
+    // 注意：这里**不是** Syncthing 冲突的原因。真机实测证明根因是写入方式——
     // 「写 .tmp + mv 覆盖」在 Android 16+/FUSE 上会换掉 inode，Syncthing 扫描时
     // 路径 stat 与句柄 stat 拿到不同元数据，报 `hashing: file changed during hashing`，
     // 文件永远传不上去；改成原地 `cp -f` 覆盖（保持 inode）后，10 秒/60 秒间隔都 0 失败。

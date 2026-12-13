@@ -10,21 +10,18 @@
 `sesame-status-dashboard.html` 支持三种读取方式：
 
 1. **选择同步根目录**（推荐）：一次选中 Syncthing 根目录（如 `D:\Sync`），
-   面板按固定的 6 台设备目录扫描：
+   面板按本地 `device-dirs.local.js` 里登记的设备目录扫描（该文件已 gitignore）：
 
    ```
    <同步根目录>/
-     DownloadAndroid_Device1/sesame-AG/status/lxself-status-*.json
-     DownloadAndroid_Device2/sesame-AG/status/lxself-status-*.json
-     DownloadAndroid_Device3/sesame-AG/status/lxself-status-*.json
-     DownloadAndroid_Device4/sesame-AG/status/lxself-status-*.json
-     DownloadAndroid_Device5/sesame-AG/status/lxself-status-*.json
-     DownloadAndroid_Device6/sesame-AG/status/lxself-status-*.json
+     DownloadAndroid_<设备1>/sesame-AG/status/lxself-status-*.json
+     DownloadAndroid_<设备2>/sesame-AG/status/lxself-status-*.json
+     ...
    ```
 
    没扫到的设备会在页面上以「未找到」列出。
 
-   Chrome/Edge 下使用 `showDirectoryPicker` **只进入这 6 个 `status` 子目录**，
+   Chrome/Edge 下使用 `showDirectoryPicker` **只进入这些 `status` 子目录**，
    不会枚举整个根目录，因此不会再弹出「将 N 个文件上传到此网站?」。
    Firefox/Safari（或浏览器限制了该 API）才回退为文件夹上传模式。
 
@@ -95,7 +92,7 @@ python dashboard/serve.py --idle-timeout 0   # 不自动退出
 | --- | --- | --- |
 | `风控命中但无法定位到具体小项` | 共用查询接口被拒，归因不到单个功能 | 否，仅提示 |
 | `xx · 被服务端限制 N 天` | 服务端明确了天数（如「请 5 天后再试」） | 是，只停该项，按天计 |
-| `xx · 被服务端限制 N 分钟/小时` | 未声明天数的退避（5→10→20→40→60 分钟） | 是，只停该项，分钟级 |
+| `xx · 被服务端限制 N 分钟/小时` | 未声明天数的退避（5→10→20→40→60→120 分钟） | 是，只停该项，分钟级 |
 | `循环继续已启用` | 上轮命中风控的大项排到队尾，本轮从它之后起跑 | — |
 
 第一类**只展示当天的命中**：状态文件跨天时会清空前一天的未归因风控记录，
@@ -108,7 +105,7 @@ python dashboard/serve.py --idle-timeout 0   # 不自动退出
 > 原因是共用查询接口（`queryCombineBiz`、`queryPropList`、`queryClubHome`…）被拒一次，
 > 就被按 1h→2h→4h→8h→24h 冻结，例如 `AntForest/collectEnergy` 一次被屏蔽 **8 小时 48 分**。
 > 这类信号等几分钟就恢复，按小时屏蔽等于把当天任务直接停掉。
-> 现在阶梯是 5→10→20→40→60 分钟，仍对反复命中的小项逐级拉长，但不会停摆整日。
+> 现在阶梯是 5→10→20→40→60→120 分钟，仍对反复命中的小项逐级拉长，但不会停摆整日。
 > 服务端**明确写了天数**的惩罚（「请 N 天后再试」）依旧按天屏蔽，不受此影响。
 
 ## 循环继续
@@ -127,7 +124,7 @@ python dashboard/serve.py --idle-timeout 0   # 不自动退出
 页面顶部的切换卡片直接摊开状态文件里的身份与调度信息，不点开设备也能横向对比所有设备：
 
 ```
-设备 2 (MI 6)                                    2 分钟前  限1
+设备 1 (示例型号)                                 2 分钟前  限1
 v0.4.0-debug (lx202612101300)
 status/lxself-status-<账号>.json
 工作流 允许          会话 436
@@ -284,7 +281,7 @@ python make_preview.py a.json b.json
 想核对某几个真实状态文件会渲染成什么样（不打开浏览器）：
 
 ```powershell
-python verify-render.py <同步根>\DownloadAndroid_Device2\sesame-AG\status\lxself-status-*.json
+python verify-render.py <同步根>\DownloadAndroid_<设备>\sesame-AG\status\lxself-status-*.json
 ```
 
 输出会列出设备卡片、任务轮摘要条数与时间顺序，以及被跳过的未登录文件数。

@@ -462,7 +462,7 @@ class CommandService : Service() {
      * 不能用“写临时文件 + `mv` 覆盖”的原子落盘：Android 16+/FUSE 上 rename 会换掉 inode，
      * Syncthing 扫描该文件时路径与句柄两次 stat 拿到不同元数据，报
      * `hashing: file changed during hashing`，文件长期无法上传、电脑端一直是旧版本
-     * （测试机 实测：每次 rename 后扫描必失败，原地覆盖则全部成功）。
+     * （真机实测：每次 rename 后扫描必失败，原地覆盖则全部成功）。
      * 内容先落在模块缓存，再整份复制；半截内容只存在一次 `cp` 的时间，下一轮写入会自行修正。
      */
     private fun copyInPlace(sourcePath: String, target: String): Boolean {
@@ -476,7 +476,7 @@ class CommandService : Service() {
     /**
      * [LOCAL FEATURE] 用当前可用的特权执行器运行命令，返回是否成功。
      *
-     * 优先走 [ShellManager]：它同时支持 su 与 Shizuku，部分设备只授权了 Shizuku（如 测试机）；
+     * 优先走 [ShellManager]：它同时支持 su 与 Shizuku，部分测试机只授权了 Shizuku；
      * 直连 su 的探测在那些设备上必然失败，导致状态导出与外部配置镜像双双不可用。
      *
      * 注意 Shizuku 走 `Runtime.exec(String)`，不经过 shell，引号与 `&&`/`;` 都不会被解释，

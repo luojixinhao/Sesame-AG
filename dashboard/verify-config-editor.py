@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -135,7 +136,12 @@ console.log(JSON.stringify(results, null, 1));
 def find_configs(argv: list[str]) -> list[pathlib.Path]:
     if argv:
         return [pathlib.Path(p) for p in argv]
-    found = sorted(glob.glob(r"D:\Sync\**\lxself-config-*.json", recursive=True))
+    found = sorted(
+        glob.glob(
+            os.path.join(os.environ.get("SESAME_SYNC_ROOT", r"D:\Sync"), "**", "lxself-config-*.json"),
+            recursive=True,
+        )
+    )
     return [pathlib.Path(p) for p in found[:3]]
 
 

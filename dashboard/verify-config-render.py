@@ -11,6 +11,7 @@ from __future__ import annotations
 import glob
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -76,8 +77,9 @@ def main() -> int:
         model = argv[idx + 1] if idx + 1 < len(argv) else None
         argv = argv[:idx] + argv[idx + 2:]
 
+    sync_root = os.environ.get("SESAME_SYNC_ROOT", r"D:\Sync")
     configs = [pathlib.Path(p) for p in argv] if argv else [
-        pathlib.Path(p) for p in sorted(glob.glob(r"D:\Sync\**\lxself-config-*.json", recursive=True))
+        pathlib.Path(p) for p in sorted(glob.glob(os.path.join(sync_root, "**", "lxself-config-*.json"), recursive=True))
     ][:1]
     if not configs:
         print("找不到配置文件", file=sys.stderr)

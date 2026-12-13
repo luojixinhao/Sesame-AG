@@ -346,7 +346,7 @@
 <body>
   <h1>Sesame-AG · lxSelf 运行面板</h1>
   <div class="sub">
-    选中 Syncthing 同步根目录（<code>D:\Sync</code>）后，面板只读取固定的 6 台设备目录
+    选中 Syncthing 同步根目录（<code>D:\Sync</code>）后，面板只读取本地登记的设备目录
     <code>&lt;设备&gt;/sesame-AG/status/lxself-status-*.json</code>，不再枚举整个根目录。
     解析结果会缓存，刷新页面自动恢复。
   </div>
@@ -374,33 +374,23 @@
   <div id="deviceNav" class="devices"></div>
   <div id="root"></div>
 
+<script src="device-dirs.local.js"></script>
 <script>
 "use strict";
 
 /**
- * 固定的 6 台设备目录（与老版本面板保持一致）。
+ * 设备目录列表。真实值放在本地 device-dirs.local.js（已在 .gitignore），
+ * 仓库内不保存本机同步目录与设备标识。
  *
  * 结构：<同步根目录>/<设备目录>/sesame-AG/status/lxself-status-*.json
  * 面板只扫这几个目录，不做全盘搜索，避免把日志导出等无关文件读进来。
  */
-const DEVICE_DIRS = [
-  "DownloadAndroid_Device1",
-  "DownloadAndroid_Device2",
-  "DownloadAndroid_Device3",
-  "DownloadAndroid_Device4",
-  "DownloadAndroid_Device5",
-  "DownloadAndroid_Device6",
-];
+const DEVICE_DIRS = Array.isArray(window.SESAME_DEVICE_DIRS) ? window.SESAME_DEVICE_DIRS : [];
 
 /** 设备目录 → 展示名。 */
-const DEVICE_LABELS = {
-  "DownloadAndroid_Device1": "设备 1",
-  "DownloadAndroid_Device2": "设备 2",
-  "DownloadAndroid_Device3": "设备 3",
-  "DownloadAndroid_Device4": "设备 4",
-  "DownloadAndroid_Device5": "设备 5",
-  "DownloadAndroid_Device6": "设备 6",
-};
+const DEVICE_LABELS = (window.SESAME_DEVICE_LABELS && typeof window.SESAME_DEVICE_LABELS === "object")
+  ? window.SESAME_DEVICE_LABELS
+  : {};
 
 /** 设备目录固定顺序，用于排序；未知来源排后面。 */
 function deviceOrder(folder) {
@@ -1400,7 +1390,7 @@ function renderDeviceBody(core, deviceId, data) {
  * 状态文件里的身份与调度字段，切换卡片直接摊开这些信息。
  *
  * 字段来源（StatusExport.buildSnapshot）：
- * - 设备/型号：`model`（设备 1 上报的就是 `DEVICE_MODEL` 这类机型代码），
+ * - 设备/型号：`model`（设备上报的机型代码），
  *   缺失时退回 `deviceName`
  * - 版本：`appVersion` + `buildTag`
  * - 账号：`account.maskName`，缺失时退回 `account.id`
@@ -1500,7 +1490,7 @@ function renderDeviceNav() {
     if (stale) badges.push(`<span class="badge 未到期">离线</span>`);
     if (recs.length > 1) badges.push(`<span class="chip">${recs.length} 个文件</span>`);
 
-    // 标题形如「设备 2 (MI 6)」；型号与目录名相同时不重复，多账号时补账号。
+    // 标题形如「设备 1 (型号)」；型号与目录名相同时不重复，多账号时补账号。
     const base = deviceTitle(newest);
     let name = info.model && info.model !== base ? `${base} (${info.model})` : base;
     if ((titleCount.get(base) || 0) > 1) name += ` · ${info.account}`;
