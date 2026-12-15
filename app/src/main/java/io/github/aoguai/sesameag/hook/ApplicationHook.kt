@@ -92,6 +92,7 @@ import io.github.aoguai.sesameag.util.maps.UserMap.currentUid
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -657,6 +658,17 @@ class ApplicationHook {
 
         @Volatile
         private var rootCheckInProgress = false
+
+        private const val PREREQ_RETRY_INITIAL_DELAY_MS = 10_000L
+        private const val PREREQ_RETRY_MAX_DELAY_MS = 120_000L
+        private const val PREREQ_RETRY_MAX_ATTEMPTS = 8
+
+        private val prerequisiteRetryLock = Any()
+
+        @Volatile
+        private var prerequisiteRetryJob: Job? = null
+
+        private var prerequisiteRetryAttempts = 0
 
         @Volatile
         var dayCalendar: Calendar?
@@ -1467,6 +1479,7 @@ class ApplicationHook {
 
                 ApplicationHookConstants.setOffline(false)
                 AccountSessionCoordinator.refreshWorkflowState(appContext, "init_ready", legalAccepted = true)
+                resetExecutionPrerequisiteRetry()
                 init = true
                 pendingInit = false
                 pendingInitReason = null
@@ -1551,6 +1564,7 @@ class ApplicationHook {
                 pendingInit = false
                 pendingInitReason = null
                 rootCheckInProgress = false
+                resetExecutionPrerequisiteRetry()
                 pendingPersistentLaunchScheduleId = null
                 pendingPersistentLaunchConfirmationAt = 0L
                 pendingPersistentLaunchBatch = false
@@ -1606,10 +1620,12 @@ class ApplicationHook {
             }
         }
 
+        // [LOCAL FEATURE] 执行权限校验失败后自动退避重试，避免瞬态失败把 pendingInit 永久卡死。
         private fun ensureRootAccessForWorkflow(reason: String): Boolean {
             if (WorkflowRootGuard.hasGrantedRoot() && WorkflowRootGuard.isExecutionAllowed()) {
                 pendingInit = false
                 pendingInitReason = null
+                resetExecutionPrerequisiteRetry()
                 AccountSessionCoordinator.refreshWorkflowState(appContext, "root_granted_cached")
                 return true
             }
@@ -1630,6 +1646,7 @@ class ApplicationHook {
                         executorStatus is CommandUtil.ServiceStatus.Error
                     ) {
                         record(TAG, "⏳ 执行权限服务尚未就绪，保留待初始化状态: $reason")
+                        scheduleExecutionPrerequisiteRetry(reason)
                         return@execute
                     }
                     val granted = WorkflowRootGuard.hasRoot(forceRefresh = true, reason = reason) &&
@@ -1641,6 +1658,7 @@ class ApplicationHook {
                         updateRunningStatus("必需权限或使用协议未就绪，已禁止工作流")
                         ApplicationHookConstants.clearPendingTriggers("root_denied")
                         AccountSessionCoordinator.refreshWorkflowState(appContext, "root_denied")
+                        scheduleExecutionPrerequisiteRetry(reason)
                         return@execute
                     }
 
@@ -1655,11 +1673,47 @@ class ApplicationHook {
                     }
                 } catch (th: Throwable) {
                     printStackTrace(TAG, "checkExecutionPermission", th)
+                    scheduleExecutionPrerequisiteRetry(reason)
                 } finally {
                     rootCheckInProgress = false
                 }
             }
             return false
+        }
+
+        private fun scheduleExecutionPrerequisiteRetry(reason: String) {
+            if (init || !pendingInit) return
+            synchronized(prerequisiteRetryLock) {
+                if (init || !pendingInit || prerequisiteRetryJob?.isActive == true) return
+                prerequisiteRetryAttempts = (prerequisiteRetryAttempts + 1).coerceAtMost(PREREQ_RETRY_MAX_ATTEMPTS)
+                val attempt = prerequisiteRetryAttempts
+                val delayMs = (PREREQ_RETRY_INITIAL_DELAY_MS shl (attempt - 1))
+                    .coerceAtMost(PREREQ_RETRY_MAX_DELAY_MS)
+                record(TAG, "⏳ 执行权限检查未通过，${delayMs / 1000}s 后重试初始化(第${attempt}次): $reason")
+                prerequisiteRetryJob = execute {
+                    delay(delayMs)
+                    synchronized(prerequisiteRetryLock) {
+                        prerequisiteRetryJob = null
+                    }
+                    if (init || !pendingInit || service == null) return@execute
+                    ApplicationHookConstants.submitEntry("execution_prerequisites_retry") {
+                        if (init || !pendingInit || service == null) return@submitEntry
+                        val retryReason = pendingInitReason ?: reason
+                        record(TAG, "🔄 重新检查执行权限并初始化: $retryReason")
+                        if (initHandler(retryReason)) {
+                            init = true
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun resetExecutionPrerequisiteRetry() {
+            synchronized(prerequisiteRetryLock) {
+                prerequisiteRetryAttempts = 0
+                prerequisiteRetryJob?.cancel()
+                prerequisiteRetryJob = null
+            }
         }
 
         private fun ensureLegalAcceptanceForWorkflow(): Boolean {

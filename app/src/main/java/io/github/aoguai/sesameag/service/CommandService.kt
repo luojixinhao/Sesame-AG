@@ -88,6 +88,9 @@ class CommandService : Service() {
     // ShellManager 实例
     @Volatile
     private var shellManager: ShellManager? = null
+    // [LOCAL FEATURE] onStartCommand 与 registerListener 会并发初始化；未加锁时可能创建出两个实例，
+    // 导致状态推送来自一个实例、isExecutionAllowed 读到的却是另一个仍在探测中的实例（selectedName=no_executor）。
+    private val shellManagerLock = Any()
 
     @Volatile
     private var stopWhenIdle = false
@@ -177,17 +180,18 @@ class CommandService : Service() {
                 try {
                     commandQueue.submit {
                         try {
-                            ensureShellManager()
-                            shellManager?.onStateChanged = { newType ->
-                                dispatchStatusChange(newType)
+                            val manager = ensureShellManager()
+                            if (manager == null) {
+                                safeCallbackError(callback, "ShellManager 初始化失败")
+                                return@submit
                             }
 
-                            if (shellManager?.selectedName == "no_executor") {
+                            if (manager.selectedName == "no_executor") {
                                 if (command == io.github.aoguai.sesameag.util.CommandUtil.DIAGNOSTIC_LOGCAT_COMMAND) {
                                     safeCallbackError(callback, "executor_unavailable")
                                     return@submit
                                 }
-                                val refreshedType = shellManager?.refreshSelection(notifyUnavailable = false)
+                                val refreshedType = manager.refreshSelection(notifyUnavailable = false)
                                 if (refreshedType == "no_executor") {
                                     dispatchStatusChange("no_executor")
                                     safeCallbackError(callback, "无 Root/Shizuku 权限")
@@ -197,7 +201,7 @@ class CommandService : Service() {
 
                             // 命令执行设协程超时预算，避免无响应任务长期占用串行队列；不是执行前后的固定等待。
                             val result = withTimeout(COMMAND_TIMEOUT_MS) {
-                                shellManager!!.exec(
+                                manager.exec(
                                     command,
                                     refreshExecutor = command != io.github.aoguai.sesameag.util.CommandUtil.DIAGNOSTIC_LOGCAT_COMMAND,
                                 )
@@ -252,11 +256,8 @@ class CommandService : Service() {
                 listener?.onStatusChanged("loading")
                 serviceScope.launch {
                     try {
-                        ensureShellManager()
-                        shellManager?.onStateChanged = { newType ->
-                            dispatchStatusChange(newType)
-                        }
-                        val refreshedType = shellManager?.refreshSelection(notifyUnavailable = false)
+                        val manager = ensureShellManager() ?: return@launch
+                        val refreshedType = manager.refreshSelection(notifyUnavailable = false)
                         if (refreshedType == "no_executor") {
                             listener?.onStatusChanged("no_executor")
                         }
@@ -432,8 +433,7 @@ class CommandService : Service() {
         val ext = name.substring(dot)
 
         // 先用 ls 列出目录，找出冲突副本
-        ensureShellManager()
-        val manager = shellManager ?: return
+        val manager = ensureShellManager() ?: return
         val listing = runCatching {
             kotlinx.coroutines.runBlocking { manager.exec("ls $dir", true) }
         }.getOrNull()?.stdout.orEmpty()
@@ -484,8 +484,7 @@ class CommandService : Service() {
      */
     private fun runPrivilegedCommand(command: String): Boolean {
         // 状态导出与配置镜像可能在服务尚未执行过命令时触发，这里补齐执行器初始化。
-        ensureShellManager()
-        val manager = shellManager
+        val manager = ensureShellManager()
         if (manager != null) {
             val selected = runCatching { manager.selectedName }.getOrDefault("no_executor")
             if (selected == "no_executor") {
@@ -687,11 +686,7 @@ class CommandService : Service() {
         if (shellManager == null) {
             serviceScope.launch {
                 try {
-                    ensureShellManager()
-                    shellManager?.onStateChanged = { newType ->
-                        dispatchStatusChange(newType)
-                    }
-                    shellManager?.refreshSelection(notifyUnavailable = false)
+                    ensureShellManager()?.refreshSelection(notifyUnavailable = false)
                 } catch (e: Exception) {
                     Log.e(TAG, "ShellManager 初始化失败", e)
                 }
@@ -715,7 +710,9 @@ class CommandService : Service() {
         super.onDestroy()
 //        Log.d(TAG, "CommandService onDestroy")
         stopForeground(STOP_FOREGROUND_REMOVE)
-        shellManager = null
+        synchronized(shellManagerLock) {
+            shellManager = null
+        }
         captureSessionProvider = null
         serviceScope.cancel() // 销毁时取消所有协程任务
     }
@@ -723,12 +720,20 @@ class CommandService : Service() {
     /**
      * 确保 ShellManager 已初始化
      */
-    private fun ensureShellManager() {
-        if (shellManager == null) {
-            try {
-                shellManager = ShellManager(applicationContext)
+    private fun ensureShellManager(): ShellManager? {
+        shellManager?.let { return it }
+        synchronized(shellManagerLock) {
+            shellManager?.let { return it }
+            return try {
+                ShellManager(applicationContext).also { manager ->
+                    manager.onStateChanged = { newType ->
+                        dispatchStatusChange(newType)
+                    }
+                    shellManager = manager
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "ShellManager init error", e)
+                null
             }
         }
     }

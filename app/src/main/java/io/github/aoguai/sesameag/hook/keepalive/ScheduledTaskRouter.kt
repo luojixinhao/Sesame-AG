@@ -270,6 +270,7 @@ object ScheduledTaskRouter {
             return RouteResult.SKIPPED
         }
         if (targetProcess && !ApplicationHook.isReadyForExec()) {
+            Log.record(TAG, "工作流未就绪，延后持久任务[${schedule.name}] source=$source: ${ApplicationHook.readinessSummary()}")
             return RouteResult.DEFERRED
         }
         if (targetProcess && !WorkflowRootGuard.isExecutionAllowed()) {
