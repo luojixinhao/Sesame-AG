@@ -134,7 +134,7 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
             }
         }
     }
-    val attemptedGameActions = TaskFlowExecutionState()
+    val attemptedGameActions = mutableSetOf<String>()
     val identity = RpcDailyCircuit.captureIdentity()
     var taskResults = entryRuns.associateWith { it.runTaskFlow(executeIntervalInt) }
     var confirmedTaskProgress = taskResults.values.any { it.progressed }
@@ -144,15 +144,23 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
         } else {
             GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
         }
-    // 每个入口的 TaskFlow 已刷新至本批结束；只有乐园的新进展会反向解锁主入口。
-    while (masterRun != null && gameResult.progressed) {
+    var needsTaskRefresh = taskResults.values.any { it.progressed } || gameResult.progressed
+    while (!gameResult.blocked && needsTaskRefresh) {
         if (Thread.currentThread().isInterrupted) throw InterruptedException("金豆任务流程已中断")
         if (ApplicationHookConstants.isOffline() || !RpcDailyCircuit.isCurrent(identity)) return
-        val refreshed = masterRun.runTaskFlow(executeIntervalInt)
-        taskResults = taskResults + (masterRun to refreshed)
-        confirmedTaskProgress = confirmedTaskProgress || refreshed.progressed
-        if (gameResult.blocked || !refreshed.progressed || refreshed.interrupted) break
-        gameResult = GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
+        taskResults = entryRuns.associateWith { it.runTaskFlow(executeIntervalInt) }
+        confirmedTaskProgress = confirmedTaskProgress || taskResults.values.any { it.progressed }
+        val shouldRunGameCenter = taskResults.values.any { it.progressed } || gameResult.progressed
+        if (masterRun != null && shouldRunGameCenter) {
+            gameResult = GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
+        }
+        needsTaskRefresh = taskResults.values.any { it.progressed } || gameResult.progressed
+    }
+    if (gameResult.blocked && masterRun != null && !ApplicationHookConstants.isOffline() && RpcDailyCircuit.isCurrent(identity)) {
+        io.github.aoguai.sesameag.task.TaskExecutionReport.current()?.recordFlow(
+            TaskFlowExecutionState(), GOLDEN_BEAN_BLACKLIST_MODULE, "金豆乐园",
+            io.github.aoguai.sesameag.task.common.TaskFlowRunResult(false, gameResult.progressed, false, 1, failureCount = 1),
+        )
     }
     val exchangedEntries = runGoldenBeanExchanges(entryRuns)
     if (exchangedEntries.isNotEmpty()) {
@@ -568,7 +576,7 @@ private class GoldenBeanTaskFlowAdapter(
             val stableIdentifier = taskId.ifBlank { groupId }.ifBlank { "UNKNOWN_$index" }
             val stableId = stableBlacklistKey(sceneCode, stableIdentifier)
             val rightsTimesLimit = task.optInt("rightsTimesLimit", 0)
-            val rightsTimes = task.optInt("rightsTimes", 0)
+            val rightsTimes = task.optInt("rightsTimes", -1)
 
             items.add(
                 TaskFlowItem(
@@ -585,7 +593,7 @@ private class GoldenBeanTaskFlowAdapter(
                             .map { stableBlacklistKey(sceneCode, it) },
                     raw = task,
                     progress = buildTaskProgress(task),
-                    current = rightsTimes.takeIf { rightsTimesLimit > 0 },
+                    current = rightsTimes.takeIf { it >= 0 && rightsTimesLimit > 0 },
                     limit = rightsTimesLimit.takeIf { it > 0 },
                 ),
             )
@@ -609,6 +617,11 @@ private class GoldenBeanTaskFlowAdapter(
         }
 
     override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
+        if (previous.limit != current.limit) return false
+        if (previous.status.uppercase() in setOf("FINISHED", "TO_RECEIVE")) {
+            val received = previous.raw?.optLong("alreadyReceiveAwardCount", -1L) ?: -1L
+            return received >= 0 && (current.raw?.optLong("alreadyReceiveAwardCount", -1L) ?: -1L) > received
+        }
         if (previous.current != null && current.current != null && current.current > previous.current) return true
         val before = previous.raw?.optInt("taskProgress", -1) ?: -1
         return before >= 0 && (current.raw?.optInt("taskProgress", -1) ?: -1) > before
@@ -632,8 +645,8 @@ private class GoldenBeanTaskFlowAdapter(
         return true
     }
 
-    override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
-        item.status.uppercase() !in setOf("RECEIVED", "DONE") && !isBlacklisted(item)
+    override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean =
+        item.status.uppercase() !in setOf("RECEIVED", "DONE") && !isBlacklisted(item, autoBlacklist)
 
     override fun receive(item: TaskFlowItem): TaskFlowActionResult {
         if (item.type.isBlank()) {
@@ -659,11 +672,15 @@ private class GoldenBeanTaskFlowAdapter(
         items: List<TaskFlowItem>,
         submitted: JSONObject?,
     ): Boolean? {
-        if (action != TaskFlowAction.RECEIVE || item.current == null || item.limit == null ||
-            item.current >= item.limit || item.limit <= 1
-        ) return null
-        val refreshed = items.firstOrNull { isSameTask(item, it) } ?: return null
-        if (refreshed.status != "TODO" || refreshed.current != item.current) return null
+        if (action != TaskFlowAction.RECEIVE) return null
+        val asset = item.raw?.optString("assetId").orEmpty()
+        val refreshed = items.singleOrNull {
+            it.id == item.id && isSameTask(item, it) && (asset.isBlank() || it.raw?.optString("assetId") == asset)
+        } ?: return false
+        if (refreshed.status.uppercase() in setOf("RECEIVED", "DONE") || hasProgress(item, refreshed)) return true
+        if (refreshed.status.uppercase() != "TODO" || item.current == null || item.limit == null ||
+            item.current >= item.limit || item.limit <= 1 || refreshed.current != item.current
+        ) return false
 
         // 多档奖励领取后可回到同一次数的 TODO；必须同时有本次增奖回执。
         val receipt = submitted?.optString("raw")?.takeIf { it.isNotBlank() } ?: return false
@@ -845,7 +862,7 @@ private class GoldenBeanTaskFlowAdapter(
         val parts = mutableListOf<String>()
         val rightsTimesLimit = task.optInt("rightsTimesLimit", 0)
         if (rightsTimesLimit > 0) {
-            parts.add("rights=${task.optInt("rightsTimes", 0)}/$rightsTimesLimit")
+            parts.add("rights=${task.optInt("rightsTimes", -1)}/$rightsTimesLimit")
         }
         val taskRequire = task.optInt("taskRequire", 0)
         if (taskRequire > 0) {

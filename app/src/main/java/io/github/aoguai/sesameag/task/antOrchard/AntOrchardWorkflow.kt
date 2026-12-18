@@ -27,6 +27,7 @@ internal suspend fun AntOrchard.runOrchardRewardWorkflow(
     }
 
     extraInfoGet("entry")
+    orchardSpreadManure(dailyState, useExistingManureOnly = true)
 
     val gameCenterOutcome = doOrchardGameCenterTasks()
 
