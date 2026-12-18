@@ -1064,10 +1064,10 @@ class MyBankWelfare : ModelTask() {
             return false
         }
 
-        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
+        override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean =
             mapPhase(item) != TaskFlowPhase.TERMINAL &&
                 mapPhase(item) != TaskFlowPhase.BUSINESS_ACTION &&
-                !super<TaskFlowAdapter>.isBlacklisted(item)
+                !super<TaskFlowAdapter>.isBlacklisted(item, autoBlacklist)
 
         override fun receive(item: TaskFlowItem): TaskFlowActionResult = triggerTaskStage(item, "receive")
 
