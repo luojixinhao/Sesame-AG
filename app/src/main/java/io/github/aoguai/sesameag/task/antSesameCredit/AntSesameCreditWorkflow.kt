@@ -103,7 +103,7 @@ internal suspend fun AntSesameCredit.prepareSesameWorkflows(
         }
 
         if (collectSesame?.value == true) {
-            if (hasFlagToday(StatusFlags.FLAG_SESAME_COLLECT_DONE)) {
+            if (sesameTask?.value != true && hasFlagToday(StatusFlags.FLAG_SESAME_COLLECT_DONE)) {
                 Log.sesame("⏭️ 今天已处理过芝麻粒领取，跳过执行")
             } else {
                 claimSesame = true
@@ -122,7 +122,7 @@ internal suspend fun AntSesameCredit.prepareSesameWorkflows(
 
     val plan = AntSesameCreditWorkflowPlan(
         claimSesame = (claimSesame || sesameAlchemy?.value == true) &&
-            !hasFlagToday(StatusFlags.FLAG_SESAME_COLLECT_DONE),
+            (sesameTask?.value == true || !hasFlagToday(StatusFlags.FLAG_SESAME_COLLECT_DONE)),
         claimProgress = claimProgress,
         allowed = true,
         alchemyExecutionState = alchemyExecutionState,
@@ -130,11 +130,7 @@ internal suspend fun AntSesameCredit.prepareSesameWorkflows(
     if (sesameAlchemy?.value == true) {
         deferredTasks.add(scope.async(Dispatchers.IO) {
             inItem("sesameAlchemy") {
-                if (!hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_NEXT_DAY_AWARD)) {
-                    doSesameAlchemyNextDayAward()
-                } else {
-                    Log.sesame("芝麻粒次日奖励今日已检查，跳过重复执行")
-                }
+                processAlchemyEntries()
                 if (!ApplicationHookConstants.isOffline()) doSesameAlchemy(plan)
             }
         })

@@ -225,7 +225,10 @@ object TodayFlagRegistry {
         binding("AntCooperate", "cooperateSendCooperateBeckon", patterns = listOf(exact(StatusFlags.FLAG_ANTCOOPERATE_BECKON_DONE))),
         binding("AntCooperate", "loveCooperateWater", "loveCooperateWaterNum", patterns = listOf(exact(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER))),
         binding("AntOcean", "cleanOcean", "cleanOceanType", "cleanOceanList", patterns = listOf(exact(StatusFlags.FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT))),
-        binding("AntOcean", "dailyOceanTask", patterns = listOf(exact(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE), prefix(StatusFlags.FLAG_ANTOCEAN_ACTION_STOP_PREFIX))),
+        binding("AntOcean", "dailyOceanTask", patterns = listOf(
+            exact(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE),
+            prefix(StatusFlags.FLAG_ANTOCEAN_ACTION_STOP_PREFIX),
+        )),
         binding("AntOcean", "aiFishEnable", "aiFishAutoTask", patterns = listOf(prefix(StatusFlags.FLAG_ANTOCEAN_AIFISH_ACTION_STOP_PREFIX))),
         binding("AntOcean", "aiFishEnable", patterns = listOf(exact(StatusFlags.FLAG_ANTOCEAN_AIFISH_APPRAISE_LIMIT))),
         binding("AntDodo", "scratchCard", patterns = listOf(exact(StatusFlags.FLAG_ANTDODO_SCRATCH_DONE))),

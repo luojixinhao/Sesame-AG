@@ -435,14 +435,14 @@ object ModelFieldTodayStateResolver {
                 flag(StatusFlags.FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT, "今日帮助好友清理次数已达上限")
             }
 
+            "AntOcean.dailyOceanTask" -> {
+                flag(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE, "今日海洋任务已处理")
+            }
+
             "AntOcean.aiFishEnable" -> {
                 if (Status.hasFlagToday(StatusFlags.FLAG_ANTOCEAN_AIFISH_APPRAISE_LIMIT)) {
                     ModelFieldTodayState(reason = "今日摸鱼点赞奖励额度已用完")
                 } else ModelFieldTodayState()
-            }
-
-            "AntOcean.dailyOceanTask" -> {
-                flag(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE, "今日海洋任务已处理")
             }
 
             "AntOrchard.orchardSpreadManureCount" -> {

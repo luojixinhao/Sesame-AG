@@ -259,8 +259,11 @@ object StatusFlags {
     // 芝麻信用 / 芝麻粒
     // ============================================================
 
-    /** 芝麻信用：今日是否已处理全部可执行任务 */
+    /** 芝麻信用：今日可执行任务轮次已确认完成 */
     const val FLAG_SESAME_DO_ALL_AVAILABLE_TASK: String = "AntSesameCredit::doAllAvailableSesameTask"
+
+    /** 芝麻信用：成长锦囊接取已完成 */
+    const val FLAG_SESAME_GROWTH_GUIDE_ACCEPT: String = "AntSesameCredit::doAllAvailableSesameTask::growthGuideAccept"
 
     /** 芝麻信用：信用任务与成长锦囊接取均已完成（聚合完成标记） */
     const val FLAG_SESAME_TASK_DONE: String = "AntSesameCredit::taskDone"
