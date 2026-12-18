@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
 import io.github.aoguai.sesameag.core.catalog.ItemKind
+import io.github.aoguai.sesameag.core.catalog.isEnabledBusinessField
+import io.github.aoguai.sesameag.core.catalog.isGateOpen
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import java.util.Calendar
@@ -286,9 +288,10 @@ object DailyPlanStore {
                 // 不参与任务轮，enable 永远拿不到执行记录，面板会一直显示「未完成」。
                 if (item.key.field == MASTER_SWITCH_FIELD) return@forEach
                 val field = config.fields[item.key.field]
+                if (!item.policy.isGateOpen(config.fields)) return@forEach
                 val enabled = when (item.policy.kind) {
                     ItemKind.SWITCH -> (field as? BooleanModelField)?.value == true
-                    ItemKind.BUSINESS -> field != null
+                    ItemKind.BUSINESS -> item.policy.isEnabledBusinessField(field)
                     else -> false
                 }
                 if (!enabled) return@forEach

@@ -28,9 +28,9 @@ internal fun AntMember.scheduleMerchantWorkflows(
     deferredTasks.add(scope.async(Dispatchers.IO) { runMerchantWorkflow() })
 }
 
-internal fun AntMember.runMerchantActivityTasks() {
+internal fun AntMember.runMerchantActivityTasks(): Boolean {
     val taskCenInfo = "MZVPQ0DScvD6NjaPJzk8iJ41BasQ3Mol"
-    TaskFlowEngine(object : TaskFlowAdapter {
+    val result = TaskFlowEngine(object : TaskFlowAdapter {
         override val moduleName = "会员"
         override val flowName = "商家服务🏬活动中心"
         override val continueCurrentRoundOnRetryableFailure = true
@@ -115,5 +115,6 @@ internal fun AntMember.runMerchantActivityTasks() {
 
         override fun logInfo(message: String) = Log.member(message)
         override fun logError(message: String) = Log.error("AntMember", message)
-    }).run()
+    }, roundSleepMs = 425L).run()
+    return result.completed && !result.interrupted
 }

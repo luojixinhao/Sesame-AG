@@ -7,11 +7,13 @@ import io.github.aoguai.sesameag.task.antOrchard.AntOrchard
 import io.github.aoguai.sesameag.task.antMember.AntMemberRpcCall
 import io.github.aoguai.sesameag.task.antStall.AntStall
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
+import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.TimeUtil
 import io.github.aoguai.sesameag.util.UserDataStore
 import io.github.aoguai.sesameag.util.UserDataStoreManager
@@ -31,6 +33,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.util.GameTask
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.TaskBlacklist
@@ -49,12 +52,18 @@ internal const val GOLDEN_BEAN_GAME_CHANNEL = "goldenbean"
 internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
     val initialFloatingConfirmed = GoldenBeanTreasureSupport.collectFloatingBeans()
     if (Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE)) {
-        if (!Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)) {
+        val needFortune = !Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)
+        val needSign = !Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
+        if (needFortune || needSign) {
             val indexResponse = GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index())
             if (indexResponse != null && GoldenBeanTreasureSupport.isSuccess(indexResponse)) {
-                GoldenBeanTreasureSupport.handleFortuneDraw(indexResponse)
+                if (needFortune) GoldenBeanTreasureSupport.handleFortuneDraw(indexResponse)
+                if (needSign) GoldenBeanTreasureSupport.handleDailySign(indexResponse)
             } else {
-                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆求签入口查询失败 raw=${indexResponse ?: "EMPTY"}")
+                Log.error(
+                    GOLDEN_BEAN_BLACKLIST_MODULE,
+                    "金豆求签/签到入口查询失败 raw=${indexResponse ?: "EMPTY"}",
+                )
             }
         }
         // 任务列表完成不代表当天后续到账的肥料、芝麻粒已兑换。
@@ -63,16 +72,27 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
         }
         val exchangedEntries = runGoldenBeanExchanges(entryRuns)
         if (exchangedEntries.isNotEmpty()) {
-            exchangedEntries.forEach { it.runTaskFlow(executeIntervalInt) }
+            val refreshedResults = exchangedEntries.associateWith { it.runTaskFlow(executeIntervalInt) }
             GoldenBeanTreasureSupport.collectFloatingBeans()
             Model.getModel(AntOrchard::class.java)?.resumeTasksAfterGoldenBeanProgress()
-
+            val unresolved = refreshedResults.any { (run, result) ->
+                run.failed || !result.completed || result.stopped || run.adapter.hasUnresolvedTasks()
+            }
+            if (unresolved) {
+                Status.removeFlag(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE)
+                Log.goldenBean("金豆兑换后仍有未完成任务，清除当日完成标记以便后续轮次继续处理")
+            }
         }
-        Log.goldenBean("金豆夺宝[今日任务已处理，保留资源兑换与求签检查]")
+        if (!DailyActionGuard.isEnabled() || Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)) {
+            resumeStallAfterGoldenBeanSign()
+        }
+        Log.goldenBean("金豆夺宝[今日任务已处理，保留资源兑换与求签/签到检查]")
         return
     }
 
     var signedToday = false
+    var signConfirmed = Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
+    var fortuneConfirmed = Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)
     val entryRuns = GoldenBeanRpcCall.ENTRIES.mapNotNull { entry ->
         val indexResponse = GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index(entry))
         if (indexResponse == null || !GoldenBeanTreasureSupport.isSuccess(indexResponse)) {
@@ -83,12 +103,20 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
             return@mapNotNull null
         }
         if (entry == GoldenBeanRpcCall.MASTER_ENTRY) {
-            GoldenBeanTreasureSupport.handleFortuneDraw(indexResponse)
+            fortuneConfirmed = GoldenBeanTreasureSupport.handleFortuneDraw(indexResponse) || fortuneConfirmed
         }
+        val signedBefore = GoldenBeanTreasureSupport.isTodaySigned(indexResponse)
         val signSyncResponse = GoldenBeanTreasureSupport.handleDailySign(indexResponse, entry)
-        if (entry == GoldenBeanRpcCall.MASTER_ENTRY && !GoldenBeanTreasureSupport.isTodaySigned(indexResponse) &&
-            GoldenBeanTreasureSupport.isTodaySigned(signSyncResponse)
-        ) signedToday = true
+        val signedAfter = GoldenBeanTreasureSupport.isTodaySigned(signSyncResponse)
+        if (entry == GoldenBeanRpcCall.MASTER_ENTRY && !signedBefore && signedAfter) signedToday = true
+        if (entry == GoldenBeanRpcCall.MASTER_ENTRY) {
+            val signInfo = indexResponse.optJSONObject("signInfo")
+            val signApplicable = signInfo != null &&
+                (signInfo.optJSONArray("signList") != null || signInfo.has("todaySigned"))
+            signConfirmed = signedBefore || signedAfter ||
+                Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE) ||
+                !signApplicable || !GoldenBeanTreasureSupport.hasPendingTodaySign(indexResponse)
+        }
         val marketingSource =
             signSyncResponse?.takeIf { GoldenBeanTreasureSupport.isSuccess(it) && it.optJSONObject("marketingPopupTask") != null } ?: indexResponse
         GoldenBeanTreasureSupport.handleMarketingPopup(marketingSource, entry)
@@ -101,6 +129,9 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城目录暂未完成，保留已有目录与查询进度", t)
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
         }
     }
     val attemptedGameActions = TaskFlowExecutionState()
@@ -138,10 +169,12 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
         !run.failed && result.completed && !result.stopped
     }
     val hasUnresolvedTasks = entryRuns.any { it.adapter.hasUnresolvedTasks() }
-    if (allEntrancesQueried && floatingConfirmed && minerConfirmed && allTaskFlowsConfirmed && gameResult.completed && !hasUnresolvedTasks) {
+    if (allEntrancesQueried && floatingConfirmed && minerConfirmed && allTaskFlowsConfirmed &&
+        gameResult.completed && !hasUnresolvedTasks && signConfirmed && fortuneConfirmed
+    ) {
         Status.setFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE)
     } else if (!hasUnresolvedTasks) {
-        Log.goldenBean("金豆夺宝任务未写入当日完成标记：任务流、矿工或金豆乐园状态尚未完成确认")
+        Log.goldenBean("金豆夺宝任务未写入当日完成标记：签到、求签、任务流、矿工或金豆乐园状态尚未完成确认")
     } else {
         Log.goldenBean("金豆夺宝仍有非黑名单待完成或待领奖任务，不写入今日完成标记")
     }
@@ -149,7 +182,19 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
     if (confirmedTaskProgress || exchangedEntries.isNotEmpty() || signedToday || gameResult.progressed) {
         Model.getModel(AntOrchard::class.java)?.resumeTasksAfterGoldenBeanProgress()
     }
-    if (signedToday) Model.getModel(AntStall::class.java)?.resumeTasksAfterGoldenBeanProgress()
+    if (signConfirmed) resumeStallAfterGoldenBeanSign()
+}
+
+private fun resumeStallAfterGoldenBeanSign() {
+    if (Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_STALL_RESUMED)) return
+    val handled = Model.getModel(AntStall::class.java)?.resumeTasksAfterGoldenBeanProgress() ?: true
+    if (handled) Status.setFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_STALL_RESUMED)
+}
+
+private fun recordGoldenBeanFailure() {
+    if (!ApplicationHookConstants.isOffline()) {
+        TaskExecutionReport.current()?.recordException()
+    }
 }
 
 private const val GOLDEN_BEAN_MALL_PENDING = "goldenBeanMallPending"
@@ -235,6 +280,7 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
                 checkCurrent()
                 if (response == null) {
                     Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城兑换响应为空，保留待确认:$selectedId")
+                    recordGoldenBeanFailure()
                     return@execute
                 }
                 val acknowledged = GoldenBeanTreasureSupport.isSuccess(response)
@@ -251,7 +297,10 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
                 }
                 request.put("acknowledged", acknowledged).put("orderNo", response.optString("orderNo"))
                 store.put(GOLDEN_BEAN_MALL_PENDING, request.toString(), requirePersistence = true)
-                if (!acknowledged) Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城兑换未确认成功，保留订单回查:$response")
+                if (!acknowledged) {
+                    Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城兑换未确认成功，保留订单回查:$response")
+                    recordGoldenBeanFailure()
+                }
                 if (!confirmGoldenBeanMallExchange(store, request, checkCurrent)) return@execute
                 // 保留金豆 executeInterval 配置的连续兑换间隔，并沿用原有 425–500ms 随机下限。
                 CoroutineUtils.sleepCompat(executeIntervalInt.toLong().coerceAtLeast(RandomUtil.nextLong(425, 501)))
@@ -262,19 +311,33 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
 
 private fun confirmGoldenBeanMallExchange(store: UserDataStore, pending: JSONObject, checkCurrent: () -> Unit): Boolean {
     checkCurrent()
-    val itemId = pending.getString("itemId")
+    val itemId = pending.optString("itemId")
+    if (itemId.isBlank()) {
+        Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城待确认记录缺少itemId，清除异常记录")
+        store.put(GOLDEN_BEAN_MALL_PENDING, "{}", requirePersistence = true)
+        return true
+    }
     val orderNo = pending.optString("orderNo")
     if (!pending.has("confirmedAt")) {
         val orders = GoldenBeanTreasureSupport.queryMallOrders(checkCurrent)
         checkCurrent()
-        val before = pending.getJSONArray("beforeOrderNos")
+        val before = pending.optJSONArray("beforeOrderNos") ?: JSONArray()
         val existed = (0 until before.length()).any { before.optString(it) == orderNo }
         if (!pending.optBoolean("acknowledged") || orderNo.isBlank() || existed ||
             orders.none { it.optString("orderNo") == orderNo }
         ) {
+            val requestedAt = pending.optLong("requestedAt", 0L)
+            if (!TimeUtil.isSameDay(requestedAt, System.currentTimeMillis())) {
+                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE,
+                    "金豆商城待确认[${pending.optString("name")}] requestId=${pending.optString("requestId")} " +
+                        "orderNo=$orderNo 跨天仍未确认对应新增订单，清除记录释放今日商城兑换")
+                store.put(GOLDEN_BEAN_MALL_PENDING, "{}", requirePersistence = true)
+                return true
+            }
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆商城待确认[${pending.optString("name")}] requestId=${pending.optString("requestId")} " +
                     "orderNo=$orderNo，未确认对应新增订单，不重复提交")
+            recordGoldenBeanFailure()
             return false
         }
         pending.put("confirmedAt", System.currentTimeMillis())
@@ -288,10 +351,21 @@ private fun confirmGoldenBeanMallExchange(store: UserDataStore, pending: JSONObj
         if ((Status.getIntFlagToday(flag) ?: 0) < expected) Status.setIntFlagToday(flag, expected)
         else Status.save()
     }
+    syncGoldenBeanMallExchangeMetric()
     checkCurrent()
     store.put(GOLDEN_BEAN_MALL_PENDING, "{}", requirePersistence = true)
     Log.goldenBean("金豆商城已确认兑换[${pending.optString("name")}][订单$orderNo]")
     return true
+}
+
+private fun syncGoldenBeanMallExchangeMetric() {
+    val prefix = StatusFlags.FLAG_GOLDEN_BEAN_MALL_EXCHANGE_COUNT_PREFIX.substringAfter("::")
+    val total = Status.INSTANCE.moduleFlags["GoldenBeanTreasure"].orEmpty()
+        .filterKeys { it.startsWith(prefix) }
+        .values.sumOf { it.coerceAtLeast(0) }
+    if (total > 0) {
+        MetricStore.put(MetricStore.Keys.GOLDEN_BEAN_MALL_EXCHANGE_TODAY, total.toLong())
+    }
 }
 
 private data class GoldenBeanEntryRun(
@@ -323,7 +397,10 @@ internal fun GoldenBeanTreasure.runGoldenBeanMiner(): TaskExecutionOutcome {
     val adapter = GoldenBeanMinerTaskFlowAdapter()
     val executionState = TaskFlowExecutionState()
     while (true) {
-        if (!GoldenBeanTreasureSupport.runMiner()) return TaskExecutionOutcome.FAILED
+        if (!GoldenBeanTreasureSupport.runMiner()) {
+            recordGoldenBeanFailure()
+            return TaskExecutionOutcome.FAILED
+        }
         val result = TaskFlowEngine(
             adapter, roundSleepMs = executeIntervalInt.toLong().coerceAtLeast(500L), executionState = executionState,
         ).run()
@@ -436,6 +513,7 @@ private class GoldenBeanMinerTaskFlowAdapter : TaskFlowAdapter {
                 message = "矿工结项后未确认抓取次数增加", raw = "$response | $refreshed")
         }
         Log.goldenBean("金猫矿工补次数[${item.type}] +${updated.optInt("remainingTimes") - remainingTimes}")
+        MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_MINER_CHANCE_TASK_TODAY, 1L)
         remainingTimes = updated.optInt("remainingTimes")
         hasGrabChance = updated.optBoolean("canGrab") && remainingTimes > 0
         return TaskFlowActionResult.success(refreshAfterAction = true)
@@ -682,6 +760,18 @@ private class GoldenBeanTaskFlowAdapter(
 
     override fun onAllTasksDone(snapshot: TaskFlowSnapshot) {
         Log.goldenBean("金豆夺宝任务列表已无可自动推进或待领取任务")
+    }
+
+    override fun afterSuccess(
+        item: TaskFlowItem,
+        action: TaskFlowAction,
+        result: TaskFlowActionResult,
+    ) {
+        when (action) {
+            TaskFlowAction.COMPLETE -> MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_TASK_DONE_TODAY, 1L)
+            TaskFlowAction.RECEIVE -> MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_TASK_REWARD_TODAY, 1L)
+            else -> Unit
+        }
     }
 
     override fun logInfo(message: String) {

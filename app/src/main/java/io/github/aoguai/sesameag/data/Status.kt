@@ -124,6 +124,9 @@ class Status {
     /** 会员权益 */
     var memberPointExchangeBenefitLogList: MutableSet<String> = HashSet()
 
+    /** 安心豆权益 */
+    var beanExchangeRightLogList: MutableSet<String> = HashSet()
+
     /** 网商福利金权益 */
     var myBankWelfareExchangeLogList: MutableSet<String> = HashSet()
 
@@ -345,6 +348,12 @@ class Status {
             val key = "${UserMap.currentUid}-$id"
             INSTANCE.visitFriendLogList[key] = newCount
             save()
+        }
+
+        @JvmStatic
+        fun getVisitFriendCountToday(id: String): Int = StoreAccess.transaction {
+            val key = "${UserMap.currentUid}-$id"
+            return@transaction INSTANCE.visitFriendLogList[key] ?: 0
         }
 
         @JvmStatic
@@ -929,6 +938,19 @@ class Status {
         fun memberPointExchangeBenefitToday(benefitId: String): Unit = StoreAccess.transaction {
             if (canMemberPointExchangeBenefitToday(benefitId)) {
                 INSTANCE.memberPointExchangeBenefitLogList.add(benefitId)
+                save()
+            }
+        }
+
+        @JvmStatic
+        fun canBeanExchangeRightToday(rightsId: String): Boolean = StoreAccess.transaction {
+            return@transaction !INSTANCE.beanExchangeRightLogList.contains(rightsId)
+        }
+
+        @JvmStatic
+        fun beanExchangeRightToday(rightsId: String): Unit = StoreAccess.transaction {
+            if (canBeanExchangeRightToday(rightsId)) {
+                INSTANCE.beanExchangeRightLogList.add(rightsId)
                 save()
             }
         }

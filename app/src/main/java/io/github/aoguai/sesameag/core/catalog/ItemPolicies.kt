@@ -98,6 +98,16 @@ object ItemPolicies {
     private fun business(model: String, vararg fields: String) =
         fields.associate { "$model/$it" to ItemPolicy(kind = ItemKind.BUSINESS, tier = ItemTier.CONSUME) }
 
+    /** 列表/好友选择驱动的 BUSINESS 小项：列表为空时不算启用。 */
+    private fun businessNonEmpty(model: String, vararg fields: String) =
+        fields.associate {
+            "$model/$it" to ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+            )
+        }
+
     private fun switch(
         model: String,
         field: String,
@@ -129,11 +139,11 @@ object ItemPolicies {
         put("BaseModel/riskItemSuspendEnabled", ItemPolicy(kind = ItemKind.SWITCH, tier = ItemTier.REWARD))
 
         // ---------- 蚂蚁森林 ----------
-        putAll(onceDaily("AntForest",
-            "collectEnergy", "batchRobEnergy", "forestDailyDress", "forestRead", "forestMarket",
-            "ecoLife", "ecoLifeOpen", "collectGiftBox", "continuousCarbonOffset",
+        putAll(onceDaily("AntForest", "forestDailyDress", "forestRead", "forestMarket", "ecoLife"))
+        putAll(consume("AntForest",
+            "collectEnergy", "batchRobEnergy", "collectGiftBox", "continuousCarbonOffset",
+            "vitalityExchange", "forestChouChouLe", "forestCharityWater", "wateringEnabled",
         ))
-        putAll(consume("AntForest", "vitalityExchange", "forestChouChouLe", "forestCharityWater", "wateringEnabled"))
         // 只保留真正的数值/时间参数；承载业务的字段统一在下方 business() 登记，
         // 否则这里的 PARAM 会覆盖掉 BUSINESS（真机验证发现 doubleCard 等未被统计）。
         putAll(params("AntForest",
@@ -159,6 +169,7 @@ object ItemPolicies {
         // ---------- 保护地巡护 ----------
         putAll(params("AntForestPatrol", "dispatchPriority", "dispatchStrategy", "certificateEnergyReserve"))
         putAll(consume("AntForestPatrol", "exchangeCertificate", "earlyExchangeCertificate"))
+        putAll(onceDaily("AntForestPatrol", "legacyPatrol"))
 
         // ---------- 农场 ----------
         putAll(params("AntOrchard", "plantMode", "executeInterval", "orchardSpreadManureCount",
@@ -168,7 +179,10 @@ object ItemPolicies {
 
         // ---------- 蚂蚁庄园 ----------
         putAll(params("AntFarm"))
-        putAll(onceDaily("AntFarm", "family", "donation", "enableChouchoule"))
+        putAll(onceDaily("AntFarm",
+            "family", "donation", "enableChouchoule",
+            "recordFarmGame", "listOrnaments", "diaryTietze",
+        ))
         putAll(consume("AntFarm",
             "useBigEaterTool", "useAccelerateTool", "useSpecialFood", "useNewEggCard",
             "useFenceTool", "useDollTool", "useFullRewardTool", "autoExchange",
@@ -179,30 +193,64 @@ object ItemPolicies {
         putAll(params("AntSports", "syncStepCount", "earliestSyncStepTime", "minExchangeCount"))
         putAll(onceDaily("AntSports",
             "threeHoursDonate", "threeHoursVote", "threeHoursWish", "threeHoursSteps",
-            "receiveCoinAsset", "tiyubiz",
+            "receiveCoinAsset", "tiyubiz", "sportsTasks", "neverlandTask",
         ))
         putAll(consume("AntSports", "sportsEnergyExchange", "neverlandGrid", "walk"))
 
         // ---------- 会员 ----------
         putAll(onceDaily("AntMember",
-            "memberSign", "enableGameCenter", "beanSignIn", "collectInsuredGold",
-            "merchantSign", "merchantKmdk", "enableGoldTicket", "CollectStickers",
+            "memberSign", "memberTask", "yebExpGold", "memberPointExchangeBenefit",
+            "enableGameCenter", "beanSignIn", "beanExchangeRight", "beanDrawPrize",
+            "collectInsuredGold", "merchantSign", "merchantKmdk", "merchantMoreTask",
+            "enableGoldTicket", "enableGoldTicketConsume", "CollectStickers", "billBlockWorld",
         ))
-        putAll(consume("AntMember",
-            "memberTask", "memberSignPageTask", "memberSignInAdTask", "yebExpGold",
-            "memberPointExchangeBenefit", "enableGoldTicketConsume", "beanExchangeRight",
-            "beanDrawPrize", "billBlockWorld", "expressWelfare", "merchantMoreTask",
-        ))
+        // 签到页任务/签到广告任务只在“会员积分 | 任务”流程内执行，父开关关闭时不登记。
+        put(
+            "AntMember/memberSignPageTask",
+            ItemPolicy(
+                kind = ItemKind.SWITCH,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                requiresEnabled = listOf("memberTask"),
+            ),
+        )
+        put(
+            "AntMember/memberSignInAdTask",
+            ItemPolicy(
+                kind = ItemKind.SWITCH,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                requiresEnabled = listOf("memberTask"),
+            ),
+        )
+        // 我的快递福利任务可能随时新增待办，保持常规项，不作为当日一次性小项。
+        putAll(consume("AntMember", "expressWelfare"))
+        // 仅设置页使用的权益目录，没有自动兑换动作，不参与小项统计。
+        put("AntMember/billCoinExchangeList", ItemPolicy.PARAM)
 
         // ---------- 芝麻信用 ----------
         putAll(onceDaily("AntSesameCredit",
-            "sesameSplitActivity", "collectSesame", "collectSesameWithOneClick", "sesameGrainExchange",
+            "sesameTask", "sesameSplitActivity", "collectSesame", "sesameGrainExchange",
         ))
-        putAll(consume("AntSesameCredit",
-            "sesameTask", "sesameAchievements", "sesameAlchemy", "sesameAlchemyConsume",
-            "enableZhimaTree",
-        ))
-        put("AntSesameCredit/sesameGrainExchangeList", ItemPolicy.PARAM)
+        put(
+            "AntSesameCredit/collectSesameWithOneClick",
+            ItemPolicy(
+                kind = ItemKind.SWITCH,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                requiresEnabled = listOf("collectSesame"),
+            ),
+        )
+        putAll(onceDaily("AntSesameCredit", "sesameAchievements", "sesameAlchemy", "enableZhimaTree"))
+        put(
+            "AntSesameCredit/sesameAlchemyConsume",
+            ItemPolicy(
+                kind = ItemKind.SWITCH,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                requiresEnabled = listOf("sesameAlchemy"),
+            ),
+        )
 
         // ---------- 金豆夺宝 ----------
         putAll(params("GoldenBeanTreasure",
@@ -215,24 +263,84 @@ object ItemPolicies {
 
         // ---------- 蚂蚁新村 ----------
         // 摆摊/收摊/新村任务共用 `com.alipay.antstall.shop.list`，方法名本身无法区分，
-        // 所以调用点用 ItemContext 显式标注归属；这里的 rpcHints 只覆盖各自动作独有的接口。
-        putAll(onceDaily("AntStall", "roadmap", "stallDonate"))
-        putAll(consume("AntStall",
-            "stallAutoTicket", "stallThrowManure",
-            "stallInviteShop", "stallAllowOpenReject", "stallInviteRegister", "stallAssistFriend",
-        ))
+        // 所以调用点用 ItemContext 显式标注归属；这里的 rpcHints 覆盖各自动作独有的接口。
+        put(
+            "AntStall/roadmap",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.ONCE_DAILY, onceDaily = true,
+                rpcHints = listOf("antstall.village.roadmap", "antstall.user.ast.next.village"),
+            ),
+        )
+        put(
+            "AntStall/stallDonate",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.ONCE_DAILY, onceDaily = true,
+                rpcHints = listOf("antstall.project.list", "antstall.project.detail", "antstall.project.donate"),
+            ),
+        )
+        put(
+            "AntStall/stallAutoTicket",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.friend.nextTicketFriend", "antstall.friend.paste.ticket"),
+            ),
+        )
+        put(
+            "AntStall/stallThrowManure",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf(
+                    "antstall.manure.queryManureInfo", "antstall.manure.collectManure",
+                    "antstall.manure.throwManure", "antstall.dynamic.loss",
+                ),
+            ),
+        )
+        put(
+            "AntStall/stallInviteShop",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.rank.invite.open", "antstall.user.shop.oneKeyInviteOpenShop"),
+            ),
+        )
+        put(
+            "AntStall/stallAllowOpenReject",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.friend.shop.sendback", "antstall.friend.shop.sendback.pre"),
+            ),
+        )
+        put(
+            "AntStall/stallInviteRegister",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antstall.rank.invite.register", "antstall.friend.invite.register"),
+            ),
+        )
+        put(
+            "AntStall/stallAssistFriend",
+            ItemPolicy(
+                kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
+                rpcHints = listOf("antiep.achieveBeShareP2P", "antiep.shareP2P"),
+            ),
+        )
         put(
             "AntStall/stallAutoTask",
             ItemPolicy(
                 kind = ItemKind.SWITCH, tier = ItemTier.ONCE_DAILY, onceDaily = true,
-                rpcHints = listOf("antstall.task.list", "antiep.finishTask", "antiep.receiveTaskAward"),
+                rpcHints = listOf(
+                    "antstall.task.list", "antstall.sign.today",
+                    "antiep.finishTask", "antiep.receiveTaskAward",
+                ),
             ),
         )
         put(
             "AntStall/stallAutoOpen",
             ItemPolicy(
                 kind = ItemKind.SWITCH, tier = ItemTier.CONSUME,
-                rpcHints = listOf("antstall.user.shop.open", "antstall.user.shop.oneKeyInviteOpenShop"),
+                rpcHints = listOf(
+                    "antstall.user.shop.open", "antstall.rank.coin.donate",
+                    "antstall.user.shop.oneKeyInviteOpenShop",
+                ),
             ),
         )
         put(
@@ -276,8 +384,8 @@ object ItemPolicies {
             "cooperateWaterList", "cooperateWaterTotalLimitList", "loveCooperateWaterNum",
             "teamCooperateWaterNum", "teamCooperateWaterTotalLimit",
         ))
-        putAll(consume("AntCooperate", "cooperateWater", "loveCooperateWater"))
-        putAll(onceDaily("AntCooperate", "cooperateSendCooperateBeckon"))
+        putAll(consume("AntCooperate", "cooperateWater", "cooperateSendCooperateBeckon"))
+        putAll(onceDaily("AntCooperate", "loveCooperateWater"))
 
         // ---------- 绿色经营 ----------
         putAll(onceDaily("GreenFinance",
@@ -298,9 +406,17 @@ object ItemPolicies {
 
         // ---------- 手动任务 ----------
         putAll(consume("ManualTaskModel",
-            "forestWhackMole", "forestEnergyRain", "exchangeEnergyRainCard",
+            "forestWhackMole", "forestEnergyRain",
             "farmSendBackAnimal", "farmGameLogic", "farmChouChouLe",
         ))
+        put(
+            "ManualTaskModel/exchangeEnergyRainCard",
+            ItemPolicy(
+                kind = ItemKind.SWITCH,
+                tier = ItemTier.CONSUME,
+                requiresEnabled = listOf("forestEnergyRain"),
+            ),
+        )
 
         // ---------- AI 答题 ----------
         putAll(params("AnswerAI", "aiApiKey", "aiBaseUrl", "aiModel", "aiMaxTokens", "aiProvider", "aiApiFormat"))
@@ -328,11 +444,72 @@ object ItemPolicies {
             "sportsEnergyExchangeList", "originBossIdList", "battleForFriendType",
             "walkPathTheme", "threeHoursDonateTier", "threeHoursVoteStrategy",
         ))
-        putAll(business("AntFarm",
-            "aiKitchenStrategy", "aiKitchenShareFriendList",
-            "getFeedlList", "visitFriendList", "notifyFriendList", "familyShareList",
-            "autoExchangeList", "autoExchangeOrnamentLevel", "paradiseCoinExchangeBenefitList",
-        ))
+        // 列表/策略型小项必须绑定真正驱动它的父开关：
+        // 父开关关闭时业务不会执行，不能只看列表非空就登记成“已完成”。
+        putAll(businessNonEmpty("AntFarm", "aiKitchenShareFriendList"))
+        put(
+            "AntFarm/getFeedlList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("getFeed"),
+            ),
+        )
+        put(
+            "AntFarm/visitFriendList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("visitAnimal"),
+            ),
+        )
+        put(
+            "AntFarm/notifyFriendList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("notifyFriend"),
+            ),
+        )
+        put(
+            "AntFarm/familyShareList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("family"),
+            ),
+        )
+        put(
+            "AntFarm/autoExchangeList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("enableChouchoule", "autoExchange"),
+            ),
+        )
+        put(
+            "AntFarm/paradiseCoinExchangeBenefitList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("paradiseCoinExchangeBenefit"),
+            ),
+        )
+        put(
+            "AntFarm/autoExchangeOrnamentLevel",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenPositive = true,
+                requiresEnabled = listOf("queryOrnamentMall"),
+            ),
+        )
         putAll(business("AntOrchard", "assistFriendList"))
         putAll(business("AntStall",
             "stallOpenList", "stallOpenType",
@@ -343,16 +520,68 @@ object ItemPolicies {
             "assistFriendList",
         ))
         putAll(business("AntOcean", "cleanOceanList", "cleanOceanType", "protectOceanList", "userprotectType"))
-        putAll(business("AntDodo", "collectToFriendList", "collectToFriendType", "sendFriendCard"))
-        putAll(business("AntMember",
-            "memberPointExchangeBenefitList", "beanExchangeRightList", "billCoinExchangeList",
-        ))
-        putAll(business("AntSesameCredit", "sesameGrainExchangeList"))
-        putAll(business("GoldenBeanTreasure", "goldenBeanMallExchangeList"))
-        putAll(business("MyBankWelfare", "myBankWelfareExchangeList"))
-        putAll(business("EcoProtection", "ancientTreeCityCodeList"))
+        // 会员列表型小项依附各自的父开关，且列表为空时不参与统计；
+        // “账单贴贴币 | 权益目录”只是设置页目录，没有自动兑换动作，按 PARAM 处理。
+        put(
+            "AntMember/memberPointExchangeBenefitList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("memberPointExchangeBenefit"),
+            ),
+        )
+        put(
+            "AntMember/beanExchangeRightList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("beanExchangeRight"),
+            ),
+        )
+        put(
+            "AntSesameCredit/sesameGrainExchangeList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.ONCE_DAILY,
+                onceDaily = true,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("sesameGrainExchange"),
+            ),
+        )
+        put(
+            "GoldenBeanTreasure/goldenBeanMallExchangeList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("goldenBeanMallExchange"),
+            ),
+        )
+        put(
+            "MyBankWelfare/myBankWelfareExchangeList",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenNonEmpty = true,
+                requiresEnabled = listOf("myBankWelfareExchange"),
+            ),
+        )
+        put("EcoProtection/ancientTreeCityCodeList", ItemPolicy(kind = ItemKind.BUSINESS, tier = ItemTier.CONSUME, enabledWhenNonEmpty = true))
+        put("EcoProtection/marathonEnergyLimit", ItemPolicy(kind = ItemKind.BUSINESS, tier = ItemTier.CONSUME, enabledWhenPositive = true))
         putAll(business("Reserve", "reserveList", "certificateTargets"))
         putAll(business("AntCooperate", "cooperateWaterList", "cooperateWaterTotalLimitList"))
+        put(
+            "AntCooperate/teamCooperateWaterNum",
+            ItemPolicy(
+                kind = ItemKind.BUSINESS,
+                tier = ItemTier.CONSUME,
+                enabledWhenPositive = true,
+            ),
+        )
         }
     }
 

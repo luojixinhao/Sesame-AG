@@ -137,6 +137,11 @@ object MyBankWelfareRpcCall {
         )
     }
 
+    /** [LOCAL FEATURE] 真正执行福利金签到（signConsult 只做咨询，不会发放签到奖励）。 */
+    @JvmStatic
+    fun signinPlayApply(playId: String = SIGN_PLAY_ID): String =
+        signinPlay(playId = playId, operation = "signApply")
+
     @JvmStatic
     fun queryEnableVirtualProfitV2(): String {
         val args = JSONObject().apply {

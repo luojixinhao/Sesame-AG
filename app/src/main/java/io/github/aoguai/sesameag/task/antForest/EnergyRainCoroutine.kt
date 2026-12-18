@@ -167,6 +167,7 @@ object EnergyRainCoroutine {
                 if (canPlayToday) {
                     if (startEnergyRain() != EnergyRainGameExecutionResult.CONFIRMED_DONE) break
                     playedCount++
+                    Status.setFlagToday(StatusFlags.FLAG_FOREST_RAIN_PLAYED_TODAY)
                     randomDelay(3000, 5000)
                     continue
                 }

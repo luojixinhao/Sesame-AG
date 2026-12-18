@@ -11,6 +11,7 @@ import org.json.JSONException
 import org.json.JSONArray
 import org.json.JSONObject
 import io.github.aoguai.sesameag.entity.friend.FriendCapabilityState
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -175,6 +176,7 @@ class AntDodo : ModelTask() {
             val newCards = mutableListOf<JSONObject>()
             collect(newCards)
             if (scratchCard?.value == true) {
+                var homeQueryOk = true
                 try {
                     val home = JSONObject(AntDodoRpcCall.homePage())
                     if (ResChecker.checkRes(TAG, home)) {
@@ -182,12 +184,21 @@ class AntDodo : ModelTask() {
                         for (i in 0 until (collections?.length() ?: 0)) {
                             collections?.optJSONObject(i)?.let { newCards.add(it) }
                         }
+                    } else {
+                        homeQueryOk = false
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException || t is InterruptedException) throw t
+                    homeQueryOk = false
+                    if (!ApplicationHookConstants.isOffline()) {
+                        TaskExecutionReport.current()?.recordException()
+                    }
                     Log.printStackTrace(TAG, "神奇物种待刮卡查询失败：", t)
                 }
-                scratchNewCards(newCards)
+                val scratchOk = scratchNewCards(newCards) && homeQueryOk
+                if (scratchOk) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTDODO_SCRATCH_DONE)
+                }
             }
             if (collectToFriend?.value == true) {
                 if (hasPendingCollectToFriendSchedule()) {
@@ -210,6 +221,10 @@ class AntDodo : ModelTask() {
             // 成功互动后仅刷新任务，不用刷新标记反复执行道具与合成业务。
             if (taskListRefreshNeeded) receiveTaskAward(executionState)
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "start.run err:")
             Log.printStackTrace(TAG, t)
         } finally {
@@ -281,8 +296,9 @@ class AntDodo : ModelTask() {
         }
     }
 
-    private fun scratchNewCards(collections: List<JSONObject>) {
-        if (scratchCard?.value != true) return
+    private fun scratchNewCards(collections: List<JSONObject>): Boolean {
+        if (scratchCard?.value != true) return true
+        var allSucceeded = true
         val books = mutableMapOf<String, JSONArray>()
         // 抽卡回执和首页可能包含同一实例。先合并这一批，再为缺状态的图鉴各查一次。
         val grouped = collections.groupBy {
@@ -290,7 +306,7 @@ class AntDodo : ModelTask() {
             animal?.optString("bookId") to animal?.optString("animalId")
         }
         for (group in grouped.values) {
-            if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) return
+            if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) return false
             val cards = linkedMapOf<String, JSONObject>()
             for (collection in group) {
                 val list = collection.optJSONObject("collectDetail")?.optJSONArray("cardList") ?: continue
@@ -308,8 +324,9 @@ class AntDodo : ModelTask() {
             if (cards.isEmpty()) continue
             val merged = JSONObject().put("animal", group.last().optJSONObject("animal"))
                 .put("collectDetail", JSONObject().put("cardList", JSONArray(cards.values)))
-            scratchAnimalCards(merged, books)
+            if (!scratchAnimalCards(merged, books)) allSucceeded = false
         }
+        return allSucceeded
     }
 
     private fun scratchAnimalCards(
@@ -403,6 +420,8 @@ class AntDodo : ModelTask() {
                 if (data?.optBoolean("scratched") == true) {
                     card.put("scratched", true)
                     rewards.remove(key)
+                    MetricStore.add(MetricStore.Keys.DODO_SCRATCH_TODAY, 1L)
+                    if (energy >= 0) MetricStore.add(MetricStore.Keys.DODO_SCRATCH_ENERGY_TODAY, energy.toLong())
                     Log.dodo("神奇物种🦕[${animal.optString("name")}]已刮1张" +
                         if (energy >= 0) "，获得${energy}g能量" else "")
                 } else {
@@ -436,6 +455,10 @@ class AntDodo : ModelTask() {
                 Log.dodo("神奇物种🦕[${animal.optString("name")}]已刮${confirmed.size}张$rewardText")
                 confirmed.forEach { rewards.remove(it) }
                 store.put(pendingKey, rewards)
+                MetricStore.add(MetricStore.Keys.DODO_SCRATCH_TODAY, confirmed.size.toLong())
+                if (energy.all { it >= 0 }) {
+                    MetricStore.add(MetricStore.Keys.DODO_SCRATCH_ENERGY_TODAY, energy.sum().toLong())
+                }
             }
             if (detail == null || rewards.keys.any { it.startsWith(prefix) }) {
                 Log.error(TAG, "神奇物种刮卡结果未确认，已停止刮卡：$animalId")
@@ -564,6 +587,7 @@ class AntDodo : ModelTask() {
                             val ecosystem = animal?.optString("ecosystem", "未知生态") ?: "未知生态"
                             val name = animal?.optString("name", "未知物种") ?: "未知物种"
                             Log.dodo("神奇物种🦕[$ecosystem]#$name")
+                            MetricStore.add(MetricStore.Keys.DODO_COLLECT_TODAY, 1L)
                         if (scratchCard?.value == true) newCards.add(data)
                         } else {
                             Log.runtime(TAG, jo.getString("resultDesc"))
@@ -734,6 +758,7 @@ class AntDodo : ModelTask() {
             if (isDodoTaskRpcSuccess(result)) {
                 val awardCount = item.raw?.optString("awardCount", "1") ?: "1"
                 Log.dodo("任务奖励🎖️[${item.title}]#${awardCount}个")
+                MetricStore.add(MetricStore.Keys.DODO_TASK_REWARD_TODAY, 1L)
                 return TaskFlowActionResult.success(progressChanged = false)
             }
             return dodoActionFailureResult(
@@ -1016,6 +1041,8 @@ class AntDodo : ModelTask() {
                         } else {
                             Log.dodo("使用道具🎭[$propName]")
                         }
+                        MetricStore.add(MetricStore.Keys.DODO_PROP_USED_TODAY, 1L)
+                        taskListRefreshNeeded = true
                     if (useResult != null && scratchCard?.value == true) newCards.add(useResult)
                         logPropRefreshState(propType, propName, consumeTarget, animal)
                         continue@th
@@ -1033,6 +1060,9 @@ class AntDodo : ModelTask() {
             }
         } catch (th: Throwable) {
             if (th is CancellationException || th is InterruptedException) throw th
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "AntDodo PropList err:")
             Log.printStackTrace(TAG, th)
         }
@@ -1455,6 +1485,10 @@ class AntDodo : ModelTask() {
                 Log.runtime(TAG, jo.optString("resultDesc"))
             }
         } catch (th: Throwable) {
+            if (th is CancellationException || th is InterruptedException) throw th
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "AntDodo SendAntDodoCard err:")
             Log.printStackTrace(TAG, th)
         }
@@ -1476,11 +1510,16 @@ class AntDodo : ModelTask() {
             val jo = JSONObject(socialResponse)
             if (ResChecker.checkRes(TAG, jo)) {
                 taskListRefreshNeeded = true
+                MetricStore.add(MetricStore.Keys.DODO_GIFT_TODAY, 1L)
                 Log.dodo("赠送卡片🦕[${UserMap.getMaskName(targetUser) ?: targetUser}]#$ecosystem-$name")
             } else {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (th: Throwable) {
+            if (th is CancellationException || th is InterruptedException) throw th
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "AntDodo SendCard err:")
             Log.printStackTrace(TAG, th)
         }
@@ -1574,6 +1613,9 @@ class AntDodo : ModelTask() {
                         val collectData = jo.optJSONObject("data")
                         if (collectData == null) {
                             Log.error(TAG, "神奇物种帮抽卡响应缺少data，保留后续回查 raw=$jo")
+                            if (!ApplicationHookConstants.isOffline()) {
+                                TaskExecutionReport.current()?.recordException()
+                            }
                             return CollectToFriendResult(progressed = false, remainingCount = null)
                         }
                         val animal = collectData.optJSONObject("animal")
@@ -1581,10 +1623,14 @@ class AntDodo : ModelTask() {
                         val name = animal?.optString("name", "未知物种") ?: "未知物种"
                         val userName = UserMap.getMaskName(useId) ?: useId
                         Log.dodo("神奇物种🦕帮好友[$userName]抽卡[$ecosystem]#$name")
+                        MetricStore.add(MetricStore.Keys.DODO_COLLECT_TO_FRIEND_TODAY, 1L)
                         handleFriendExchange(useId, collectData)
                         val refreshedCount = queryCollectToFriendLeftLimit()
                         if (refreshedCount == null) {
                             Log.runtime(TAG, "神奇物种帮抽卡动作成功但未能确认剩余次数，停止当前链路")
+                            if (!ApplicationHookConstants.isOffline()) {
+                                TaskExecutionReport.current()?.recordException()
+                            }
                             return CollectToFriendResult(progressed = false, remainingCount = null)
                         }
                         if (refreshedCount >= count) {
@@ -1619,6 +1665,9 @@ class AntDodo : ModelTask() {
             }
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "AntDodo CollectHelpFriend err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1886,6 +1935,7 @@ class AntDodo : ModelTask() {
         val afterCount = confirmedCollection.optJSONObject("collectDetail")?.optInt("count", -1) ?: -1
         val countChange = if (beforeCount >= 0 && afterCount >= 0) "#持有数量[$beforeCount→$afterCount]" else ""
         scratchAnimalCards(confirmedCollection)
+        MetricStore.add(MetricStore.Keys.DODO_EXCHANGE_TODAY, 1L)
         Log.dodo(
             "神奇物种🦕帮好友换卡[$friendName]#${candidate.displayName}→${
                 formatAnimalDisplayName(targetAnimal.optString("ecosystem"), targetAnimal.optString("name"))
@@ -2072,6 +2122,10 @@ class AntDodo : ModelTask() {
                 }
             } while (hasMore && !Thread.currentThread().isInterrupted)
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             Log.runtime(TAG, "generateBookMedal err:")
             Log.printStackTrace(TAG, t)
         }
@@ -2210,6 +2264,7 @@ class AntDodo : ModelTask() {
             return false
         }
         Log.dodo("神奇物种🦕合成勋章[${ecosystem.ifBlank { bookId }}]")
+        MetricStore.add(MetricStore.Keys.DODO_MEDAL_TODAY, 1L)
         return true
     }
 

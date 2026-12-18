@@ -30,6 +30,20 @@ object EcoLife {
      */
     fun ecoLife() {
         try {
+            val options = AntForest.ecoLifeOption?.value.orEmpty()
+            val plateNeeded = options.contains("plate")
+            val tickNeeded = options.contains("tick")
+            if (!plateNeeded && !tickNeeded) {
+                if (!Status.hasFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_TICK_DONE)) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_TICK_DONE)
+                }
+                return
+            }
+            if ((!plateNeeded || Status.hasFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_PHOTO_GUANGPAN)) &&
+                (!tickNeeded || Status.hasFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_TICK_DONE))
+            ) {
+                return
+            }
             // 查询首页信息
             var jsonObject = JSONObject(AntForestRpcCall.ecolifeQueryHomePage())
             if (!jsonObject.optBoolean("success")) {
@@ -46,22 +60,28 @@ object EcoLife {
                 return
             }
 
-            if (AntForest.ecoLifeOption?.value?.contains("plate") == true) {
+            if (plateNeeded) {
                 // 光盘行动
                 photoGuangPan(dayPoint)
             }
 
-            val actionListVO = data.getJSONArray("actionListVO")
             // 绿色打卡
-            if (AntForest.ecoLifeOption?.value?.contains("tick") == true) {
-                if (!data.getBoolean("openStatus")) {
-                    if (!openEcoLife() || AntForest.ecoLifeOpen?.value != true) {
+            if (tickNeeded && !Status.hasFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_TICK_DONE)) {
+                if (!data.optBoolean("openStatus", false)) {
+                    if (AntForest.ecoLifeOpen?.value != true) {
+                        Log.forest("绿色行动未开通且未开启自动开通，跳过打卡")
                         return
                     }
+                    if (!openEcoLife()) return
                     jsonObject = JSONObject(AntForestRpcCall.ecolifeQueryHomePage())
+                    if (!jsonObject.optBoolean("success")) {
+                        Log.forest(jsonObject.optString("resultDesc"))
+                        return
+                    }
                     data = jsonObject.getJSONObject("data")
-                    dayPoint = data.getString("dayPoint")
+                    dayPoint = data.optString("dayPoint", dayPoint)
                 }
+                val actionListVO = data.optJSONArray("actionListVO") ?: JSONArray()
                 ecoLifeTick(actionListVO, dayPoint)
             }
         } catch (th: Throwable) {
@@ -102,33 +122,37 @@ object EcoLife {
      * @param actionListVO 任务列表，每个任务包含多个子任务
      * @param dayPoint     任务的日期标识，用于标识任务的日期
      */
-    fun ecoLifeTick(actionListVO: JSONArray, dayPoint: String?) {
+    fun ecoLifeTick(actionListVO: JSONArray, dayPoint: String?): Boolean {
         try {
-            val safeDayPoint = dayPoint ?: return
+            val safeDayPoint = dayPoint ?: return false
             val source = "source"
+            var failed = false
             for (i in 0..<actionListVO.length()) {
                 val actionVO = actionListVO.getJSONObject(i)
-                val actionItemList = actionVO.getJSONArray("actionItemList")
+                val actionItemList = actionVO.optJSONArray("actionItemList") ?: continue
                 for (j in 0..<actionItemList.length()) {
                     val actionItem = actionItemList.getJSONObject(j)
                     if (!actionItem.has("actionId")) continue
-                    if (actionItem.getBoolean("actionStatus")) continue
+                    if (actionItem.optBoolean("actionStatus", false)) continue
                     val actionId = actionItem.getString("actionId")
-                    val actionName = actionItem.getString("actionName")
+                    val actionName = actionItem.optString("actionName", actionId)
                     if ("photoguangpan" == actionId) continue
                     val jo = JSONObject(AntForestRpcCall.ecolifeTick(actionId, safeDayPoint, source))
                     if (ResChecker.checkRes(TAG, jo)) {
-                        Log.forest("绿色打卡🍀[$actionName]") // 成功打卡日志
+                        Log.forest("绿色打卡🍀[$actionName]")
                     } else {
-                        // 记录失败原因
-                        Log.error(TAG, jo.getString("resultDesc"))
+                        failed = true
+                        Log.error(TAG, jo.optString("resultDesc"))
                         Log.error(TAG, jo.toString())
                     }
                 }
             }
+            if (!failed) Status.setFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_TICK_DONE)
+            return !failed
         } catch (th: Throwable) {
             Log.forest("ecoLifeTick err:")
             Log.printStackTrace(TAG, th)
+            return false
         }
     }
 
@@ -197,6 +221,7 @@ object EcoLife {
                 }
             }
             if ("SUCCESS" == JsonUtil.getValueByPath(jo, "data.status")) {
+                Status.setFlagToday(StatusFlags.FLAG_ANTFOREST_ECOLIFE_PHOTO_GUANGPAN)
                 return
             }
             if (allPhotos.isEmpty()) {

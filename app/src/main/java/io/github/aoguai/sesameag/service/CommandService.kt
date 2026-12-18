@@ -57,6 +57,8 @@ class CommandService : Service() {
 
         // 设置命令执行超时时间，例如 15 秒
         private const val COMMAND_TIMEOUT_MS = 15000L
+        // [LOCAL FEATURE] 主用户 FUSE 目录复制可能远超 5 秒单命令预算；给状态/配置搬运单独放宽。
+        private const val PRIVILEGED_COPY_TIMEOUT_MS = 60_000L
 
         // [LOCAL FEATURE] 运行状态导出固定落到主用户下载目录（user 0 的 FUSE 视图），调用方不能指定任意路径。
         private const val STATUS_EXPORT_MAX_BYTES = 512 * 1024
@@ -143,6 +145,13 @@ class CommandService : Service() {
             val body = content ?: return false
             if (body.toByteArray(Charsets.UTF_8).size > STATUS_EXPORT_MAX_BYTES) return false
             return writeStatusExportAsRoot(target, body)
+        }
+
+        override fun deleteStatusExport(path: String?): Boolean {
+            enforceTrustedCaller()
+            val target = path ?: return false
+            if (!STATUS_EXPORT_PATH.matches(target)) throw SecurityException("status export path rejected")
+            return deleteStatusExportAsRoot(target)
         }
 
         // [LOCAL FEATURE] 目标应用进程无法直接访问主用户下载目录，外部配置只能经 Root 通道读写。
@@ -410,6 +419,16 @@ class CommandService : Service() {
         }
     }
 
+    private fun deleteStatusExportAsRoot(target: String): Boolean {
+        val deleted = runPrivilegedCommand(
+            "rm -f $target",
+            timeoutMillis = PRIVILEGED_COPY_TIMEOUT_MS,
+            lineDelayMs = 0L,
+        )
+        if (!deleted) Log.w(TAG, "删除状态导出失败: target=$target")
+        return deleted
+    }
+
     /**
      * [LOCAL FEATURE] 删除同名文件的 Syncthing 冲突副本。
      *
@@ -419,8 +438,8 @@ class CommandService : Service() {
      * 已经降低了写入频率，但历史残留仍会让电脑端一直显示重复卡片，
      * 所以每次成功写入后顺手清理，做到自愈。
      *
-     * 实现走 [runPrivilegedCommand]（同时支持 su / Shizuku），
-     * 只用 `ls` + `rm` 两个简单命令，不依赖引号解析。
+     * su 通道支持 shell 引号可直接 `ls` + `rm`；Shizuku 的 Runtime.exec 无法安全处理
+     * 带空格/括号的路径，由调用方 MediaStore 清理兜底。
      */
     private fun cleanupConflictCopies(target: String) {
         val slash = target.lastIndexOf('/')
@@ -434,8 +453,11 @@ class CommandService : Service() {
 
         // 先用 ls 列出目录，找出冲突副本
         val manager = ensureShellManager() ?: return
+        // 文件名带空格和括号：Shizuku 的 Runtime.exec 按空格切分且不解释引号，无法安全删除，
+        // 交给调用方 MediaStore 清理；su 通道走 shell，加引号后可正常删除。
+        if (runCatching { manager.selectedName }.getOrNull() != "SafeRootShell") return
         val listing = runCatching {
-            kotlinx.coroutines.runBlocking { manager.exec("ls $dir", true) }
+            kotlinx.coroutines.runBlocking { manager.exec("ls $dir", true, lineDelayMs = 0L) }
         }.getOrNull()?.stdout.orEmpty()
         if (listing.isBlank()) return
 
@@ -450,8 +472,8 @@ class CommandService : Service() {
         if (conflicts.isEmpty()) return
 
         // 一次命令删掉所有副本（多行由 ShellManager 顺序执行）
-        val command = conflicts.joinToString("\n") { "rm -f $dir/$it" }
-        if (runPrivilegedCommand(command)) {
+        val command = conflicts.joinToString("\n") { "rm -f ${shellQuote("$dir/$it")}" }
+        if (runPrivilegedCommand(command, lineDelayMs = 0L)) {
             Log.record(TAG, "已清理状态冲突副本 ${conflicts.size} 个: ${conflicts.joinToString()}")
         }
     }
@@ -470,7 +492,11 @@ class CommandService : Service() {
         val command =
             "mkdir -p ${target.substringBeforeLast('/')}\n" +
                 "cp -f $sourcePath $target"
-        return runPrivilegedCommand(command)
+        return runPrivilegedCommand(
+            command,
+            timeoutMillis = PRIVILEGED_COPY_TIMEOUT_MS,
+            lineDelayMs = 0L,
+        )
     }
 
     /**
@@ -482,7 +508,11 @@ class CommandService : Service() {
      * 注意 Shizuku 走 `Runtime.exec(String)`，不经过 shell，引号与 `&&`/`;` 都不会被解释，
      * 因此这里只传多行简单命令（每行一条），由 [ShellManager] 逐行顺序执行。
      */
-    private fun runPrivilegedCommand(command: String): Boolean {
+    private fun runPrivilegedCommand(
+        command: String,
+        timeoutMillis: Long = 5_000L,
+        lineDelayMs: Long = 1_000L,
+    ): Boolean {
         // 状态导出与配置镜像可能在服务尚未执行过命令时触发，这里补齐执行器初始化。
         val manager = ensureShellManager()
         if (manager != null) {
@@ -494,7 +524,16 @@ class CommandService : Service() {
             if (manager.selectedName != "no_executor") {
                 // 这些调用来自 Binder 线程或状态写入线程，必须有界返回，不能无限等待执行器。
                 val result =
-                    runCatching { kotlinx.coroutines.runBlocking { manager.exec(command, refreshExecutor = false) } }
+                    runCatching {
+                        kotlinx.coroutines.runBlocking {
+                            manager.exec(
+                                command,
+                                refreshExecutor = false,
+                                timeoutMillis = timeoutMillis,
+                                lineDelayMs = lineDelayMs,
+                            )
+                        }
+                    }
                         .getOrElse { failure ->
                             Log.w(TAG, "特权命令执行异常: ${failure.message}")
                             null
@@ -548,7 +587,13 @@ class CommandService : Service() {
                 "cp -f $target ${staging.absolutePath}\n" +
                     "chmod 644 ${staging.absolutePath}"
             val copied =
-                runCatching { runPrivilegedCommand(command) }.getOrElse { failure ->
+                runCatching {
+                    runPrivilegedCommand(
+                        command,
+                        timeoutMillis = PRIVILEGED_COPY_TIMEOUT_MS,
+                        lineDelayMs = 0L,
+                    )
+                }.getOrElse { failure ->
                     Log.w(TAG, "读取外部配置异常: ${failure.message}")
                     false
                 }

@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.task.AnswerAI
 
+import com.fasterxml.jackson.databind.JsonNode
+import io.github.aoguai.sesameag.util.JsonUtil
 import io.github.aoguai.sesameag.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -17,7 +19,7 @@ enum class AiProvider(val displayName: String) {
     CLAUDE("Claude");
 
     companion object {
-        val nickNames: Array<String> = entries.map { it.displayName }.toTypedArray()
+        val nickNames: Array<String> = arrayOf("OpenAI", "Gemini", "Claude")
 
         fun fromIndex(index: Int?): AiProvider {
             return entries.getOrElse(index ?: OPENAI.ordinal) { OPENAI }
@@ -30,7 +32,7 @@ enum class AiFormatMode(val displayName: String) {
     OPENAI_COMPAT_CHAT("OpenAI兼容 Chat Completions");
 
     companion object {
-        val nickNames: Array<String> = entries.map { it.displayName }.toTypedArray()
+        val nickNames: Array<String> = arrayOf("官方原生/Responses", "OpenAI兼容 Chat Completions")
 
         fun fromIndex(index: Int?): AiFormatMode {
             return entries.getOrElse(index ?: OFFICIAL.ordinal) { OFFICIAL }
@@ -160,7 +162,7 @@ class OfficialAIService(
         if (answerResult.isBlank()) {
             return -1
         }
-        parseAnswerIndex(answerResult, answerList)?.let { return it }
+        AnswerResponseParser.parseAnswerIndex(answerResult, answerList)?.let { return it }
         Log.error(TAG, "AI回答无法匹配候选项：${sanitizeResponse(answerResult)}")
         return -1
     }
@@ -293,7 +295,12 @@ class OfficialAIService(
                 Log.error(TAG, "AI请求网络异常，将重试一次：${apiFormat.displayName} / ${e.message}")
             }
             // 仅对允许重试的 HTTP/网络失败保留 800ms 退避，避免错误后立即再次冲击 AI 接口。
-            Thread.sleep(AI_HTTP_RETRY_DELAY_MS)
+            try {
+                Thread.sleep(AI_HTTP_RETRY_DELAY_MS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("AI请求重试等待被中断", e)
+            }
         }
 
         lastException?.let { throw it }
@@ -433,60 +440,129 @@ class OfficialAIService(
         """.trimIndent()
     }
 
-    private fun parseAnswerIndex(answerResult: String, answerList: List<String>): Int? {
+    private fun removeControlCharacters(text: String): String {
+        return text.replace(CONTROL_CHARACTER_REGEX, "")
+    }
+
+    private fun normalizeGeminiModelName(modelName: String): String {
+        return modelName.removePrefix("models/")
+    }
+
+    private fun sanitizeResponse(responseText: String): String {
+        val sanitized = if (apiKey.isNotBlank()) {
+            responseText.replace(apiKey, "***")
+        } else {
+            responseText
+        }
+        return sanitized.take(MAX_LOG_RESPONSE_LENGTH)
+    }
+
+    private fun sanitizeUrl(url: String): String {
+        return url.substringBefore("?").take(MAX_LOG_URL_LENGTH)
+    }
+
+    companion object {
+        private val TAG = OfficialAIService::class.java.simpleName
+        private val CONTROL_CHARACTER_REGEX = Regex("[\\p{Cntrl}&&[^\n\t]]")
+        private const val CONTENT_TYPE = "application/json"
+        private const val SYSTEM_MESSAGE = "你是一个拥有丰富知识，并且能根据知识回答问题的专家。需要结构化输出时，必须只输出有效 JSON，不输出 Markdown、代码块或解释。"
+        private const val ANTHROPIC_VERSION = "2023-06-01"
+        private const val DEFAULT_MAX_TOKENS = 1024
+        private const val TIME_OUT_SECONDS = 180
+        private const val MAX_LOG_RESPONSE_LENGTH = 500
+        private const val MAX_LOG_URL_LENGTH = 200
+        private const val AI_HTTP_MAX_ATTEMPTS = 2
+        private const val AI_HTTP_RETRY_DELAY_MS = 800L
+        private val AI_HTTP_RETRY_CODES = setOf(429, 502, 503)
+    }
+}
+
+internal object AnswerResponseParser {
+    private val mapper = JsonUtil.copyMapper()
+    private val NUMBER_REGEX = Regex("\\d+")
+    private val LETTER_ANSWER_REGEX = Regex("^(?:答案[:：]?\\s*|选\\s*)?([A-Za-z])(?:[.、。)]?)$")
+    private val INDEX_HINT_REGEX = Regex("(?:answer_index|answerIndex|index|答案|选择|选(?!项)|第)\\s*(?:是|为)?\\s*[:：=]?\\s*(?:第\\s*)?(\\d+)")
+    private val ANSWER_INDEX_KEYS = arrayOf("answer_index", "answerIndex", "index", "answer")
+    private val ANSWER_TEXT_KEYS = arrayOf("answer_text", "answerText", "answer", "text", "option")
+
+    fun parseAnswerIndex(answerResult: String, answerList: List<String>): Int? {
         parseStructuredAnswerIndex(answerResult, answerList)?.let { return it }
-
-        val numberMatch = NUMBER_REGEX.find(answerResult)
-        val numberIndex = numberMatch?.value?.toIntOrNull()?.minus(1)
-        if (numberIndex != null && numberIndex in answerList.indices) {
-            return numberIndex
-        }
-
-        for (i in answerList.indices) {
-            if (answerResult.contains(answerList[i])) {
-                return i
-            }
-        }
+        parseLetterAnswer(answerResult, answerList.size)?.let { return it }
+        matchExactOption(answerResult, answerList)?.let { return it }
+        INDEX_HINT_REGEX.find(answerResult)?.groupValues?.getOrNull(1)?.toIntOrNull()?.minus(1)
+            ?.let { if (it in answerList.indices) return it }
+        matchContainedOption(answerResult, answerList)?.let { return it }
+        NUMBER_REGEX.find(answerResult)?.value?.toIntOrNull()?.minus(1)
+            ?.let { if (it in answerList.indices) return it }
         return null
     }
 
     private fun parseStructuredAnswerIndex(answerResult: String, answerList: List<String>): Int? {
-        val jsonObject = extractJsonObject(answerResult) ?: return null
-
+        val json = extractJsonObject(answerResult) ?: return null
         for (key in ANSWER_INDEX_KEYS) {
-            val index = parseJsonOneBasedIndex(jsonObject.opt(key), answerList.size)
-            if (index != null) {
-                return index
-            }
+            val raw = json.get(key)
+            parseJsonOneBasedIndex(raw, answerList.size)?.let { return it }
+            parseLetterIndex(raw, answerList.size)?.let { return it }
         }
-
         for (key in ANSWER_TEXT_KEYS) {
-            val answerText = jsonObject.optString(key).trim()
-            if (answerText.isBlank()) {
-                continue
-            }
-            for (i in answerList.indices) {
-                if (answerText == answerList[i] || answerText.contains(answerList[i]) || answerList[i].contains(answerText)) {
-                    return i
-                }
-            }
+            val node = json.get(key) ?: continue
+            if (!node.isTextual && !node.isNumber && !node.isBoolean) continue
+            val answerText = node.asText().trim()
+            if (answerText.isBlank()) continue
+            parseLetterAnswer(answerText, answerList.size)?.let { return it }
+            matchExactOption(answerText, answerList)?.let { return it }
+            matchContainedOption(answerText, answerList)?.let { return it }
         }
-
         return null
     }
 
-    private fun parseJsonOneBasedIndex(value: Any?, answerSize: Int): Int? {
-        val oneBased = when (value) {
-            null -> null
-            is Number -> value.toInt()
-            is String -> NUMBER_REGEX.find(value)?.value?.toIntOrNull()
-            else -> NUMBER_REGEX.find(value.toString())?.value?.toIntOrNull()
+    private fun matchExactOption(answerText: String, answerList: List<String>): Int? {
+        val normalized = answerText.trim()
+        if (normalized.isEmpty()) return null
+        return answerList.indexOfFirst { it.trim() == normalized }.takeIf { it >= 0 }
+    }
+
+    private fun matchContainedOption(answerText: String, answerList: List<String>): Int? {
+        val normalized = answerText.trim()
+        if (normalized.isEmpty()) return null
+        val matches = answerList.mapIndexedNotNull { index, option ->
+            val normalizedOption = option.trim()
+            if (normalizedOption.isEmpty()) return@mapIndexedNotNull null
+            val shorter = minOf(normalizedOption.length, normalized.length)
+            if (shorter < 2) return@mapIndexedNotNull null
+            if (normalized.contains(normalizedOption) || normalizedOption.contains(normalized)) {
+                index to shorter
+            } else {
+                null
+            }
+        }
+        return matches.maxByOrNull { it.second }?.first
+    }
+
+    private fun parseJsonOneBasedIndex(value: JsonNode?, answerSize: Int): Int? {
+        if (value == null || value.isNull) return null
+        val oneBased = when {
+            value.isNumber -> value.asInt()
+            value.isTextual -> NUMBER_REGEX.find(value.asText())?.value?.toIntOrNull()
+            else -> NUMBER_REGEX.find(value.asText())?.value?.toIntOrNull()
         } ?: return null
         val index = oneBased - 1
         return if (index in 0 until answerSize) index else null
     }
 
-    private fun extractJsonObject(answerResult: String): JSONObject? {
+    private fun parseLetterIndex(value: JsonNode?, answerSize: Int): Int? {
+        if (value == null || !value.isTextual) return null
+        return parseLetterAnswer(value.asText(), answerSize)
+    }
+
+    private fun parseLetterAnswer(text: String, answerSize: Int): Int? {
+        val match = LETTER_ANSWER_REGEX.matchEntire(text.trim()) ?: return null
+        val letter = match.groupValues[1][0].uppercaseChar()
+        val index = letter - 'A'
+        return if (index in 0 until answerSize) index else null
+    }
+
+    private fun extractJsonObject(answerResult: String): JsonNode? {
         val direct = cleanJsonFence(answerResult)
         parseJsonObjectOrNull(direct)?.let { return it }
 
@@ -513,50 +589,12 @@ class OfficialAIService(
         return text
     }
 
-    private fun parseJsonObjectOrNull(text: String): JSONObject? {
+    private fun parseJsonObjectOrNull(text: String): JsonNode? {
         return try {
-            JSONObject(text)
-        } catch (_: JSONException) {
+            val node = mapper.readTree(text) ?: return null
+            if (node.isObject) node else null
+        } catch (_: Exception) {
             null
         }
-    }
-
-    private fun removeControlCharacters(text: String): String {
-        return text.replace(CONTROL_CHARACTER_REGEX, "")
-    }
-
-    private fun normalizeGeminiModelName(modelName: String): String {
-        return modelName.removePrefix("models/")
-    }
-
-    private fun sanitizeResponse(responseText: String): String {
-        val sanitized = if (apiKey.isNotBlank()) {
-            responseText.replace(apiKey, "***")
-        } else {
-            responseText
-        }
-        return sanitized.take(MAX_LOG_RESPONSE_LENGTH)
-    }
-
-    private fun sanitizeUrl(url: String): String {
-        return url.substringBefore("?").take(MAX_LOG_URL_LENGTH)
-    }
-
-    companion object {
-        private val TAG = OfficialAIService::class.java.simpleName
-        private val NUMBER_REGEX = Regex("\\d+")
-        private val CONTROL_CHARACTER_REGEX = Regex("[\\p{Cntrl}&&[^\n\t]]")
-        private val ANSWER_INDEX_KEYS = arrayOf("answer_index", "answerIndex", "index", "answer")
-        private val ANSWER_TEXT_KEYS = arrayOf("answer_text", "answerText", "answer", "text", "option")
-        private const val CONTENT_TYPE = "application/json"
-        private const val SYSTEM_MESSAGE = "你是一个拥有丰富知识，并且能根据知识回答问题的专家。需要结构化输出时，必须只输出有效 JSON，不输出 Markdown、代码块或解释。"
-        private const val ANTHROPIC_VERSION = "2023-06-01"
-        private const val DEFAULT_MAX_TOKENS = 1024
-        private const val TIME_OUT_SECONDS = 180
-        private const val MAX_LOG_RESPONSE_LENGTH = 500
-        private const val MAX_LOG_URL_LENGTH = 200
-        private const val AI_HTTP_MAX_ATTEMPTS = 2
-        private const val AI_HTTP_RETRY_DELAY_MS = 800L
-        private val AI_HTTP_RETRY_CODES = setOf(429, 502, 503)
     }
 }

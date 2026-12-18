@@ -24,6 +24,8 @@ import io.github.aoguai.sesameag.model.modelFieldExt.FriendSelectionModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.withPortScope
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.task.TaskExecutionOutcome
@@ -39,6 +41,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
+import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.task.exchange.ExchangeEffectNeed
 import io.github.aoguai.sesameag.task.exchange.ExchangeReplenishResult
@@ -58,6 +61,42 @@ import io.github.aoguai.sesameag.util.SerialTaskQueue
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
+
+internal fun recordOrchardItemOutcome(
+    field: String,
+    outcome: TaskExecutionOutcome,
+) {
+    TaskExecutionReport.current()?.recordItemOutcome(ItemKey("AntOrchard", field), outcome)
+}
+
+/** 合并同一小项下多个子流程的结论：失败优先，其次待续接，最后才视为成功。 */
+internal fun combineOrchardOutcomes(vararg outcomes: TaskExecutionOutcome): TaskExecutionOutcome = when {
+    outcomes.any { it == TaskExecutionOutcome.FAILED } -> TaskExecutionOutcome.FAILED
+    outcomes.any { it == TaskExecutionOutcome.CANCELLED } -> TaskExecutionOutcome.CANCELLED
+    outcomes.any { it == TaskExecutionOutcome.DEFERRED } -> TaskExecutionOutcome.DEFERRED
+    outcomes.any { it == TaskExecutionOutcome.SUCCESS } -> TaskExecutionOutcome.SUCCESS
+    else -> TaskExecutionOutcome.SKIPPED
+}
+
+private fun orchardFlowOutcome(result: TaskFlowRunResult): TaskExecutionOutcome = when {
+    result.interrupted -> TaskExecutionOutcome.CANCELLED
+    result.failureCount > 0 -> TaskExecutionOutcome.FAILED
+    result.deferredUntil != null -> TaskExecutionOutcome.DEFERRED
+    result.completed -> TaskExecutionOutcome.SUCCESS
+    else -> TaskExecutionOutcome.SKIPPED
+}
+
+/** 农场入口不可用时不要把小项继承成大项成功。 */
+private fun markOrchardItemsSkipped() {
+    listOf(
+        "orchardAutoPlant",
+        "orchardGrownRecords",
+        "receiveSevenDayGift",
+        "receiveOrchardTaskAward",
+        "orchardChouChouLe",
+        "assistFriendList",
+    ).forEach { recordOrchardItemOutcome(it, TaskExecutionOutcome.SKIPPED) }
+}
 
 class AntOrchard : ModelTask() {
     companion object {
@@ -300,11 +339,14 @@ class AntOrchard : ModelTask() {
 
             if (indexJson.optString("resultCode") != "100") {
                 Log.orchard(indexJson.optString("resultDesc", "orchardIndex 调用失败"))
+                markOrchardItemsSkipped()
+                TaskExecutionReport.current()?.recordException()
                 return@submit
             }
 
             if (!indexJson.optBoolean("userOpenOrchard", false)) {
                 Log.orchard("芭芭农场🍎[未开通，本轮跳过]")
+                markOrchardItemsSkipped()
                 return@submit
             }
 
@@ -316,21 +358,38 @@ class AntOrchard : ModelTask() {
                     val grownRecords = model?.optJSONArray("grownUpRecords")
                     if (data?.optString("code") == "OK" && grownRecords != null) {
                         val counts = model?.optJSONObject("accumulateTimes")
-                        Log.orchard("种成记录[累计${counts?.optInt("grownUpTimes", -1)}次，待兑换${counts?.optInt("unExchangeTimes", -1)}次]")
-                        if ((counts?.optInt("unExchangeTimes", 0) ?: 0) > 0) {
+                        val grownUpTimes = counts?.optInt("grownUpTimes", -1) ?: -1
+                        val unExchangeTimes = counts?.optInt("unExchangeTimes", -1) ?: -1
+                        Log.orchard("种成记录[累计${grownUpTimes}次，待兑换${unExchangeTimes}次]")
+                        if (unExchangeTimes > 0) {
                             Log.orchard("果树存在待兑换记录，请前往农场手动兑换")
                         }
+                        if (grownUpTimes >= 0) {
+                            MetricStore.put(MetricStore.Keys.FARM_GROWN_UP_TIMES, grownUpTimes.toLong())
+                        }
+                        if (unExchangeTimes >= 0) {
+                            MetricStore.put(MetricStore.Keys.FARM_UNEXCHANGED_TIMES, unExchangeTimes.toLong())
+                        }
+                        recordOrchardItemOutcome("orchardGrownRecords", TaskExecutionOutcome.SUCCESS)
                     } else {
                         Log.error(TAG, "农场种成记录查询未完成 raw=$records")
+                        recordOrchardItemOutcome("orchardGrownRecords", TaskExecutionOutcome.FAILED)
                     }
                 } catch (t: Throwable) {
                     if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
                     Log.printStackTrace(TAG, "种成记录查询失败", t)
+                    recordOrchardItemOutcome("orchardGrownRecords", TaskExecutionOutcome.FAILED)
                 }
             }
             if (orchardAutoPlant.value == true && !ApplicationHookConstants.shouldBlockRpc()) {
                 val plantingData = indexJson.optString("taobaoData").takeIf { it.isNotBlank() }?.let(::JSONObject)
-                if (plantingData != null && isPlantSelectionExplicitlyMissing(plantingData, "main")) {
+                if (plantingData == null) {
+                    Log.error(TAG, "农场首页缺少 taobaoData，无法确认播种状态")
+                    recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.SKIPPED)
+                } else if (!isPlantSelectionExplicitlyMissing(plantingData, "main")) {
+                    // 已经有作物在种，本轮无需播种。
+                    recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.SUCCESS)
+                } else {
                     val seedsResponse = JSONObject(AntOrchardRpcCall.orchardSeedList())
                     if (ResChecker.checkRes(TAG, seedsResponse)) {
                         val seedList = seedsResponse.optString("taobaoData").takeIf { it.isNotBlank() }
@@ -349,15 +408,25 @@ class AntOrchard : ModelTask() {
                                 if (ResChecker.checkRes(TAG, refreshed) && plantInfo?.optJSONObject("seedStage") != null) {
                                     indexJson = refreshed
                                     Log.orchard("播种已确认[${seed.optString("seedTitle", seedCode)}]")
+                                    recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.SUCCESS)
                                 } else {
                                     Log.error(TAG, "播种后首页未确认选种 raw=$refreshed")
+                                    recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.SKIPPED)
                                 }
+                            } else {
+                                Log.error(TAG, "播种提交失败 raw=$planted")
+                                recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.FAILED)
                             }
                         } else if (seedList != null) {
                             Log.orchard("农场暂无可用种子")
+                            recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.SKIPPED)
                         } else {
                             Log.error(TAG, "农场种子列表不完整 raw=$seedsResponse")
+                            recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.FAILED)
                         }
+                    } else {
+                        Log.error(TAG, "农场种子列表查询失败 raw=$seedsResponse")
+                        recordOrchardItemOutcome("orchardAutoPlant", TaskExecutionOutcome.FAILED)
                     }
                 }
             }
@@ -371,6 +440,9 @@ class AntOrchard : ModelTask() {
                         ?.optJSONObject("seedStage")
                         ?.optInt("stageLevel")
                         ?.toString()
+                treeLevel?.toLongOrNull()?.let {
+                    MetricStore.put(MetricStore.Keys.FARM_TREE_LEVEL, it)
+                }
             }
             currentPlantScene = indexJson.optString("currentPlantScene", currentPlantScene)
 
@@ -384,6 +456,9 @@ class AntOrchard : ModelTask() {
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "start.run err:", t)
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
         } finally {
             Log.orchard("执行结束-${getName()}")
         }
@@ -522,6 +597,10 @@ class AntOrchard : ModelTask() {
         val statusKey = if (isMain) StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT else StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB
 
         var totalWatered = Status.getIntFlagToday(statusKey) ?: 0
+        MetricStore.put(
+            if (isMain) MetricStore.Keys.FARM_MANURE_SPREAD_TODAY else MetricStore.Keys.FARM_MANURE_SPREAD_TODAY_YEB,
+            totalWatered.toLong(),
+        )
         var fertilizerReplenishTried = false
         var waterGiftChecked = false
 
@@ -567,6 +646,7 @@ class AntOrchard : ModelTask() {
                         if (statistics.has("dailyAppWateringCount")) {
                             totalWatered = statistics.optInt("dailyAppWateringCount", 0)
                             Status.setIntFlagToday(statusKey, totalWatered)
+                            MetricStore.put(MetricStore.Keys.FARM_MANURE_SPREAD_TODAY, totalWatered.toLong())
                         }
                     }
                 }
@@ -706,6 +786,10 @@ class AntOrchard : ModelTask() {
                         }
 
                     Status.setIntFlagToday(statusKey, totalWatered)
+                    MetricStore.put(
+                        if (isMain) MetricStore.Keys.FARM_MANURE_SPREAD_TODAY else MetricStore.Keys.FARM_MANURE_SPREAD_TODAY_YEB,
+                        totalWatered.toLong(),
+                    )
 
                     var stageText = ""
                     if (isMain) {
@@ -726,6 +810,10 @@ class AntOrchard : ModelTask() {
                     // 兜底逻辑
                     totalWatered += actualWaterTimes
                     Status.setIntFlagToday(statusKey, totalWatered)
+                    MetricStore.put(
+                        if (isMain) MetricStore.Keys.FARM_MANURE_SPREAD_TODAY else MetricStore.Keys.FARM_MANURE_SPREAD_TODAY_YEB,
+                        totalWatered.toLong(),
+                    )
                     Log.orchard("施肥💩[$sceneName] 成功|累计:$totalWatered")
                 }
 
@@ -886,8 +974,14 @@ class AntOrchard : ModelTask() {
     internal fun drawLotteryPlus(lotteryPlusInfo: JSONObject) {
         try {
             // [LOCAL FEATURE] 七日礼包每天只有一次，完成当天不再解析活动数据。
-            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)) return
-            if (!lotteryPlusInfo.has("userSevenDaysGiftsItem")) return
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)) {
+                recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.SUCCESS)
+                return
+            }
+            if (!lotteryPlusInfo.has("userSevenDaysGiftsItem")) {
+                recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.SKIPPED)
+                return
+            }
 
             val itemId = lotteryPlusInfo.getString("itemId")
             val jo = lotteryPlusInfo.getJSONObject("userSevenDaysGiftsItem")
@@ -917,24 +1011,28 @@ class AntOrchard : ModelTask() {
                                     break
                                 }
                             }
+                            recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.SUCCESS)
                         } else {
                             Log.orchard(jo3.toString())
+                            recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.FAILED)
                         }
                     } else {
                         Log.orchard("七日礼包: 今日已领取")
                         // [LOCAL FEATURE] 服务端已确认今日领取，写入当日标记避免后续轮次重复解析。
                         DailyActionGuard.markHandled(StatusFlags.FLAG_ANTORCHARD_LOTTERY_PLUS_RECEIVED)
+                        recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.SUCCESS)
                     }
                     break
                 }
             }
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "drawLotteryPlus err:", t)
+            recordOrchardItemOutcome("receiveSevenDayGift", TaskExecutionOutcome.FAILED)
         }
     }
 
-    internal fun doOrchardDailyTask(userId: String, dailyState: TaskFlowExecutionState) {
-        try {
+    internal fun doOrchardDailyTask(userId: String, dailyState: TaskFlowExecutionState): TaskExecutionOutcome {
+        return try {
             if (userId.isNotBlank()) {
                 this.userId = userId
             }
@@ -949,25 +1047,32 @@ class AntOrchard : ModelTask() {
             if (!star.interrupted) {
                 PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${this.userId}::star")
             }
+            combineOrchardOutcomes(orchardFlowOutcome(daily), orchardFlowOutcome(star))
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "doOrchardDailyTask err:", t)
+            TaskExecutionReport.current()?.recordException()
+            TaskExecutionOutcome.FAILED
         }
     }
 
-    internal fun doOrchardHomeGameTasks() {
+    internal fun doOrchardHomeGameTasks(): TaskExecutionOutcome {
         val result = TaskFlowEngine(OrchardHomeGameTaskFlowAdapter(this), roundSleepMs = executeIntervalInt.toLong()).run()
-        if (result.interrupted) return
-        val next = result.deferredUntil
-        if (next == null) {
-            PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${userId}::home_games")
-        } else if (!scheduleOrchardContinuation("home_games", next)) {
-            Log.error(TAG, "农场首页游戏计时未能登记续接")
+        if (!result.interrupted) {
+            val next = result.deferredUntil
+            if (next == null) {
+                PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${userId}::home_games")
+            } else if (!scheduleOrchardContinuation("home_games", next)) {
+                Log.error(TAG, "农场首页游戏计时未能登记续接")
+            }
         }
+        return orchardFlowOutcome(result)
     }
 
-    internal fun doOrchardGameCenterTasks() {
+    internal fun doOrchardGameCenterTasks(): TaskExecutionOutcome {
         PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${userId}::game_center")
-        TaskFlowEngine(OrchardGameCenterTaskFlowAdapter(), roundSleepMs = executeIntervalInt.toLong()).run()
+        return orchardFlowOutcome(
+            TaskFlowEngine(OrchardGameCenterTaskFlowAdapter(), roundSleepMs = executeIntervalInt.toLong()).run(),
+        )
     }
 
     private inner class OrchardGameCenterTaskFlowAdapter : TaskFlowAdapter {
@@ -3378,15 +3483,18 @@ class AntOrchard : ModelTask() {
     }
 
     internal fun orchardAssistFriend() {
+        var successCount = 0
         try {
             if (!Status.canAntOrchardAssistFriendToday()) {
                 Log.orchard("今日已助力，跳过农场助力")
+                recordOrchardItemOutcome("assistFriendList", TaskExecutionOutcome.SUCCESS)
                 return
             }
 
             val friendSet = assistFriendList.resolvedIds()
             if (friendSet.isEmpty()) {
                 Log.orchard("未设置农场助力好友列表，跳过农场助力")
+                recordOrchardItemOutcome("assistFriendList", TaskExecutionOutcome.SKIPPED)
                 return
             }
             for (uid in friendSet.shuffled()) {
@@ -3426,11 +3534,18 @@ class AntOrchard : ModelTask() {
                     Log.error(TAG, "农场助力😔失败[$name]${jsonObject.optString("desc")}")
                     continue
                 }
+                successCount++
                 Log.orchard("农场助力💪[助力:$name]")
             }
             Status.antOrchardAssistFriendToday()
+            if (successCount > 0) {
+                MetricStore.add(MetricStore.Keys.FARM_ASSIST_TODAY, successCount.toLong())
+            }
+            recordOrchardItemOutcome("assistFriendList", TaskExecutionOutcome.SUCCESS)
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "orchardAssistFriend err:", t)
+            recordOrchardItemOutcome("assistFriendList", TaskExecutionOutcome.FAILED)
+            TaskExecutionReport.current()?.recordException()
         }
     }
 

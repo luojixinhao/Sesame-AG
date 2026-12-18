@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.task
 
 import android.os.SystemClock
+import io.github.aoguai.sesameag.core.catalog.ItemKey
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -66,6 +67,7 @@ internal class TaskExecutionReport(
     val context = activeReport.asContextElement(this)
     private val flows = ConcurrentHashMap<Triple<TaskFlowExecutionState, String, String>, TaskFlowRunResult>()
     private val exception = AtomicBoolean(false)
+    private val itemOutcomes = ConcurrentHashMap<ItemKey, TaskExecutionOutcome>()
 
     val hasException: Boolean
         get() = exception.get()
@@ -73,6 +75,13 @@ internal class TaskExecutionReport(
     fun recordException() {
         exception.set(true)
     }
+
+    /** 业务层显式回写某个小项本轮的结果，供 ItemRecorder 按小项结算。 */
+    fun recordItemOutcome(key: ItemKey, outcome: TaskExecutionOutcome) {
+        itemOutcomes[key] = outcome
+    }
+
+    fun itemOutcomes(): Map<ItemKey, TaskExecutionOutcome> = itemOutcomes.toMap()
 
     fun recordFlow(state: TaskFlowExecutionState, module: String, flow: String, result: TaskFlowRunResult) {
         flows.compute(Triple(state, module, flow)) { _, previous ->

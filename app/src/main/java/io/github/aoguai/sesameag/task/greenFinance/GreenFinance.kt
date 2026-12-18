@@ -19,6 +19,8 @@ import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
@@ -117,6 +119,16 @@ class GreenFinance : ModelTask() {
                 return
             }
 
+            // [LOCAL FEATURE] 记录经营金币余额，供 dashboard 展示。
+            result.optJSONObject("mcaPointResult")?.let { pointResult ->
+                if (pointResult.has("availablePoint")) {
+                    MetricStore.put(
+                        MetricStore.Keys.GREEN_FINANCE_POINT_BALANCE,
+                        pointResult.optLong("availablePoint"),
+                    )
+                }
+            }
+
             val mcaGreenLeafResult = result.optJSONObject("mcaGreenLeafResult")
             val greenLeafList = mcaGreenLeafResult?.optJSONArray("greenLeafList")
             if (greenLeafList != null) {
@@ -155,8 +167,12 @@ class GreenFinance : ModelTask() {
             signIn("PLAY102632271")
             signIn("PLAY102232206")
             behaviorTick()
-            inItem("greenFinanceDonation") { donation() }
-            inItem("greenFinancePointFriend") { batchStealFriend() }
+            inItem("greenFinanceDonation") { donation() }.also {
+                reportItemOutcome("greenFinanceDonation", it)
+            }
+            inItem("greenFinancePointFriend") { batchStealFriend() }.also {
+                reportItemOutcome("greenFinancePointFriend", it)
+            }
             prizes()
             doTask("AP13159535", TAG, "绿色经营📊")
         } catch (th: Throwable) {
@@ -184,18 +200,78 @@ class GreenFinance : ModelTask() {
         }
     }
 
+    // [LOCAL FEATURE] 签到失败显式记录并区分可重试/当日止损，避免 runtime 日志被关闭后完全不可见。
+    private val loggedFailureMessages = mutableSetOf<String>()
+
+    /** [LOCAL FEATURE] 按小项回写本轮真实结果，避免模块成功时把失败的小项标成已完成。 */
+    private fun reportItemOutcome(fieldCode: String, outcome: TaskExecutionOutcome) {
+        TaskExecutionReport.current()?.recordItemOutcome(ItemKey("GreenFinance", fieldCode), outcome)
+    }
+
+    private fun logFailureOnce(key: String, message: String) {
+        if (loggedFailureMessages.add(key)) Log.greenFinance(message)
+    }
+
+    private fun extractRpcFailureCode(jo: JSONObject): String =
+        jo.optString("errorCode").trim()
+            .ifBlank { jo.optString("resultCode").trim() }
+            .ifBlank { jo.optString("code").trim() }
+            .ifBlank { jo.optString("errCode").trim() }
+
+    private fun extractRpcFailureMessage(jo: JSONObject): String =
+        jo.optString("resultDesc").trim()
+            .ifBlank { jo.optString("errorMsg").trim() }
+            .ifBlank { jo.optString("memo").trim() }
+            .ifBlank { jo.optString("desc").trim() }
+            .ifBlank { jo.optString("resultView").trim() }
+
+    private fun logSignFailureOnce(sceneId: String, stage: String, code: String, message: String) {
+        val detail = listOf(code, message).filter { it.isNotBlank() }.joinToString(" ")
+        logFailureOnce(
+            "sign|$sceneId|$stage|$code|$message",
+            "绿色经营📊签到${stage}失败[$sceneId]#${detail.ifBlank { "未知错误" }}",
+        )
+    }
+
+    private fun isSignTerminalFailure(code: String, message: String): Boolean {
+        if (code in setOf("20000005", "20002002", "20000501")) return true
+        return listOf(
+            "玩法模型不存在",
+            "用户未报名",
+            "次数限制不通过",
+            "次数超过限制",
+            "已签到",
+            "已经签到",
+            "重复签到",
+            "今日已签到",
+        ).any { message.contains(it) }
+    }
+
+    private fun markSignStopped(sceneId: String) {
+        if (!DailyActionGuard.isEnabled()) return
+        Status.setFlagToday(StatusFlags.FLAG_GREEN_FINANCE_SIGN_STOP_PREFIX + sceneId)
+    }
+
     @Suppress("ReturnCount")
     private suspend fun signIn(sceneId: String) {
         try {
             // [LOCAL FEATURE] 签到每天只有一次，按 sceneId 记录当日完成，完成后不再查询。
             if (DailyActionGuard.handledToday(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)) return
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_GREEN_FINANCE_SIGN_STOP_PREFIX, sceneId)) return
             var s = GreenFinanceRpcCall.signInQuery(sceneId)
             var jo = JsonUtil.parseJSONObject(s)
             if (!jo.optBoolean("success")) {
-                Log.runtime("$TAG.signIn.signInQuery", jo.optString("resultDesc"))
+                val code = extractRpcFailureCode(jo)
+                val message = extractRpcFailureMessage(jo)
+                logSignFailureOnce(sceneId, "查询", code, message)
+                if (isSignTerminalFailure(code, message)) markSignStopped(sceneId)
                 return
             }
-            val result = jo.optJSONObject("result") ?: return
+            val result = jo.optJSONObject("result")
+            if (result == null) {
+                logSignFailureOnce(sceneId, "查询", "", "缺少result")
+                return
+            }
             if (result.optBoolean("isTodaySignin")) {
                 // [LOCAL FEATURE] 服务端已确认今日已签，写入当日标记避免后续轮次重复查询。
                 DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)
@@ -207,7 +283,10 @@ class GreenFinance : ModelTask() {
                 DailyActionGuard.markHandled(StatusFlags.FLAG_GREEN_FINANCE_SIGN_DONE_PREFIX, sceneId)
                 Log.greenFinance("绿色经营📊签到成功")
             } else {
-                Log.runtime("$TAG.signIn.signInTrigger", jo.optString("resultDesc"))
+                val code = extractRpcFailureCode(jo)
+                val message = extractRpcFailureMessage(jo)
+                logSignFailureOnce(sceneId, "触发", code, message)
+                if (isSignTerminalFailure(code, message)) markSignStopped(sceneId)
             }
         } catch (th: Throwable) {
             Log.runtime(TAG, "signIn err:")
@@ -275,33 +354,33 @@ class GreenFinance : ModelTask() {
     }
 
     @Suppress("ReturnCount")
-    private suspend fun donation() {
+    private suspend fun donation(): TaskExecutionOutcome {
         if (greenFinanceDonation?.value != true) {
-            return
+            return TaskExecutionOutcome.SKIPPED
         }
         try {
             var str = GreenFinanceRpcCall.queryExpireMcaPoint(1)
             var jsonObject = JsonUtil.parseJSONObject(str)
             if (!jsonObject.optBoolean("success")) {
                 Log.runtime("$TAG.donation.queryExpireMcaPoint", jsonObject.optString("resultDesc"))
-                return
+                return TaskExecutionOutcome.FAILED
             }
             val strAmount = JsonUtil.getValueByPath(jsonObject, "result.expirePoint.amount")
             if (strAmount.isEmpty() || !strAmount.matches(Regex("-?\\d+(\\.\\d+)?"))) {
-                return
+                return TaskExecutionOutcome.SUCCESS
             }
             val amount = strAmount.toDouble()
             if (amount <= 0) {
-                return
+                return TaskExecutionOutcome.SUCCESS
             }
             Log.greenFinance("绿色经营📊1天内过期的金币[$amount]")
             str = GreenFinanceRpcCall.queryAllDonationProjectNew()
             jsonObject = JsonUtil.parseJSONObject(str)
             if (!jsonObject.optBoolean("success")) {
                 Log.runtime("$TAG.donation.queryAllDonationProjectNew", jsonObject.optString("resultDesc"))
-                return
+                return TaskExecutionOutcome.FAILED
             }
-            val result = jsonObject.optJSONArray("result") ?: return
+            val result = jsonObject.optJSONArray("result") ?: return TaskExecutionOutcome.FAILED
             val dicId = TreeMap<String, String>()
             for (i in 0 until result.length()) {
                 val obj = JsonUtil.getValueByPathObject(
@@ -313,6 +392,10 @@ class GreenFinance : ModelTask() {
                     continue
                 }
                 dicId[pId] = obj.optString("projectName")
+            }
+            if (dicId.isEmpty()) {
+                Log.greenFinance("绿色经营📊未获取到可捐助项目，跳过")
+                return TaskExecutionOutcome.FAILED
             }
             val r = calculateDeductions(amount.toInt(), dicId.size)
             var am = "200"
@@ -326,26 +409,35 @@ class GreenFinance : ModelTask() {
                 jsonObject = JsonUtil.parseJSONObject(str)
                 if (!jsonObject.optBoolean("success")) {
                     Log.runtime("$TAG.donation.$id", jsonObject.optString("resultDesc"))
-                    return
+                    return TaskExecutionOutcome.FAILED
                 }
                 Log.greenFinance("绿色经营📊成功捐助[$name]${am}金币")
             }
+            return TaskExecutionOutcome.SUCCESS
         } catch (th: Throwable) {
             Log.runtime(TAG, "donation err:")
             Log.printStackTrace(TAG, th)
+            return TaskExecutionOutcome.FAILED
         }
     }
 
     private fun prizes() {
         try {
-            if (Status.canGreenFinancePrizesMap()) {
+            // [LOCAL FEATURE] canGreenFinancePrizesMap 返回“本周尚未处理”，此前判断取反导致评级奖品永远跳过。
+            if (!Status.canGreenFinancePrizesMap()) {
                 return
             }
             val campId = "CP14664674"
             var str = GreenFinanceRpcCall.queryPrizes(campId)
             var jsonObject = JsonUtil.parseJSONObject(str)
             if (!jsonObject.optBoolean("success")) {
-                Log.runtime("$TAG.prizes.queryPrizes", jsonObject.optString("resultDesc"))
+                val code = extractRpcFailureCode(jsonObject)
+                val message = extractRpcFailureMessage(jsonObject)
+                val detail = listOf(code, message).filter { it.isNotBlank() }.joinToString(" ")
+                logFailureOnce(
+                    "prizes|query|$code|$message",
+                    "绿色经营🍬评级奖品查询失败#${detail.ifBlank { "未知错误" }}",
+                )
                 return
             }
             val prizes = JsonUtil.getValueByPathObject(jsonObject, "result.prizes") as? JSONArray
@@ -364,38 +456,65 @@ class GreenFinance : ModelTask() {
             str = GreenFinanceRpcCall.campTrigger(campId)
             jsonObject = JsonUtil.parseJSONObject(str)
             if (!jsonObject.optBoolean("success")) {
-                Log.runtime("$TAG.prizes.campTrigger", jsonObject.optString("resultDesc"))
+                val code = extractRpcFailureCode(jsonObject)
+                val message = extractRpcFailureMessage(jsonObject)
+                val detail = listOf(code, message).filter { it.isNotBlank() }.joinToString(" ")
+                Log.greenFinance("绿色经营🍬评级奖品触发失败#${detail.ifBlank { "未知错误" }}")
+                if (code == "10000500" || message.contains("活动不存在")) {
+                    Status.greenFinancePrizesMap()
+                }
                 return
             }
-            val obj = JsonUtil.getValueByPathObject(jsonObject, "result.prizes.[0]") as? JSONObject ?: return
+            val obj = JsonUtil.getValueByPathObject(jsonObject, "result.prizes.[0]") as? JSONObject
+            if (obj == null) {
+                Status.greenFinancePrizesMap()
+                return
+            }
             Log.greenFinance("绿色经营🍬评级奖品[${obj.getString("prizeName")}]${obj.getString("price")}")
+            Status.greenFinancePrizesMap()
         } catch (th: Throwable) {
             Log.runtime(TAG, "prizes err:")
             Log.printStackTrace(TAG, th)
         }
     }
 
-    private suspend fun batchStealFriend() {
-        if (Status.canGreenFinancePointFriend() || greenFinancePointFriend?.value != true) {
-            return
+    private suspend fun batchStealFriend(): TaskExecutionOutcome {
+        if (greenFinancePointFriend?.value != true) {
+            return TaskExecutionOutcome.SKIPPED
         }
+        if (Status.canGreenFinancePointFriend()) {
+            return TaskExecutionOutcome.SUCCESS
+        }
+        var failed = false
         try {
             var startIndex = 0
             while (currentCoroutineContext().isActive) {
-                val pageJo = queryRankingPage(startIndex) ?: break
-                val result = pageJo.optJSONObject("result") ?: break
+                val pageJo = queryRankingPage(startIndex)
+                if (pageJo == null) {
+                    failed = true
+                    break
+                }
+                val result = pageJo.optJSONObject("result")
+                if (result == null) {
+                    failed = true
+                    break
+                }
                 val rankingList = result.optJSONArray("rankingList")
                 if (rankingList != null && rankingList.length() > 0) {
-                    processRankingList(rankingList)
+                    if (!processRankingList(rankingList)) {
+                        failed = true
+                        break
+                    }
                 }
                 if (result.optBoolean("lastPage")) {
                     Log.greenFinance("绿色经营🙋，好友金币巡查完成")
                     Status.greenFinancePointFriend()
-                    break
+                    return TaskExecutionOutcome.SUCCESS
                 }
                 val nextStartIndex = result.optInt("nextStartIndex", startIndex)
                 if (nextStartIndex <= startIndex) {
                     Log.runtime(TAG, "绿色经营好友排行分页停止：nextStartIndex无进展[$startIndex->$nextStartIndex]")
+                    failed = true
                     break
                 }
                 startIndex = nextStartIndex
@@ -403,7 +522,9 @@ class GreenFinance : ModelTask() {
         } catch (th: Throwable) {
             Log.runtime(TAG, "batchStealFriend err:")
             Log.printStackTrace(TAG, th)
+            failed = true
         }
+        return if (failed) TaskExecutionOutcome.FAILED else TaskExecutionOutcome.SKIPPED
     }
 
     private suspend fun queryRankingPage(startIndex: Int): JSONObject? {
@@ -416,7 +537,7 @@ class GreenFinance : ModelTask() {
         return jo
     }
 
-    private suspend fun processRankingList(list: JSONArray) {
+    private suspend fun processRankingList(list: JSONArray): Boolean {
         for (i in 0 until list.length()) {
             val obj = list.optJSONObject(i) ?: continue
             if (!obj.optBoolean("collectFlag")) {
@@ -429,34 +550,38 @@ class GreenFinance : ModelTask() {
             if (FriendGuard.shouldSkipFriend(friendId, TAG, "绿色经营好友金币")) {
                 continue
             }
-            collectFromFriend(friendId, obj.optString("nickName"))
+            if (!collectFromFriend(friendId, obj.optString("nickName"))) {
+                return false
+            }
         }
+        return true
     }
 
     @Suppress("ReturnCount")
-    private suspend fun collectFromFriend(friendId: String, nickname: String) {
+    private suspend fun collectFromFriend(friendId: String, nickname: String): Boolean {
         var str = GreenFinanceRpcCall.queryGuestIndexPoints(friendId)
         var jsonObject = JsonUtil.parseJSONObject(str)
         if (!jsonObject.optBoolean("success")) {
             Log.runtime("$TAG.batchStealFriend.queryGuestIndexPoints", jsonObject.optString("resultDesc"))
-            return
+            return false
         }
-        val points = JsonUtil.getValueByPathObject(jsonObject, "result.pointDetailList") as? JSONArray ?: return
+        val points = JsonUtil.getValueByPathObject(jsonObject, "result.pointDetailList") as? JSONArray ?: return true
         val bsnIds = extractStealableBsnIds(points)
         if (bsnIds.length() == 0) {
-            return
+            return true
         }
 
         str = GreenFinanceRpcCall.batchSteal(bsnIds, friendId)
         jsonObject = JsonUtil.parseJSONObject(str)
         if (!jsonObject.optBoolean("success")) {
             Log.runtime("$TAG.batchStealFriend.batchSteal", jsonObject.optString("resultDesc"))
-            return
+            return false
         }
         Log.greenFinance("绿色经营🤩收[$nickname]${JsonUtil.getValueByPath(jsonObject, "result.totalCollectPoint")}金币")
         JsonUtil.getValueByPath(jsonObject, "result.totalCollectPoint").toLongOrNull()?.let { collected ->
             MetricStore.add(MetricStore.Keys.GREEN_FINANCE_STOLEN_TODAY, collected)
         }
+        return true
     }
 
     private fun extractStealableBsnIds(points: JSONArray): JSONArray {

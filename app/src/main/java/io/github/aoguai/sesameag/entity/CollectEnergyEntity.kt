@@ -43,6 +43,12 @@ data class CollectEnergyEntity(
     /** 本次 RPC 返回的失败能量球 ID，仅用于收取结果诊断 */
     val failedBubbleIds: MutableSet<Long> = linkedSetOf()
 
+    /** 本实体实际收取到的能量总量（由 collectEnergy 响应累加，供蹲点等并发场景独立统计）。 */
+    var collectedEnergy: Int = 0
+
+    /** 是否已尝试触发收取后的回浇，避免双击/重试流程重复触发。 */
+    var returnWaterHandled: Boolean = false
+
     /** 失败能量球在服务端返回中的状态快照，仅用于蹲点结果分级 */
     val failedBubbleStates: MutableMap<Long, FailedBubbleState> = linkedMapOf()
 

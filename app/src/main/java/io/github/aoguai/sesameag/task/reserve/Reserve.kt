@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.reserve
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.entity.ReserveEntity
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -14,6 +15,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.exchange.ExchangeOptionRow
 import io.github.aoguai.sesameag.task.exchange.ExchangeOptionsCache
 import io.github.aoguai.sesameag.task.exchange.ExchangeOptionsSnapshot
@@ -27,6 +29,7 @@ import io.github.aoguai.sesameag.util.UserDataStoreManager
 import io.github.aoguai.sesameag.util.maps.IdMapManager
 import io.github.aoguai.sesameag.util.maps.ReserveaMap
 import io.github.aoguai.sesameag.util.maps.UserMap
+import org.json.JSONArray
 import org.json.JSONObject
 
 class Reserve : ModelTask() {
@@ -91,9 +94,16 @@ class Reserve : ModelTask() {
     override suspend fun runSuspend() {
         try {
             Log.forest("开始保护地任务")
-            initReserve()
+            try {
+                initReserve()
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+                Log.printStackTrace(TAG, "刷新保护项目目录失败，继续执行已配置项目", t)
+            }
             animalReserve()
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+            TaskExecutionReport.current()?.recordException()
             Log.runtime(TAG, "start.run err:")
             Log.printStackTrace(TAG, t)
         } finally {
@@ -117,7 +127,13 @@ class Reserve : ModelTask() {
                 Log.error(TAG, "保护项目保留能量不能小于 0")
                 return
             }
-            val treeItems = ReserveRpcCall.treeItemsForExchange(JSONObject(ReserveRpcCall.queryTreeItemsForExchange()))
+            val treeItems = try {
+                ReserveRpcCall.treeItemsForExchange(JSONObject(ReserveRpcCall.queryTreeItemsForExchange()))
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+                Log.printStackTrace(TAG, "查询保护项目目录失败，改用配置项目逐项查询", t)
+                JSONArray()
+            }
             val configuredIds = configuredReserveMap.keys + targets.keys
             val listedProjects = LinkedHashMap<String, JSONObject>()
             for (i in 0 until treeItems.length()) {
@@ -155,6 +171,8 @@ class Reserve : ModelTask() {
                 exchangeTree(projectId, tree.optString("projectName", projectId), dailyLimit, target, energyReserve, detail)
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+            TaskExecutionReport.current()?.recordException()
             Log.runtime(TAG, "animalReserve err:")
             Log.printStackTrace(TAG, t)
         } finally {
@@ -228,9 +246,16 @@ class Reserve : ModelTask() {
                             Log.forest("保护项目🏕️[$itemName]上次申请尚未确认，保留回查，不重复消耗")
                             return@execute false
                         }
-                        if (!previous.getBoolean("golden") && TimeUtil.isSameDay(previous.getLong("submittedAt"), System.currentTimeMillis())) {
+                        val sameDay = TimeUtil.isSameDay(previous.getLong("submittedAt"), System.currentTimeMillis())
+                        if (!previous.getBoolean("golden") && sameDay) {
                             val recorded = Status.getReserveTimes(projectId)
                             if (recorded <= previous.getInt("recordedCount")) Status.reserveToday(projectId, 1)
+                        }
+                        if (sameDay) {
+                            MetricStore.add(MetricStore.Keys.RESERVE_APPLIED_TODAY, 1L)
+                            if (previous.getBoolean("golden")) {
+                                MetricStore.add(MetricStore.Keys.RESERVE_GOLDEN_TODAY, 1L)
+                            }
                         }
                         store.remove(pendingKey)
                         pending = null
@@ -239,33 +264,41 @@ class Reserve : ModelTask() {
                     if (targetCount != null && owned >= targetCount) return@execute true
                     if (type == "ANIMAL" && owned > 0) return@execute targetCount == null || owned >= targetCount
                     val golden = aliasCounts != null && aliasCounts.all { it > 0 }
-                    if (!golden) {
-                        if (!Status.canReserveToday(projectId, count)) return@execute targetCount == null
-                        when (val action = detail.getString("applyAction")) {
+                    if (!golden && !Status.canReserveToday(projectId, count)) return@execute targetCount == null
+                    val applyAction = detail.optString("applyAction")
+                    if (applyAction.isNotBlank()) {
+                        when (applyAction) {
                             "AVAILABLE" -> Unit
                             "LIMITED", "NO_STOCK", "ENERGY_LACK", "COMING" -> {
-                                Log.forest("保护项目🏕️[$itemName] 当前不可申请[$action]")
+                                Log.forest("保护项目🏕️[$itemName] 当前不可申请[$applyAction]")
                                 return@execute false
                             }
                             else -> {
-                                Log.error(TAG, "保护项目申请状态未知[$itemName] action=$action raw=$detail")
+                                Log.error(TAG, "保护项目申请状态未知[$itemName] action=$applyAction raw=$detail")
                                 return@execute false
                             }
                         }
-                        if (tree.optBoolean("overLimit") || !tree.optBoolean("hasBudget", true)) {
-                            Log.forest("保护项目🏕️[$itemName]已达上限或项目预算不足，停止申请")
-                            return@execute false
-                        }
-                        val cost = tree.getLong("energy")
-                        val balance = detail.getLong("currentEnergy")
-                        if (cost < 0L || balance < 0L) {
-                            Log.error(TAG, "保护项目成本或余额无效[$itemName] raw=$detail")
-                            return@execute false
-                        }
-                        if (balance - cost < energyReserve) {
-                            Log.forest("保护项目🏕️[$itemName] 能量不足或需要保留${energyReserve}g，停止申请")
-                            return@execute false
-                        }
+                    } else if (!golden) {
+                        Log.error(TAG, "保护项目缺少申请状态[$itemName] raw=$detail")
+                        return@execute false
+                    }
+                    if (tree.optBoolean("overLimit") || !tree.optBoolean("hasBudget", true)) {
+                        Log.forest("保护项目🏕️[$itemName]已达上限或项目预算不足，停止申请")
+                        return@execute false
+                    }
+                    if (!tree.has("energy") || !detail.has("currentEnergy")) {
+                        Log.error(TAG, "保护项目成本或余额不明，不申请[$itemName] raw=$detail")
+                        return@execute false
+                    }
+                    val cost = tree.optLong("energy", -1L)
+                    val balance = detail.optLong("currentEnergy", -1L)
+                    if (cost < 0L || balance < 0L) {
+                        Log.error(TAG, "保护项目成本或余额无效[$itemName] raw=$detail")
+                        return@execute false
+                    }
+                    if (balance - cost < energyReserve) {
+                        Log.forest("保护项目🏕️[$itemName] 能量不足或需要保留${energyReserve}g，停止申请")
+                        return@execute false
                     }
                     val submittedAt = System.currentTimeMillis()
                     val recordedCount = Status.getReserveTimes(projectId)
@@ -313,6 +346,9 @@ class Reserve : ModelTask() {
                     if (!golden && TimeUtil.isSameDay(submittedAt, System.currentTimeMillis())) Status.reserveToday(projectId, 1)
                     store.remove(pendingKey)
                     val vitality = response?.optInt("vitalityAmount", 0) ?: 0
+                    MetricStore.add(MetricStore.Keys.RESERVE_APPLIED_TODAY, 1L)
+                    if (golden) MetricStore.add(MetricStore.Keys.RESERVE_GOLDEN_TODAY, 1L)
+                    if (vitality > 0) MetricStore.add(MetricStore.Keys.RESERVE_VITALITY_TODAY, vitality.toLong())
                     val progress = if (aliasCounts != null && !golden) "基础证书${aliasCounts.sum()}→$afterAliases" else "证书$owned→$after"
                     Log.forest("保护项目🏕️[$itemName]${if (golden) "金色证书" else "申请确认"}#$progress${if (vitality > 0) "，活力值+$vitality" else ""}")
                     if (!accepted) return@execute targetCount != null && after >= targetCount

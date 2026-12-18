@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.task.youthPrivilege
 
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
@@ -9,10 +11,13 @@ import io.github.aoguai.sesameag.model.ModelGroup
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.antForest.AntForestRpcCall
 import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
+import io.github.aoguai.sesameag.task.common.TaskFlowDecision
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
@@ -20,6 +25,14 @@ import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
+import io.github.aoguai.sesameag.util.TaskBlacklist
+import io.github.aoguai.sesameag.util.UserDataStoreManager
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.TemporalAdjusters
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,6 +52,10 @@ class YouthPrivilege : ModelTask() {
         const val ACTION_DO_NOTHING = "DO_NOTHING"
         const val ACTION_COMPLETE = "COMPLETE"
         const val TASK_TYPE_BROWSER = "BROWSER"
+        const val RESULT_NOT_TARGET_USER = "NOT_TARGET_USER"
+        private const val YOUTH_ZONE = "Asia/Shanghai"
+        private const val LEGACY_MULTI_DRAW_PENDING_KEY = "youthMultiDraws:2026-09-30:pending"
+        private const val MAX_LOG_JSON_LENGTH = 300
 
         private val LEGACY_FOREST_ROUTES = listOf(
             ForestRewardRoute("DNHZ_SL_college", "DNHZ_SL_college", "DAXUESHENG_SJK", "双击卡"),
@@ -102,82 +119,155 @@ class YouthPrivilege : ModelTask() {
                 claimForestProps()
             }
             if (youthTasks?.value == true) {
-                TaskFlowEngine(YouthTaskFlowAdapter(), roundSleepMs = 680L).run()
+                val taskAdapter = YouthTaskFlowAdapter()
+                TaskFlowEngine(taskAdapter, roundSleepMs = 680L).run()
+                taskAdapter.recordTaskMetrics()
                 claimTrialPrize()
-                TaskFlowEngine(MonthlyPrivilegeAdapter(), roundSleepMs = 0L).run()
+                val monthlyAdapter = MonthlyPrivilegeAdapter()
+                TaskFlowEngine(monthlyAdapter, roundSleepMs = 0L).run()
+                monthlyAdapter.recordMetrics()
             }
             if (multiDraws?.value == true) {
                 handleMultiDraws()
             }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw t
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "青春特权执行异常", t)
+            TaskExecutionReport.current()?.recordException()
         } finally {
             Log.youthPrivilege("青春特权执行结束")
         }
     }
 
     private fun handleMultiDraws() {
-        val store = io.github.aoguai.sesameag.util.UserDataStoreManager.getCurrentInstance() ?: return
-        val pendingKey = "youthMultiDraws:2026-09-30:pending"
-        if (io.github.aoguai.sesameag.hook.ApplicationHookConstants.isOffline()) return
+        // [LOCAL FEATURE] 十连抽按周保存待确认标记并明确记录小项结果，避免未抽取时误标完成。
+        val store = UserDataStoreManager.getCurrentInstance() ?: return
+        val itemKey = ItemKey("YouthPrivilege", "youthPrivilegeMultiDraws")
+        fun recordOutcome(outcome: TaskExecutionOutcome) {
+            TaskExecutionReport.current()?.recordItemOutcome(itemKey, outcome)
+        }
+        if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_MULTI_DRAW_DONE)) {
+            Log.youthPrivilege("青春豆十连抽今日已确认完成，跳过重复查询")
+            recordOutcome(TaskExecutionOutcome.SUCCESS)
+            return
+        }
+        val zone = ZoneId.of(YOUTH_ZONE)
+        val today = LocalDate.now(zone)
+        val weekStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        val pendingKey = "youthMultiDraws:${weekStart.format(DateTimeFormatter.BASIC_ISO_DATE)}:pending"
+        val pendingExpireMs = weekStart.plusDays(7).atStartOfDay(zone).toInstant().toEpochMilli()
+        // 旧版本使用固定日期 key，周期早已结束；清理掉，避免永久挡住后续周额度。
+        store.removePersistentFlag(LEGACY_MULTI_DRAW_PENDING_KEY)
+        if (ApplicationHookConstants.isOffline()) {
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
+            return
+        }
         val index = JSONObject(YouthPrivilegeRpcCall.queryLotteryIndex())
         if (!isYouthSuccess(index)) {
-            Log.error(TAG, "青春豆十连抽首页查询失败:$index")
+            Log.error(TAG, "青春豆十连抽首页查询失败:${index.toString().take(MAX_LOG_JSON_LENGTH)}")
+            recordOutcome(TaskExecutionOutcome.FAILED)
             return
         }
         val status = index.optString("multiDrawsLotteryStatus")
+        val costRaw = index.optString("multiDrawsCost")
+        val balanceRaw = index.optString("totalAmount")
+        val cost = costRaw.toBigDecimalOrNull()
+        val balance = balanceRaw.toBigDecimalOrNull()
+        val metrics = linkedMapOf<String, Long?>(
+            MetricStore.Keys.YOUTH_MULTI_DRAW_AVAILABLE to if (status == "DRAW") 1L else 0L,
+        )
+        cost?.toLong()?.let { metrics[MetricStore.Keys.YOUTH_MULTI_DRAW_COST] = it }
+        balance?.toLong()?.let { metrics[MetricStore.Keys.YOUTH_BEAN_BALANCE] = it }
+        MetricStore.putAll(metrics)
         if (status == "LIMIT") {
             store.removePersistentFlag(pendingKey)
-            Log.youthPrivilege("青春豆十连抽额度已用完，当前余额#${index.optString("totalAmount")}")
+            Log.youthPrivilege("青春豆十连抽本周额度已用完，当前余额=$balanceRaw")
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
             return
         }
         if (status != "DRAW") {
-            Log.youthPrivilege("青春豆十连抽当前不可执行#status=$status raw=$index")
+            Log.youthPrivilege("青春豆十连抽当前不可执行#status=$status 余额=$balanceRaw 成本=$costRaw")
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
             return
         }
         if (store.hasPersistentFlag(pendingKey)) {
-            Log.youthPrivilege("青春豆十连抽已有请求待确认，仅回查额度，暂不再次消费")
+            Log.youthPrivilege("青春豆十连抽本周已有未确认请求，仅回查额度，暂不再次消费#余额=$balanceRaw 成本=$costRaw")
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
             return
         }
-        val cost = index.optString("multiDrawsCost").toBigDecimalOrNull()
-        val balance = index.optString("totalAmount").toBigDecimalOrNull()
         if (cost == null || balance == null || cost.signum() <= 0 || balance.signum() < 0) {
-            Log.error(TAG, "青春豆十连抽缺少有效成本或余额:$index")
+            Log.error(TAG, "青春豆十连抽缺少有效成本或余额#status=$status 余额=$balanceRaw 成本=$costRaw")
+            recordOutcome(TaskExecutionOutcome.FAILED)
             return
         }
         if (balance < cost) {
-            Log.youthPrivilege("青春豆十连抽余额不足#余额=$balance 成本=$cost")
+            Log.youthPrivilege("青春豆十连抽余额不足#余额=$balanceRaw 成本=$costRaw")
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
             return
         }
-        if (io.github.aoguai.sesameag.hook.ApplicationHookConstants.isOffline()) return
+        if (ApplicationHookConstants.isOffline()) {
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
+            return
+        }
         // 付费动作没有抓到幂等键；请求结果不确定时保留待确认，避免再次扣除青春豆。
-        store.setPersistentFlag(pendingKey, -1L)
+        store.setPersistentFlag(pendingKey, pendingExpireMs)
         val result = try {
             JSONObject(YouthPrivilegeRpcCall.multiDrawsLottery())
         } catch (t: Throwable) {
+            if (!ApplicationHookConstants.isOffline()) TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, "青春豆十连抽响应异常，保留回查", t)
             null
         }
         if (result != null && isYouthSuccess(result)) {
             val prizes = result.optJSONArray("lotteryPrizeInfoList")
-            if (prizes == null) Log.error(TAG, "青春豆十连抽响应缺少实际奖励列表:$result")
+            if (prizes == null) Log.error(TAG, "青春豆十连抽响应缺少实际奖励列表:${result.toString().take(MAX_LOG_JSON_LENGTH)}")
             for (indexInPrizes in 0 until (prizes?.length() ?: 0)) {
                 val prize = prizes?.optJSONObject(indexInPrizes) ?: continue
                 Log.youthPrivilege("青春豆十连抽🎁[${prize.optString("title")}] ${prize.optString("subTitle")}")
             }
         } else if (result != null) {
-            Log.error(TAG, "青春豆十连抽失败，不立即重试:$result")
+            Log.error(TAG, "青春豆十连抽失败，不立即重试:${result.toString().take(MAX_LOG_JSON_LENGTH)}")
         }
-        val confirmed = JSONObject(YouthPrivilegeRpcCall.queryLotteryIndex())
-        if (!isYouthSuccess(confirmed)) {
-            Log.error(TAG, "青春豆十连抽回查失败，保留待确认:$confirmed")
+        val confirmed = try {
+            JSONObject(YouthPrivilegeRpcCall.queryLotteryIndex())
+        } catch (t: Throwable) {
+            if (!ApplicationHookConstants.isOffline()) TaskExecutionReport.current()?.recordException()
+            Log.printStackTrace(TAG, "青春豆十连抽回查异常，保留待确认", t)
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
             return
         }
-        if (confirmed.optString("multiDrawsLotteryStatus") == "LIMIT") {
+        if (!isYouthSuccess(confirmed)) {
+            Log.error(TAG, "青春豆十连抽回查失败，保留待确认:${confirmed.toString().take(MAX_LOG_JSON_LENGTH)}")
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
+            return
+        }
+        val confirmedStatus = confirmed.optString("multiDrawsLotteryStatus")
+        val confirmedMetrics = linkedMapOf<String, Long?>(
+            MetricStore.Keys.YOUTH_MULTI_DRAW_AVAILABLE to if (confirmedStatus == "DRAW") 1L else 0L,
+        )
+        confirmed.optString("multiDrawsCost").toBigDecimalOrNull()?.toLong()?.let {
+            confirmedMetrics[MetricStore.Keys.YOUTH_MULTI_DRAW_COST] = it
+        }
+        confirmed.optString("totalAmount").toBigDecimalOrNull()?.toLong()?.let {
+            confirmedMetrics[MetricStore.Keys.YOUTH_BEAN_BALANCE] = it
+        }
+        MetricStore.putAll(confirmedMetrics)
+        if (confirmedStatus == "LIMIT") {
             store.removePersistentFlag(pendingKey)
-            Log.youthPrivilege("青春豆十连抽额度已确认消耗，剩余余额#${confirmed.optString("totalAmount")}")
+            Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_MULTI_DRAW_DONE)
+            MetricStore.add(MetricStore.Keys.YOUTH_MULTI_DRAW_COUNT_TODAY, 1L)
+            Log.youthPrivilege("青春豆十连抽额度已确认消耗，剩余余额=${confirmed.optString("totalAmount")}")
+            recordOutcome(TaskExecutionOutcome.SUCCESS)
         } else {
-            Log.error(TAG, "青春豆十连抽额度尚未确认变化，不重复抽取:$confirmed")
+            Log.error(
+                TAG,
+                "青春豆十连抽额度尚未确认变化，不重复抽取#status=${confirmedStatus.ifBlank { "UNKNOWN" }} 余额=${confirmed.optString("totalAmount")}",
+            )
+            recordOutcome(TaskExecutionOutcome.SKIPPED)
         }
     }
 
@@ -190,7 +280,12 @@ class YouthPrivilege : ModelTask() {
 
     private fun handleCheckIn() {
         if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE)) {
+            MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 1L)
             Log.youthPrivilege("青春特权今日签到已确认，跳过重复签到查询")
+            return
+        }
+        if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_NOT_TARGET)) {
+            Log.youthPrivilege("青春特权签到当前账号非目标用户，今日跳过重复查询")
             return
         }
         // 离线/熔断期间查询必然返回同一失败，直接退出，避免同一错误在本轮被反复记录。
@@ -200,6 +295,8 @@ class YouthPrivilege : ModelTask() {
         }
         val model = JSONObject(YouthPrivilegeRpcCall.queryCheckInModel())
         if (!isYouthSuccess(model)) {
+            if (markCheckInNotTargetIfMatched(model)) return
+            MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 0L)
             Log.error(TAG, "青春特权签到模型查询失败:$model")
             return
         }
@@ -209,6 +306,8 @@ class YouthPrivilege : ModelTask() {
             CHECK_IN_ACTION -> {
                 val result = JSONObject(YouthPrivilegeRpcCall.checkIn())
                 if (!isYouthSuccess(result)) {
+                    if (markCheckInNotTargetIfMatched(result)) return
+                    MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 0L)
                     Log.error(TAG, "青春特权签到执行失败:$result")
                     return
                 }
@@ -217,6 +316,7 @@ class YouthPrivilege : ModelTask() {
 
             CHECKED_IN_ACTION -> {
                 Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE)
+                MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 1L)
                 Log.youthPrivilege("青春特权签到已完成#action=$action")
             }
 
@@ -224,15 +324,26 @@ class YouthPrivilege : ModelTask() {
         }
     }
 
+    private fun markCheckInNotTargetIfMatched(response: JSONObject): Boolean {
+        // [LOCAL FEATURE] 非目标用户属于业务终态：写当日跳过标记，不再每轮重复报错。
+        if (!isNotTargetUser(response)) return false
+        Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_NOT_TARGET)
+        MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 0L)
+        Log.youthPrivilege("青春特权签到当前账号非目标用户，今日不再尝试#code=${response.optString("resultCode")}")
+        return true
+    }
+
     private fun confirmCheckInAfterAction() {
         val confirmation = JSONObject(YouthPrivilegeRpcCall.queryCheckInModel())
         if (!isYouthSuccess(confirmation)) {
+            if (markCheckInNotTargetIfMatched(confirmation)) return
             Log.error(TAG, "青春特权签到回查失败:$confirmation")
             return
         }
         val action = confirmation.optJSONObject("studentCheckInInfo")?.optString("action").orEmpty()
         if (action == CHECKED_IN_ACTION) {
             Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE)
+            MetricStore.put(MetricStore.Keys.YOUTH_CHECK_IN_DONE, 1L)
             Log.youthPrivilege("青春特权签到回查确认完成")
         } else {
             Log.error(TAG, "青春特权签到执行成功但未确认进展#action=${action.ifBlank { "UNKNOWN" }} raw=$confirmation")
@@ -241,13 +352,22 @@ class YouthPrivilege : ModelTask() {
 
     private fun claimForestProps(): Boolean {
         if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_FOREST_PROPS_DONE)) {
+            MetricStore.put(MetricStore.Keys.YOUTH_FOREST_PROPS_CLAIMED, LEGACY_FOREST_ROUTES.size.toLong())
             return true
         }
+        if (ApplicationHookConstants.isOffline()) {
+            Log.youthPrivilege("青春特权森林道具[离线模式，本轮跳过]")
+            return false
+        }
         var allConfirmed = true
+        var claimed = 0
         for (route in LEGACY_FOREST_ROUTES) {
             val initialStatus = queryForestTaskStatus(route)
             when (initialStatus) {
-                STATUS_RECEIVED -> Log.youthPrivilege("青春特权森林道具[${route.displayName}]已领取")
+                STATUS_RECEIVED -> {
+                    claimed++
+                    Log.youthPrivilege("青春特权森林道具[${route.displayName}]已领取")
+                }
                 STATUS_FINISHED -> {
                     val award = JSONObject(
                         AntForestRpcCall.receiveYouthPrivilegeTaskAward(route.source, route.awardTaskType),
@@ -259,6 +379,7 @@ class YouthPrivilege : ModelTask() {
                     }
                     val confirmedStatus = queryForestTaskStatus(route)
                     if (confirmedStatus == STATUS_RECEIVED) {
+                        claimed++
                         Log.youthPrivilege("青春特权森林道具[${route.displayName}]回查确认领取")
                     } else {
                         allConfirmed = false
@@ -277,6 +398,7 @@ class YouthPrivilege : ModelTask() {
                 }
             }
         }
+        MetricStore.put(MetricStore.Keys.YOUTH_FOREST_PROPS_CLAIMED, claimed.toLong())
         if (allConfirmed) {
             Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_FOREST_PROPS_DONE)
         }
@@ -329,11 +451,31 @@ class YouthPrivilege : ModelTask() {
             response.optString("resultCode") == SUCCESS ||
             response.optString("code") == "100000000"
 
+    private fun isNotTargetUser(response: JSONObject): Boolean =
+        response.optString("resultCode") == RESULT_NOT_TARGET_USER ||
+            (!response.optBoolean("success") &&
+                (response.optString("resultMessage").contains("非目标用户") ||
+                    response.optString("resultDesc").contains("非目标用户")))
+
+    private fun classifyYouthActionFailure(response: JSONObject): TaskRpcFailureType {
+        if (isNotTargetUser(response)) return TaskRpcFailureType.TERMINAL_DONE
+        val hasRetryable = response.has("retryable") && !response.isNull("retryable")
+        return when {
+            hasRetryable && response.optBoolean("retryable") -> TaskRpcFailureType.RETRYABLE_RPC
+            hasRetryable && !response.optBoolean("retryable") -> TaskRpcFailureType.NON_RETRYABLE_INVALID
+            else -> TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW
+        }
+    }
+
     private fun JSONObject.optIntOrNull(key: String): Int? =
         if (has(key) && !isNull(key)) optInt(key) else null
 
     private inner class YouthTaskFlowAdapter : TaskFlowAdapter {
         private val loggedUnsupportedTaskCodes = mutableSetOf<String>()
+        private val loggedNoneTaskCodes = mutableSetOf<String>()
+        private var lastTaskTotal: Int? = null
+        private var lastTaskDone: Int? = null
+        private var lastTaskPending: Int? = null
 
         override val continueCurrentRoundOnRetryableFailure: Boolean = true
         override val moduleName: String = getName()
@@ -411,7 +553,48 @@ class YouthPrivilege : ModelTask() {
                     progress = "${feeds.optString("feedsTaskStatus")}:${response.optString("taskFlowInAmountInfo")}",
                 ))
             }
+            items.forEach { item ->
+                if (item.status == STATUS_NONE && loggedNoneTaskCodes.add(item.id)) {
+                    Log.youthPrivilege(
+                        "青春特权任务[无可用状态] taskCode=${item.id} taskName=${item.title} " +
+                            "taskType=${item.type.ifBlank { "UNKNOWN" }} actionType=${item.actionType.ifBlank { "UNKNOWN" }}",
+                    )
+                }
+            }
+            updateTaskMetrics(items)
             return items
+        }
+
+        private fun updateTaskMetrics(items: List<TaskFlowItem>) {
+            // [LOCAL FEATURE] 统计今日任务总数/完成/待处理，供面板展示。
+            var total = 0
+            var done = 0
+            for (item in items) {
+                val skipped = shouldSkip(item) ||
+                    (isBlacklisted(item) && mapPhase(item) != TaskFlowPhase.REWARD_READY)
+                if (skipped) {
+                    if (isUnresolvedWhenSkipped(item)) total++
+                    continue
+                }
+                total++
+                if (mapPhase(item) == TaskFlowPhase.TERMINAL) done++
+            }
+            lastTaskTotal = total
+            lastTaskDone = done
+            lastTaskPending = (total - done).coerceAtLeast(0)
+        }
+
+        fun recordTaskMetrics() {
+            val total = lastTaskTotal ?: return
+            val done = lastTaskDone ?: return
+            val pending = lastTaskPending ?: return
+            MetricStore.putAll(
+                linkedMapOf(
+                    MetricStore.Keys.YOUTH_TASK_TOTAL to total.toLong(),
+                    MetricStore.Keys.YOUTH_TASK_DONE to done.toLong(),
+                    MetricStore.Keys.YOUTH_TASK_PENDING to pending.toLong(),
+                ),
+            )
         }
 
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase =
@@ -475,13 +658,30 @@ class YouthPrivilege : ModelTask() {
             if (item.type == "FEEDS") {
                 val response = JSONObject(YouthPrivilegeRpcCall.triggerFeedsPrize())
                 if (!isYouthSuccess(response)) return TaskFlowActionResult.failure(
-                    TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW, code = response.optString("resultCode"),
-                    message = response.optString("resultDesc"), rpc = "student.triggerPointPrize", raw = response.toString(),
+                    classifyYouthActionFailure(response),
+                    code = response.optString("resultCode"),
+                    message = response.optString("resultDesc").ifBlank { response.optString("resultMessage") },
+                    rpc = "student.triggerPointPrize", raw = response.toString(),
                 )
                 return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
             }
             return executeTaskAction(item, "taskComplete") { taskCode, taskSource, taskType ->
                 YouthPrivilegeRpcCall.taskComplete(taskCode, taskSource, taskType)
+            }
+        }
+
+        override fun afterFailure(
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            result: TaskFlowActionResult,
+            decision: TaskFlowDecision,
+        ) {
+            // [LOCAL FEATURE] 明确非目标的任务当日加入自动黑名单，不再每轮重复报名。
+            if (decision == TaskFlowDecision.MARK_HANDLED &&
+                result.failureType == TaskRpcFailureType.TERMINAL_DONE &&
+                item.id.isNotBlank()
+            ) {
+                TaskBlacklist.addToBlacklist(moduleName, item.id, item.title)
             }
         }
 
@@ -513,20 +713,15 @@ class YouthPrivilege : ModelTask() {
             val hasRetryable = response.has("retryable") && !response.isNull("retryable")
             val failureType =
                 when {
+                    isNotTargetUser(response) -> TaskRpcFailureType.TERMINAL_DONE
                     hasRetryable && response.optBoolean("retryable") -> TaskRpcFailureType.RETRYABLE_RPC
-                    response.optBoolean("success", true) == false &&
-                        response.optString("resultCode") == "TASK_OPERATE_ERROR" &&
-                        hasRetryable &&
-                        !response.optBoolean("retryable") -> {
-                        TaskRpcFailureType.NON_RETRYABLE_INVALID
-                    }
-
+                    hasRetryable && !response.optBoolean("retryable") -> TaskRpcFailureType.NON_RETRYABLE_INVALID
                     else -> TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW
                 }
             return TaskFlowActionResult.failure(
                 failureType = failureType,
                 code = response.optString("resultCode"),
-                message = response.optString("resultMessage"),
+                message = response.optString("resultMessage").ifBlank { response.optString("resultDesc") },
                 rpc = "YouthPrivilegeRpcCall.$rpc",
                 raw = response.toString(),
                 detail = "taskCode=$taskCode taskSource=$taskSource taskType=$taskType",
@@ -549,14 +744,25 @@ class YouthPrivilege : ModelTask() {
 
     private fun claimTrialPrize() {
         try {
-            val store = io.github.aoguai.sesameag.util.UserDataStoreManager.getCurrentInstance() ?: return
+            // [LOCAL FEATURE] 体验金按日保存待确认订单与不重试标记，清理旧日期记录并写入面板指标。
+            val store = UserDataStoreManager.getCurrentInstance() ?: return
             // [LOCAL FEATURE] 青春体验金按日发放，当天确认到账后不再查询。
             if (DailyActionGuard.handledToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)) {
+                MetricStore.put(MetricStore.Keys.YOUTH_TRIAL_PRIZE_ORDERS, 1L)
                 Log.youthPrivilege("青春体验金今日已确认到账，跳过重复查询")
                 return
             }
+            if (ApplicationHookConstants.isOffline()) {
+                Log.youthPrivilege("青春体验金[离线模式，本轮跳过]")
+                return
+            }
             val pending = store.getOrCreate<MutableMap<String, String>>("youthTrialPrizePending")
-            val period = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
+            val period = LocalDate.now(ZoneId.of(YOUTH_ZONE)).toString()
+            val stalePeriods = pending.keys.filter { it != period }
+            if (stalePeriods.isNotEmpty()) {
+                stalePeriods.forEach(pending::remove)
+                store.put("youthTrialPrizePending", pending)
+            }
             fun queryAwards(month: Boolean): List<JSONObject>? {
                 val awards = mutableListOf<JSONObject>()
                 val response = JSONObject(YouthPrivilegeRpcCall.queryTrialPrizes(month))
@@ -595,18 +801,36 @@ class YouthPrivilege : ModelTask() {
             if (received.isNotEmpty()) {
                 pending.remove(period)
                 store.put("youthTrialPrizePending", pending)
+                MetricStore.put(MetricStore.Keys.YOUTH_TRIAL_PRIZE_ORDERS, received.size.toLong())
                 // [LOCAL FEATURE] 当日发放已确认，写当日标记，当天不再重复查询。
                 DailyActionGuard.markHandled(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)
                 Log.youthPrivilege("青春体验金当日发放已确认#${received.joinToString { "订单=${it.optString("sendOrderId")} 券状态=${it.optString("finEquityStatus")}" }}")
                 return
             }
             if (beforeDaily.isNotEmpty()) {
+                MetricStore.put(MetricStore.Keys.YOUTH_TRIAL_PRIZE_ORDERS, 0L)
                 Log.youthPrivilege("青春体验金当日已有订单但券状态未确认，保留后续查询")
+                return
+            }
+            if (Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_NO_RETRY)) {
+                // 服务端已明确不重试或上次触发结果不确定时，今天只保留后续回查，不重复触发领取。
+                MetricStore.put(MetricStore.Keys.YOUTH_TRIAL_PRIZE_ORDERS, 0L)
+                Log.youthPrivilege("青春体验金今日已标记不重试，保留后续回查")
                 return
             }
             pending[period] = "[]"
             store.put("youthTrialPrizePending", pending)
-            val response = JSONObject(YouthPrivilegeRpcCall.triggerTrialPrize())
+            val response = try {
+                JSONObject(YouthPrivilegeRpcCall.triggerTrialPrize())
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is InterruptedException) throw t
+                if (!ApplicationHookConstants.isOffline()) {
+                    Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_NO_RETRY)
+                    TaskExecutionReport.current()?.recordException()
+                }
+                Log.printStackTrace(TAG, "青春体验金领取异常，保留后续回查", t)
+                return
+            }
             val results = response.optJSONArray("result")
             val ids = JSONArray()
             for (index in 0 until (results?.length() ?: 0)) {
@@ -620,12 +844,16 @@ class YouthPrivilege : ModelTask() {
                 } else {
                     "本轮不重复触发，保留后续查询"
                 }
-                // 服务端明确标记不重试（如 21005 非目标用户）属于业务状态，降级为业务日志。
+                // 服务端明确标记不重试（如 21005 非目标用户）属于业务状态，降级为业务日志并记当日不重试。
                 val noRetry = response.has("needRetry") && !response.isNull("needRetry") && !response.optBoolean("needRetry")
                 if (noRetry) {
+                    Status.setFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_NO_RETRY)
                     Log.youthPrivilege("青春体验金暂不可领[$retryMessage] code=${response.optString("resultCode")}")
                 } else {
-                    Log.error(TAG, "青春体验金领取失败，$retryMessage code=${response.optString("resultCode")} needRetry=${response.opt("needRetry")} raw=$response")
+                    Log.error(
+                        TAG,
+                        "青春体验金领取失败，$retryMessage code=${response.optString("resultCode")} needRetry=${response.opt("needRetry")} raw=${response.toString().take(MAX_LOG_JSON_LENGTH)}",
+                    )
                 }
             }
             val afterDaily = queryAwards(month = false)
@@ -644,6 +872,7 @@ class YouthPrivilege : ModelTask() {
                 store.put("youthTrialPrizePending", pending)
                 Log.youthPrivilege("青春体验金绑定订单尚未全部确认#${unresolvedIds.joinToString()}")
             }
+            MetricStore.put(MetricStore.Keys.YOUTH_TRIAL_PRIZE_ORDERS, confirmedDaily.size.toLong())
             if (confirmedDaily.isNotEmpty()) {
                 // [LOCAL FEATURE] 触发后确认到账，写当日标记，当天不再重复查询。
                 DailyActionGuard.markHandled(StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE)
@@ -651,12 +880,22 @@ class YouthPrivilege : ModelTask() {
             } else {
                 Log.youthPrivilege("青春体验金当日到账未确认，月奖励不代替日奖励，保留后续查询")
             }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw t
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "青春体验金处理异常", t)
+            if (!ApplicationHookConstants.isOffline()) TaskExecutionReport.current()?.recordException()
         }
     }
 
     private inner class MonthlyPrivilegeAdapter : TaskFlowAdapter {
+        private var lastTotal: Int? = null
+        private var lastAvailable: Int? = null
+        private var lastReceived: Int? = null
+
         override val moduleName: String = getName()
         override val flowName: String = "青春每月理财福利"
         override fun query(): JSONObject = JSONObject(YouthPrivilegeRpcCall.queryYouth100())
@@ -681,7 +920,20 @@ class YouthPrivilege : ModelTask() {
                     }
                 }
             }
+            lastTotal = items.size
+            lastAvailable = items.count { it.status == "AVAILABLE" && it.actionType == "CLAIM" }
+            lastReceived = items.count { it.status == STATUS_RECEIVED }
             return items
+        }
+        fun recordMetrics() {
+            val total = lastTotal ?: return
+            MetricStore.putAll(
+                linkedMapOf(
+                    MetricStore.Keys.YOUTH_MONTHLY_TOTAL to total.toLong(),
+                    MetricStore.Keys.YOUTH_MONTHLY_AVAILABLE to (lastAvailable ?: 0).toLong(),
+                    MetricStore.Keys.YOUTH_MONTHLY_RECEIVED to (lastReceived ?: 0).toLong(),
+                ),
+            )
         }
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase = when {
             item.status == "COOLDOWN" || item.status == STATUS_RECEIVED -> TaskFlowPhase.TERMINAL
@@ -691,10 +943,29 @@ class YouthPrivilege : ModelTask() {
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
             val response = JSONObject(YouthPrivilegeRpcCall.receiveMonthlyPrivilege(item.id, item.sceneCode))
             if (!isYouthSuccess(response)) return TaskFlowActionResult.failure(
-                TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW, code = response.optString("resultCode"),
-                message = response.optString("resultMessage"), rpc = "youth100.privilege.receive", raw = response.toString(),
+                classifyYouthActionFailure(response), code = response.optString("resultCode"),
+                message = response.optString("resultMessage").ifBlank { response.optString("resultDesc") },
+                rpc = "youth100.privilege.receive", raw = response.toString(),
             )
             return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
+        }
+        override fun afterSuccess(item: TaskFlowItem, action: TaskFlowAction, result: TaskFlowActionResult) {
+            if (action == TaskFlowAction.RECEIVE) {
+                MetricStore.add(MetricStore.Keys.YOUTH_MONTHLY_CLAIMED_TODAY, 1L)
+            }
+        }
+        override fun afterFailure(
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            result: TaskFlowActionResult,
+            decision: TaskFlowDecision,
+        ) {
+            if (decision == TaskFlowDecision.MARK_HANDLED &&
+                result.failureType == TaskRpcFailureType.TERMINAL_DONE &&
+                item.id.isNotBlank()
+            ) {
+                TaskBlacklist.addToBlacklist(moduleName, item.id, item.title)
+            }
         }
         override fun logInfo(message: String) { Log.youthPrivilege(message) }
         override fun logError(message: String) { Log.error(TAG, message) }

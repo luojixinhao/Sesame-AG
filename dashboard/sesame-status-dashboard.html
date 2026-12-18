@@ -79,6 +79,21 @@
   .metrics .mg-item .v { font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .metrics .mg-item .u { color: var(--muted); font-size: 11px; margin-left: 2px; }
 
+  /* 今日已完成的一次性动作：一行一个功能，动作横向排开 */
+  .daily-actions {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 4px 14px; margin-bottom: 12px;
+  }
+  .daily-actions .da-row {
+    display: flex; gap: 14px; align-items: baseline;
+    padding: 7px 0; border-bottom: 1px solid rgba(42,47,58,.6);
+  }
+  .daily-actions .da-row:last-child { border-bottom: none; }
+  .daily-actions .da-head { flex: 0 0 84px; color: var(--muted); font-size: 11px; font-weight: 600; }
+  .daily-actions .da-items { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; min-width: 0; }
+  .daily-actions .da-item { color: var(--text); }
+  .daily-actions .da-empty { color: var(--muted); font-size: 12px; }
+
   /* 今日计划 / 日结报告：两张卡并排，字段压成一行，避免纵向长出半屏 */
   .plan-card {
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -428,26 +443,134 @@ const PLAN_KIND_LABELS = {
 const METRIC_GROUPS = [
   ["森林", [
     "forest.currentEnergy", "forest.todayObtained", "forest.todayRobbed",
-    "forest.energyRainToday", "forest.whackMoleToday", "forest.otherObtainedToday",
+    "forest.energyRainToday", "forest.whackMoleToday", "forest.leyuanEnergyToday",
+    "forest.otherObtainedToday",
     "forest.todayCollected", "forest.todayHelped", "forest.todayWatered",
   ]],
-  ["农场", [
-    "farm.fertilizerBalance", "farm.fertilizerGainedToday",
+  ["保护地巡护", [
+    "patrol.certTotal", "patrol.certToday", "patrol.mapCompleted", "patrol.mapTotal",
+    "patrol.energyTotal", "patrol.energyToday", "patrol.diceToday",
+    "patrol.animalEnergyToday", "patrol.animalPieceToday",
+    "patrol.legacyLeftChance", "patrol.legacyLeftStep",
+  ]],
+  ["保护地", [
+    "reserve.appliedToday", "reserve.goldenToday", "reserve.vitalityToday",
+  ]],
+  ["合种", [
+    "cooperate.plantsTotal", "cooperate.normalWateredToday", "cooperate.beckonToday",
+    "cooperate.loveToday", "cooperate.loveTarget",
+    "cooperate.teamToday", "cooperate.teamTarget", "cooperate.teamTotal", "cooperate.teamTotalLimit",
+  ]],
+  ["生态保护", [
+    "ecoProtection.ancientTreeToday", "ecoProtection.ancientTreeEnergyToday",
+    "ecoProtection.marathonCertToday", "ecoProtection.marathonEnergyToday",
+  ]],
+  ["芭芭农场", [
+    "farm.treeLevel", "farm.fertilizerBalance", "farm.fertilizerGainedToday",
     "farm.manureSpreadToday", "farm.manureSpreadTodayYeb",
+    "farm.grownUpTimes", "farm.unexchangedTimes",
+    "farm.chouchouleDrawToday", "farm.assistToday",
   ]],
-  ["庄园家庭", ["farm.familyTotalIntimate", "farm.familyTodayIntimate"]],
-  ["会员", ["member.point", "member.pointToday", "member.merchantPoint", "member.merchantPointToday"]],
+  ["蚂蚁庄园", [
+    "antFarm.feedStock", "antFarm.feedStockLimit", "antFarm.eggBalance",
+    "antFarm.donationToday", "antFarm.ornamentCoin",
+    "antFarm.toolAccelerate", "antFarm.toolBigEater", "antFarm.toolNewEgg",
+    "antFarm.toolFence", "antFarm.toolDoll",
+    "antFarm.feedToday", "antFarm.eggHarvestedToday", "antFarm.sendBackToday",
+    "antFarm.rewardFriendToday", "antFarm.visitToday", "antFarm.feedFriendToday",
+    "antFarm.gameFeedToday", "antFarm.chouchouleDrawToday", "antFarm.leyuanCoinToday",
+    "antFarm.familyMealToday", "antFarm.specialFoodToday", "antFarm.bigEaterToday",
+    "antFarm.loveChickenValue", "antFarm.loveChickenRank", "antFarm.loveChickenDonatedToday",
+    "farm.familyTotalIntimate", "farm.familyTodayIntimate",
+  ]],
+  ["会员", [
+    "member.point", "member.pointToday", "member.merchantPoint", "member.merchantPointToday",
+    "member.signInDays", "member.signInPointToday", "member.beanBalance",
+    "member.yebGoldBalance", "member.yebGoldThreshold", "member.yebVoucherCount",
+    "member.goldTicketBalance", "member.goldTicketPending", "member.goldTicketMinExchange",
+    "member.insuredGoldToday", "member.gameCoinTotal",
+  ]],
+  ["账单拼贴世界", [
+    "member.billCoin", "member.billDailyCoin", "member.billPendingBlocks",
+    "member.billStickerCount", "member.billProsperityLevel", "member.billProsperityProgress",
+    "member.billWarehouseBlocks",
+  ]],
+  ["账单贴纸", [
+    "member.stickerTotal", "member.stickerUpgradable", "member.stickerDrawChances",
+  ]],
   ["芝麻信用", [
-    "sesame.grain", "sesame.alchemyGoldToday", "sesame.alchemyGoldBalance",
-    "sesame.alchemyFinishCount", "sesame.alchemyFreeNum", "sesame.alchemyAvailableNum",
-    "sesame.alchemyCost",
+    "sesame.grain", "sesame.collectedToday", "sesame.collectItemsToday",
+    "sesame.taskJoinedToday", "sesame.taskCompletedToday", "sesame.taskSkippedToday",
+    "sesame.exchangeToday", "sesame.achievementsClaimedToday",
   ]],
-  ["绿色经营", ["greenFinance.greenLeafCount", "greenFinance.collectedToday", "greenFinance.stolenToday"]],
-  ["金豆", ["goldenBean.balance"]],
-  ["网商银行", ["mybank.welfarePoint"]],
-  ["运动", ["sports.todaySteps", "sports.donatedSteps"]],
-  ["新村", ["stall.coin", "stall.manure"]],
-  ["神奇海洋", ["ocean.certTotal", "ocean.cleanToday"]],
+  ["芝麻树", [
+    "sesame.treePurification", "sesame.treeLevel", "sesame.treeTopLevel",
+    "sesame.treeRemainClicks", "sesame.treeCleanedToday",
+  ]],
+  ["芝麻炼金", [
+    "sesame.alchemyLevel", "sesame.alchemyProgress", "sesame.alchemyRemainingProgress",
+    "sesame.alchemyGoldToday", "sesame.alchemyGoldBalance", "sesame.alchemyFinishCount",
+    "sesame.alchemyFreeNum", "sesame.alchemyAvailableNum", "sesame.alchemyDailyCap",
+    "sesame.alchemyCost", "sesame.alchemyStamina", "sesame.alchemyWithdrawCount",
+  ]],
+  ["绿色经营", [
+    "greenFinance.pointBalance", "greenFinance.greenLeafCount",
+    "greenFinance.collectedToday", "greenFinance.stolenToday",
+  ]],
+  ["金豆夺宝", [
+    "goldenBean.balance", "goldenBean.fortuneBeanToday", "goldenBean.sesameExchangeToday",
+    "goldenBean.manureExchangeToday", "goldenBean.mallExchangeToday",
+    "goldenBean.taskRewardToday", "goldenBean.taskDoneToday",
+    "goldenBean.leyuanDrawToday", "goldenBean.minerGrabToday",
+    "goldenBean.minerChanceTaskToday", "goldenBean.floatingCollectToday",
+  ]],
+  ["网商银行", [
+    "mybank.welfarePoint", "mybank.signRewardToday",
+    "mybank.taskTotal", "mybank.taskDone", "mybank.taskPending",
+  ]],
+  ["运动", [
+    "sports.todaySteps", "sports.stepTarget", "sports.donatedSteps",
+    "sports.energyBalance", "sports.energyGainedToday",
+    "sports.neverlandBuildToday", "sports.neverlandSignDays", "sports.quizGreenEnergyToday",
+    "sports.charityHours", "sports.loveBean", "sports.donateCountToday", "sports.threeHoursStepsToday",
+    "sports.coinCollectedToday", "sports.taskRewardToday", "sports.exchangeToday",
+    "sports.clubEnergyBalance", "sports.trainFriendToday", "sports.robFriendToday",
+  ]],
+  ["青春特权", [
+    "youth.checkInDone", "youth.forestPropsClaimed",
+    "youth.taskTotal", "youth.taskDone", "youth.taskPending",
+    "youth.trialPrizeOrders", "youth.monthlyTotal", "youth.monthlyAvailable",
+    "youth.monthlyReceived", "youth.monthlyClaimedToday",
+    "youth.beanBalance", "youth.multiDrawCost", "youth.multiDrawAvailable",
+    "youth.multiDrawCountToday",
+  ]],
+  ["新村", [
+    "stall.coin", "stall.coinToday", "stall.manure", "stall.manureCollectedToday",
+    "stall.throwManureToday", "stall.ticketToday", "stall.assistToday",
+    "stall.taskRewardToday", "stall.donateToday",
+  ]],
+  ["神奇海洋", [
+    "ocean.certTotal", "ocean.cleanToday",
+    "ocean.universalPiece", "ocean.duplicatePiece",
+    "ocean.fishUnlocked", "ocean.fishTotal",
+    "ocean.aiFishTouchToday", "ocean.aiFishEnergyToday",
+  ]],
+  ["神奇物种", [
+    "dodo.collectToday", "dodo.collectToFriendToday", "dodo.taskRewardToday",
+    "dodo.scratchToday", "dodo.scratchEnergyToday", "dodo.propUsedToday",
+    "dodo.medalToday", "dodo.giftToday", "dodo.exchangeToday",
+  ]],
+  ["AI答题", [
+    "ai.enabled", "ai.cacheEntries", "ai.questionsToday", "ai.cacheHitsToday",
+    "ai.answersToday", "ai.fallbacksToday", "ai.errorsToday",
+  ]],
+  ["手动调度任务", [
+    "manual.runsToday", "manual.successToday", "manual.failToday",
+    "manual.forestWhackMoleToday", "manual.forestEnergyRainToday",
+    "manual.farmSendBackAnimalToday", "manual.farmGameLogicToday",
+    "manual.farmChouChouLeToday", "manual.farmSpecialFoodToday",
+    "manual.farmUseToolToday",
+  ]],
 ];
 
 const METRIC_LABELS = {
@@ -456,39 +579,230 @@ const METRIC_LABELS = {
   "forest.currentEnergy": ["当前能量", "g"],
   "forest.energyRainToday": ["能量雨获得", "g"],
   "forest.whackMoleToday": ["打地鼠获得", "g"],
+  "forest.leyuanEnergyToday": ["乐园获得", "g"],
   "forest.otherObtainedToday": ["其他来源", "g"],
   "forest.todayCollected":["今日收取", "g"],
   "forest.todayHelped":   ["今日帮助", "次"],
   "forest.todayWatered":  ["今日浇水", "g"],
+  "patrol.certTotal": ["保护证书", "份"],
+  "patrol.certToday": ["今日证书", "份"],
+  "patrol.mapCompleted": ["满星地图", "张"],
+  "patrol.mapTotal": ["地图总数", "张"],
+  "patrol.energyTotal": ["巡护能量", "g"],
+  "patrol.energyToday": ["今日巡护能量", "g"],
+  "patrol.diceToday": ["今日掷骰", "次"],
+  "patrol.animalEnergyToday": ["今日动物能量", "g"],
+  "patrol.animalPieceToday": ["今日合成碎片", "次"],
+  "patrol.legacyLeftChance": ["旧版剩余次数", "次"],
+  "patrol.legacyLeftStep": ["旧版可兑步数", "步"],
+  "reserve.appliedToday": ["今日申请", "次"],
+  "reserve.goldenToday": ["今日金色证书", "份"],
+  "reserve.vitalityToday": ["今日活力值", ""],
+  "cooperate.plantsTotal": ["合种棵数", "棵"],
+  "cooperate.normalWateredToday": ["普通合种今日浇水", "次"],
+  "cooperate.beckonToday": ["今日召唤", "次"],
+  "cooperate.loveToday": ["真爱今日已浇", "g"],
+  "cooperate.loveTarget": ["真爱目标", "g"],
+  "cooperate.teamToday": ["组队今日已浇", "g"],
+  "cooperate.teamTarget": ["组队目标", "g"],
+  "cooperate.teamTotal": ["组队累计已浇", "g"],
+  "cooperate.teamTotalLimit": ["组队累计上限", "g"],
+  "ecoProtection.ancientTreeToday": ["今日古树", "棵"],
+  "ecoProtection.ancientTreeEnergyToday": ["古树能量", "g"],
+  "ecoProtection.marathonCertToday": ["今日马拉松证书", "份"],
+  "ecoProtection.marathonEnergyToday": ["马拉松能量", "g"],
+  "farm.treeLevel": ["果树等级", "级"],
   "farm.fertilizerBalance": ["肥料余额", ""],
   "farm.fertilizerGainedToday": ["今日获得", ""],
-  "farm.manureSpreadToday": ["今日施肥", "次"],
-  "farm.manureSpreadTodayYeb": ["摇钱树施肥", "次"],
+  "farm.manureSpreadToday": ["今日果树施肥", "次"],
+  "farm.manureSpreadTodayYeb": ["今日摇钱树施肥", "次"],
+  "farm.grownUpTimes": ["累计种成", "次"],
+  "farm.unexchangedTimes": ["待兑换水果", "次"],
+  "farm.chouchouleDrawToday": ["今日抽抽乐", "抽"],
+  "farm.assistToday": ["今日助力", "次"],
   "farm.familyTodayIntimate": ["今日亲密度", ""],
   "farm.familyTotalIntimate": ["总亲密度", ""],
+  "antFarm.feedStock": ["饲料库存", "g"],
+  "antFarm.feedStockLimit": ["饲料上限", "g"],
+  "antFarm.eggBalance": ["可收爱心蛋", "颗"],
+  "antFarm.donationToday": ["今日捐蛋", "颗"],
+  "antFarm.ornamentCoin": ["装扮币", ""],
+  "antFarm.toolAccelerate": ["加速卡", "张"],
+  "antFarm.toolBigEater": ["加饭卡", "张"],
+  "antFarm.toolNewEgg": ["新蛋卡", "张"],
+  "antFarm.toolFence": ["篱笆卡", "张"],
+  "antFarm.toolDoll": ["公仔补签卡", "张"],
+  "antFarm.feedToday": ["今日投喂", "次"],
+  "antFarm.eggHarvestedToday": ["今日收蛋", "颗"],
+  "antFarm.sendBackToday": ["今日赶鸡", "次"],
+  "antFarm.rewardFriendToday": ["今日打赏", "颗"],
+  "antFarm.visitToday": ["今日送麦", "次"],
+  "antFarm.feedFriendToday": ["今日帮喂", "次"],
+  "antFarm.gameFeedToday": ["游戏饲料", "g"],
+  "antFarm.chouchouleDrawToday": ["今日抽抽乐", "抽"],
+  "antFarm.leyuanCoinToday": ["今日乐园币", ""],
+  "antFarm.familyMealToday": ["今日请客", "次"],
+  "antFarm.specialFoodToday": ["今日特殊食品", "个"],
+  "antFarm.bigEaterToday": ["今日加饭卡", "张"],
+  "antFarm.loveChickenValue": ["爱心鸡结号爱心值", ""],
+  "antFarm.loveChickenRank": ["爱心鸡结号排名", ""],
+  "antFarm.loveChickenDonatedToday": ["爱心鸡结号今日捐蛋", "颗"],
   "member.point": ["会员积分", ""],
   "member.pointToday": ["积分今日新增", ""],
   "member.merchantPoint": ["商家积分", ""],
   "member.merchantPointToday": ["商家今日新增", ""],
+  "member.signInDays": ["会员签到天数", "天"],
+  "member.signInPointToday": ["今日签到积分", ""],
+  "member.beanBalance": ["安心豆", ""],
+  "member.yebGoldBalance": ["体验金余额", "元"],
+  "member.yebGoldThreshold": ["兑换门槛", "元"],
+  "member.yebVoucherCount": ["待用体验金券", "张"],
+  "member.goldTicketBalance": ["黄金票", "份"],
+  "member.goldTicketPending": ["黄金票待收", "份"],
+  "member.goldTicketMinExchange": ["提取门槛", "份"],
+  "member.insuredGoldToday": ["今日保障金", "元"],
+  "member.gameCoinTotal": ["玩乐豆累计", ""],
+  "member.billCoin": ["贴贴币", ""],
+  "member.billDailyCoin": ["今日待领贴贴币", ""],
+  "member.billPendingBlocks": ["待放贴纸", "张"],
+  "member.billStickerCount": ["画布贴纸", "张"],
+  "member.billProsperityLevel": ["繁荣度等级", "级"],
+  "member.billProsperityProgress": ["繁荣度进度", ""],
+  "member.billWarehouseBlocks": ["仓库贴纸", "张"],
+  "member.stickerTotal": ["本月贴纸", "张"],
+  "member.stickerUpgradable": ["可升级贴纸", "张"],
+  "member.stickerDrawChances": ["抽奖机会", "次"],
   "sesame.grain": ["芝麻粒", ""],
+  "sesame.collectedToday": ["今日领取芝麻粒", "粒"],
+  "sesame.collectItemsToday": ["今日领取项", "项"],
+  "sesame.taskJoinedToday": ["今日领取任务", "次"],
+  "sesame.taskCompletedToday": ["今日任务动作", "次"],
+  "sesame.taskSkippedToday": ["今日跳过任务", "项"],
+  "sesame.exchangeToday": ["今日芝麻粒兑换", "次"],
+  "sesame.achievementsClaimedToday": ["今日成就领取", "次"],
+  "sesame.treePurification": ["净化值", "g"],
+  "sesame.treeLevel": ["芝麻树等级", "级"],
+  "sesame.treeTopLevel": ["最高等级", "级"],
+  "sesame.treeRemainClicks": ["剩余净化次数", "次"],
+  "sesame.treeCleanedToday": ["今日净化", "次"],
+  "sesame.alchemyLevel": ["炼金等级", "级"],
+  "sesame.alchemyProgress": ["升级进度", "%"],
+  "sesame.alchemyRemainingProgress": ["升级剩余", "%"],
   "sesame.alchemyGoldToday": ["今日炼金产出", "金"],
   "sesame.alchemyGoldBalance": ["炼金金余额", "金"],
   "sesame.alchemyFinishCount": ["炼金完成", "次"],
   "sesame.alchemyFreeNum": ["免费剩余", "次"],
   "sesame.alchemyAvailableNum": ["可用次数", "次"],
-  "sesame.alchemyCost": ["炼金消耗", "粒"],
+  "sesame.alchemyDailyCap": ["每日上限", "次"],
+  "sesame.alchemyCost": ["单次消耗", "粒"],
+  "sesame.alchemyStamina": ["当前精力", ""],
+  "sesame.alchemyWithdrawCount": ["提现次数", "次"],
+  "greenFinance.pointBalance": ["经营金币", "金币"],
   "greenFinance.greenLeafCount": ["可收绿叶", ""],
   "greenFinance.collectedToday": ["今日自收", "金币"],
   "greenFinance.stolenToday": ["今日好友", "金币"],
   "goldenBean.balance": ["金豆", ""],
+  "goldenBean.fortuneBeanToday": ["今日求签金豆", "金豆"],
+  "goldenBean.sesameExchangeToday": ["今日芝麻粒换豆", "金豆"],
+  "goldenBean.manureExchangeToday": ["今日肥料换豆", ""],
+  "goldenBean.mallExchangeToday": ["今日商城兑换", "次"],
+  "goldenBean.taskRewardToday": ["今日任务领奖", "次"],
+  "goldenBean.taskDoneToday": ["今日任务完成", "次"],
+  "goldenBean.leyuanDrawToday": ["今日乐园抽奖", "次"],
+  "goldenBean.minerGrabToday": ["今日矿工抓取", "次"],
+  "goldenBean.minerChanceTaskToday": ["今日矿工补次", "次"],
+  "goldenBean.floatingCollectToday": ["今日浮动金豆", "次"],
   "mybank.welfarePoint": ["福利金", ""],
+  "mybank.signRewardToday": ["今日签到", "福利金"],
+  "mybank.taskTotal": ["今日任务总数", "个"],
+  "mybank.taskDone": ["今日任务完成", "个"],
+  "mybank.taskPending": ["今日任务待处理", "个"],
   "sports.todaySteps": ["今日步数", "步"],
+  "sports.stepTarget": ["目标步数", "步"],
   "sports.donatedSteps": ["已捐步数", "步"],
+  "sports.energyBalance": ["健康岛能量", ""],
+  "sports.energyGainedToday": ["今日得能量", ""],
+  "sports.neverlandBuildToday": ["今日建造", "次"],
+  "sports.neverlandSignDays": ["健康岛连续签到", "天"],
+  "sports.quizGreenEnergyToday": ["问答绿色能量", "g"],
+  "sports.charityHours": ["公益时", "小时"],
+  "sports.loveBean": ["爱能待领取", ""],
+  "sports.donateCountToday": ["今日捐赠", "次"],
+  "sports.threeHoursStepsToday": ["3小时捐步", "步"],
+  "sports.coinCollectedToday": ["今日收金币", ""],
+  "sports.taskRewardToday": ["运动任务领奖", "次"],
+  "sports.exchangeToday": ["今日兑换", "次"],
+  "sports.clubEnergyBalance": ["抢好友能量", ""],
+  "sports.trainFriendToday": ["今日训练好友", "次"],
+  "sports.robFriendToday": ["今日抢好友", "次"],
+  "youth.checkInDone": ["今日签到", ""],
+  "youth.forestPropsClaimed": ["今日森林道具", "份"],
+  "youth.taskTotal": ["今日任务总数", "个"],
+  "youth.taskDone": ["今日任务完成", "个"],
+  "youth.taskPending": ["今日任务待处理", "个"],
+  "youth.trialPrizeOrders": ["今日体验金订单", "笔"],
+  "youth.monthlyTotal": ["理财权益总数", "项"],
+  "youth.monthlyAvailable": ["可领理财权益", "项"],
+  "youth.monthlyReceived": ["已领理财权益", "项"],
+  "youth.monthlyClaimedToday": ["今日领取理财权益", "次"],
+  "youth.beanBalance": ["青春豆余额", ""],
+  "youth.multiDrawCost": ["十连抽成本", "豆"],
+  "youth.multiDrawAvailable": ["十连抽可抽", "次"],
+  "youth.multiDrawCountToday": ["今日十连抽", "次"],
   "stall.coin": ["新村金币", ""],
+  "stall.coinToday": ["今日收金币", "金币"],
   "stall.manure": ["新村肥料", ""],
+  "stall.manureCollectedToday": ["今日收肥料", "g"],
+  "stall.throwManureToday": ["今日丢肥料", "次"],
+  "stall.ticketToday": ["今日贴罚单", "张"],
+  "stall.assistToday": ["今日助力", "次"],
+  "stall.taskRewardToday": ["今日任务领奖", "次"],
+  "stall.donateToday": ["今日捐赠", "次"],
   "ocean.cleanToday": ["今日清理", "次"],
   "ocean.certTotal": ["海洋证书", ""],
+  "ocean.universalPiece": ["万能拼图", "张"],
+  "ocean.duplicatePiece": ["重复碎片", "张"],
+  "ocean.fishUnlocked": ["已解锁鱼类", "种"],
+  "ocean.fishTotal": ["鱼类总数", "种"],
+  "ocean.aiFishTouchToday": ["今日摸鱼", "次"],
+  "ocean.aiFishEnergyToday": ["摸鱼今日能量", "g"],
+  "dodo.collectToday": ["今日抽卡", "张"],
+  "dodo.collectToFriendToday": ["今日帮抽卡", "次"],
+  "dodo.taskRewardToday": ["今日领奖", "个"],
+  "dodo.scratchToday": ["今日刮卡", "张"],
+  "dodo.scratchEnergyToday": ["刮卡能量", "g"],
+  "dodo.propUsedToday": ["今日道具", "个"],
+  "dodo.medalToday": ["今日勋章", "个"],
+  "dodo.giftToday": ["今日送卡", "张"],
+  "dodo.exchangeToday": ["今日换卡", "次"],
+  "ai.enabled": ["配置已启用", ""],
+  "ai.cacheEntries": ["正确缓存条目", "条"],
+  "ai.questionsToday": ["今日题目", "题"],
+  "ai.cacheHitsToday": ["缓存命中", "次"],
+  "ai.answersToday": ["AI回答", "次"],
+  "ai.fallbacksToday": ["兜底回答", "次"],
+  "ai.errorsToday": ["AI异常", "次"],
+  "manual.runsToday": ["今日执行", "次"],
+  "manual.successToday": ["今日成功", "次"],
+  "manual.failToday": ["今日失败", "次"],
+  "manual.forestWhackMoleToday": ["今日打地鼠", "次"],
+  "manual.forestEnergyRainToday": ["今日能量雨", "次"],
+  "manual.farmSendBackAnimalToday": ["今日遣返小鸡", "次"],
+  "manual.farmGameLogicToday": ["今日游戏改分", "次"],
+  "manual.farmChouChouLeToday": ["今日抽抽乐", "次"],
+  "manual.farmSpecialFoodToday": ["今日特殊美食", "次"],
+  "manual.farmUseToolToday": ["今日庄园道具", "次"],
 };
+
+/** 百分比/小时类指标按 100 倍整数落盘（如 92.11 → 9211、3.5 小时 → 350），展示时还原为两位小数。 */
+const METRIC_SCALED_100 = new Set([
+  "sesame.alchemyProgress",
+  "sesame.alchemyRemainingProgress",
+  "sports.charityHours",
+  "member.yebGoldBalance",
+  "member.yebGoldThreshold",
+  "member.insuredGoldToday",
+]);
 
 /**
  * 多设备状态。
@@ -602,7 +916,8 @@ function hasRun(item) {
  * - 没有任何执行计数 → `未执行`（灰虚线，表示本轮还没轮到它）；
  * - 有执行计数且仍是 PENDING → 保留 `未完成`（本轮正在跑或中断）。
  */
-function stateBadge(state, runData) {
+function stateBadge(state, runData, enabled) {
+  if (enabled === false) return `<span class="badge 未启用">未启用</span>`;
   if (state === "未完成" && !runData) return `<span class="badge 未执行">未执行</span>`;
   return badge(state);
 }
@@ -648,9 +963,12 @@ function withLegacyMetrics(core, legacy) {
 function normalize(data) {
   // 新版：data.lxself.{majors,metrics,risk,hasRunData}
   // 旧版：无 lxself，只有 taskStats/riskSuspended
+  const dailyActions = Array.isArray(data.dailyActions) ? data.dailyActions : [];
   const core = data.lxself || null;
-  if (core && Array.isArray(core.majors)) return withLegacyMetrics(core, data.metrics);
-  return legacyToCore(data);
+  if (core && Array.isArray(core.majors)) {
+    return withLegacyMetrics({ ...core, dailyActions }, data.metrics);
+  }
+  return { ...legacyToCore(data), dailyActions };
 }
 
 function legacyToCore(data) {
@@ -713,12 +1031,78 @@ function metricRow(title, items) {
   </div>`;
 }
 
+function metricValueText(key, value) {
+  if (!METRIC_SCALED_100.has(key)) return value;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return value;
+  return (n / 100).toFixed(2).replace(/\.?0+$/, "");
+}
+
 function metricItem(key, value) {
   const [label, unit] = METRIC_LABELS[key] || [key, ""];
   return `<span class="mg-item">
     <span class="k">${esc(label)}</span>
-    <span class="v">${esc(value)}${unit ? `<span class="u">${esc(unit)}</span>` : ""}</span>
+    <span class="v">${esc(metricValueText(key, value))}${unit ? `<span class="u">${esc(unit)}</span>` : ""}</span>
   </span>`;
+}
+
+/**
+ * 今日已完成的一次性动作（来自状态文件顶层 `dailyActions`）。
+ *
+ * 这是“任务是否真正完成”的直接证据：由业务层的服务端完成标记映射而来，
+ * 与 item 表里的“完成”不同，未启用项不会出现在这里。
+ */
+const DAILY_ACTION_MODULE_ORDER = [
+  "蚂蚁庄园", "芭芭农场", "蚂蚁森林", "保护地巡护", "运动", "青春特权", "会员",
+  "网商银行", "芝麻信用", "新村", "金豆夺宝", "神奇物种", "生态保护",
+  "合种", "绿色经营",
+];
+
+function dailyActionText(item) {
+  const action = String(item && item.action || "").trim();
+  const detail = String(item && item.detail || "").trim();
+  if (!detail) return action;
+  // 内部 id / 时间戳后缀不展示，避免把不能读的内容摆到面板上。
+  if (detail.includes("::") || /^\d{6,}$/.test(detail)) return action;
+  return `${action}（${detail}）`;
+}
+
+function renderDailyActions(actions) {
+  const list = Array.isArray(actions) ? actions.filter(a => a && (a.action || a.module)) : [];
+  if (!list.length) return "";
+
+  const grouped = new Map();
+  list.forEach(a => {
+    const module = String(a.module || "其他").trim() || "其他";
+    if (!grouped.has(module)) grouped.set(module, []);
+    const text = dailyActionText(a);
+    if (!text) return;
+    const bucket = grouped.get(module);
+    if (!bucket.includes(text)) bucket.push(text);
+  });
+
+  const modules = Array.from(grouped.keys()).sort((a, b) => {
+    const ia = DAILY_ACTION_MODULE_ORDER.indexOf(a);
+    const ib = DAILY_ACTION_MODULE_ORDER.indexOf(b);
+    if (ia !== ib) return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+    return a.localeCompare(b);
+  });
+
+  const rows = modules.map(module => {
+    const items = grouped.get(module) || [];
+    return `<div class="da-row">
+      <div class="da-head">${esc(module)}</div>
+      <div class="da-items">${items.map(text => `<span class="da-item">${esc(text)}</span>`).join("")}</div>
+    </div>`;
+  }).join("");
+
+  return `<div class="daily-actions">
+    <div class="da-row">
+      <div class="da-head">今日已完成</div>
+      <div class="da-items"><span class="da-empty">共 ${list.length} 个服务端已确认的一次性动作</span></div>
+    </div>
+    ${rows}
+  </div>`;
 }
 
 function renderAlerts(risk) {
@@ -903,7 +1287,10 @@ function renderMajor(major, deviceId, roundIndex, exactNames) {
   // SWITCH 与 BUSINESS 都参与统计，PARAM 只做参考展示。
   const statItems = items.filter(i => i.kind === "SWITCH" || i.kind === "BUSINESS");
   const paramItems = items.filter(i => i.kind !== "SWITCH" && i.kind !== "BUSINESS");
-  const untouched = statItems.filter(i => !hasRun(i) && i.state === "未完成").length;
+  // 只统计真正启用的项：未启用项不该被读成“还没执行”。
+  const enabledStatItems = statItems.filter(i => i.enabled !== false);
+  const untouched = enabledStatItems.filter(i => !hasRun(i) && i.state === "未完成").length;
+  const disabledCount = statItems.length - enabledStatItems.length;
 
   const head = `<div class="major-head" data-major="${esc(major.code)}" data-scope="${esc(scope)}">
     <span class="caret">▶</span>
@@ -911,9 +1298,10 @@ function renderMajor(major, deviceId, roundIndex, exactNames) {
       <span class="major-name">${esc(major.name || major.code)}</span>
       <span class="major-code">${esc(major.code)}</span>
       <span class="tier ${tierClass(major.tier)}">${esc(major.tier || "")}</span>
-      ${stateBadge(major.state, hasRun(major))}
+      ${stateBadge(major.state, hasRun(major), major.enabled)}
       ${renderRoundChip(major, roundIndex, exactNames)}
-      ${untouched ? `<span class="chip">未执行 ${untouched}/${statItems.length}</span>` : ""}
+      ${untouched ? `<span class="chip">未执行 ${untouched}/${enabledStatItems.length}</span>` : ""}
+      ${disabledCount ? `<span class="chip">启用 ${enabledStatItems.length}/${statItems.length}</span>` : ""}
     </div>
     <div class="major-stats" title="近期 = 今日 + 前一天最后 (12 - 当前小时) 小时；00:00 含前 12 小时，12:00 后只剩今日。近3天失败 = 今日 + 昨天 + 前天。">
       近期 ${esc(major.recentRunCount ?? 0)} ｜ 近期风控 ${esc(major.recentRiskCount ?? 0)}
@@ -968,7 +1356,7 @@ function renderItemRow(item) {
       <div>${esc(item.name)}</div>
       <div class="mono">${esc(item.key)}</div>
     </td>
-    <td>${stateBadge(item.state, hasRun(item))}${badgeExtra}</td>
+    <td>${stateBadge(item.state, hasRun(item), item.enabled)}${badgeExtra}</td>
     <td class="num mono">${esc((item.today && item.today.runCount) || 0)}</td>
     <td class="num mono" title="今日 + 前一天最后 (12 - 当前小时) 小时">${esc(item.recentRunCount ?? 0)}</td>
     <td class="num mono" title="今日 + 昨天 + 前天；lifetime 累计失败 ${esc(item.failCount || 0)}">${esc(item.recentFailCount ?? 0)}</td>
@@ -1379,6 +1767,7 @@ function renderDeviceBody(core, deviceId, data) {
   return [
     notice,
     topRow,
+    renderDailyActions(core.dailyActions),
     runRow,
     planRow,
     renderAlerts(core.risk),

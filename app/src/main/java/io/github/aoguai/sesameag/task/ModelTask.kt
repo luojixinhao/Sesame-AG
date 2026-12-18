@@ -494,9 +494,9 @@ abstract class ModelTask : Model() {
      * 启动一次手动任务。
      *
      * 手动入口跳过自动任务的启用状态和调度检查，但仍复用任务 Job、互斥、运行状态和停止流程。
-     * @return 新启动的 Job；如果任务已经运行或正在等待启动则返回 null
+     * @return 新启动的任务 Deferred；如果任务已经运行或正在等待启动则返回 null
      */
-    fun startManualTask(rounds: Int = 1): Job? {
+    fun startManualTask(rounds: Int = 1): Deferred<TaskExecutionOutcome>? {
         if (isRunning) {
             Log.record(TAG, "任务 ${getName()} 正在运行，跳过手动启动")
             return null
@@ -589,7 +589,26 @@ abstract class ModelTask : Model() {
                             modelKey, success, cost, runToken = itemRun.token,
                         )
                         runCatching {
-                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(itemRun, success, cost)
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.end(
+                                itemRun, success, cost, report.itemOutcomes(),
+                            )
+                        }
+                    }
+                    fun recordDeferred() {
+                        if (!trackable || outcomeRecorded) return
+                        val cost = System.currentTimeMillis() - executedAtMs
+                        if (aborted) {
+                            recordOutcome(success = false)
+                            return
+                        }
+                        outcomeRecorded = true
+                        io.github.aoguai.sesameag.core.state.ItemStateStore.onRunPending(
+                            modelKey, cost, runToken = itemRun.token,
+                        )
+                        runCatching {
+                            io.github.aoguai.sesameag.core.guard.ItemRecorder.defer(
+                                itemRun, cost, report.itemOutcomes(),
+                            )
                         }
                     }
                     val modelRunToken = itemRun.token
@@ -634,13 +653,20 @@ abstract class ModelTask : Model() {
                         updateRunningNextExec(-1)
                         io.github.aoguai.sesameag.core.guard.ItemContext.clear()
                     }
-                    // [LOCAL FEATURE] 业务层普遍自行 catch 后 recordException() 而不抛出，
-                    // 所以这里必须按 report 的真实结果收尾，否则本轮小项会一直停在 PENDING。
-                    recordOutcome(success = !report.hasException)
+                    // [LOCAL FEATURE] 按 report 的完整结果收尾：TaskFlowEngine 的业务失败只计入
+                    // failureCount，不置 hasException；只看 hasException 会把失败轮次误标成完成。
+                    // 延期轮次保留 PENDING，不能提前标 DONE，也不能按失败计。
+                    val finalOutcome = report.outcome()
+                    if (finalOutcome == TaskExecutionOutcome.CANCELLED) aborted = true
+                    when (finalOutcome) {
+                        TaskExecutionOutcome.SUCCESS -> recordOutcome(success = true)
+                        TaskExecutionOutcome.DEFERRED -> recordDeferred()
+                        else -> recordOutcome(success = false)
+                    }
                     // [LOCAL FEATURE] 写盘节流期间的最新状态在这里补齐（finally 里已 flush 过失败路径）。
                     runCatching { io.github.aoguai.sesameag.core.state.ItemStateStore.flushPending() }
                     if (report.hasException) onTaskRunFailure() else consecutiveFailures.set(0)
-                    report.outcome()
+                    finalOutcome
                 }
             }
             if (!taskState.compareAndSet(state, TaskState(scope, job, predecessors, report))) {

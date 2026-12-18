@@ -1,6 +1,10 @@
 package io.github.aoguai.sesameag.task.antCooperate
 
 
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.guard.ItemContext
+import io.github.aoguai.sesameag.core.guard.RiskGovernor
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.entity.CooperateEntity.Companion.getList
@@ -15,6 +19,8 @@ import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.withPortScope
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
@@ -47,6 +53,17 @@ class AntCooperate : ModelTask() {
      * @return 合种任务图标文件名
      */
     override fun getIcon(): String = "AntCooperate.png"
+
+    private val loveKey = ItemKey("AntCooperate", "loveCooperateWater")
+    private val teamKey = ItemKey("AntCooperate", "teamCooperateWaterNum")
+    private val waterKey = ItemKey("AntCooperate", "cooperateWater")
+    private val beckonKey = ItemKey("AntCooperate", "cooperateSendCooperateBeckon")
+
+    private fun reportItemOutcome(key: ItemKey, outcome: TaskExecutionOutcome) {
+        val report = TaskExecutionReport.current() ?: return
+        report.recordItemOutcome(key, outcome)
+        if (outcome == TaskExecutionOutcome.FAILED) report.recordException()
+    }
 
     private val cooperateWater =
         BooleanModelField("cooperateWater", "合种浇水 | 开启", false).withDesc(
@@ -109,35 +126,61 @@ class AntCooperate : ModelTask() {
      * 执行合种任务的主要逻辑
      */
     override suspend fun runSuspend() {
+        val waterConfigured = cooperateWater.value == true && !RiskGovernor.isHolding(waterKey)
+        val beckonConfigured =
+            cooperateSendCooperateBeckon.value == true && !RiskGovernor.isHolding(beckonKey)
+        val beforeEighteen = TimeUtil.isNowBeforeTimeStr("1800")
+        val beckonDone = DailyActionGuard.handledToday(StatusFlags.FLAG_ANTCOOPERATE_BECKON_DONE)
+        var enableCooperateWater = waterConfigured
+        val enableCooperateBeckon = beckonConfigured && !beckonDone && !beforeEighteen
+        var waterFailed = false
+        var waterDeferred = false
+        var beckonFailed = false
+        var beckonDeferred = beckonConfigured && !beckonDone && beforeEighteen
+        var cancelled = false
         try {
             Log.forest("执行开始-${getName() ?: ""}")
 
             // 1. 真爱合种
-            if (loveCooperateWater.value == true) {
-                loveCooperateWater()
+            if (loveCooperateWater.value == true && !RiskGovernor.isHolding(loveKey)) {
+                ItemContext.with(loveKey) {
+                    loveCooperateWater()
+                }
             }
 
             // 2. 组队合种
-            if ((teamCooperateWaterNum.value ?: 0) > 0) {
-                teamCooperateWater()
+            if ((teamCooperateWaterNum.value ?: 0) > 0 && !RiskGovernor.isHolding(teamKey)) {
+                ItemContext.with(teamKey) {
+                    teamCooperateWater()
+                }
             }
             // 3. 普通合种/召唤队友浇水
-            var enableCooperateWater = cooperateWater.value == true
-            val enableCooperateBeckon = cooperateSendCooperateBeckon.value == true
             if (enableCooperateWater || enableCooperateBeckon) {
-                val queryUserCooperatePlantList = JSONObject(AntCooperateRpcCall.queryUserCooperatePlantList())
-                if (ResChecker.checkRes(TAG, queryUserCooperatePlantList)) {
+                val listKey = if (enableCooperateWater) waterKey else beckonKey
+                val queryUserCooperatePlantList = ItemContext.with(listKey) {
+                    JSONObject(AntCooperateRpcCall.queryUserCooperatePlantList())
+                }
+                if (ItemContext.with(listKey) { ResChecker.checkRes(TAG, queryUserCooperatePlantList) }) {
                     // 1. 获取当前能量，设为 var，因为浇水后本地需要扣减，否则下一个合种会误判能量充足
                     var userCurrentEnergy = queryUserCooperatePlantList.getInt("userCurrentEnergy")
                     val cooperatePlants = queryUserCooperatePlantList.getJSONArray("cooperatePlants")
+                    MetricStore.put(MetricStore.Keys.COOPERATE_PLANTS_TOTAL, cooperatePlants.length().toLong())
                     Log.forest("获取合种列表成功: ${cooperatePlants.length()} 颗合种")
                     for (i in 0 until cooperatePlants.length()) {
                         var plant = cooperatePlants.getJSONObject(i)
                         val cooperationId = plant.getString("cooperationId")
                         // 补全缺失的合种名称信息
                         if (!plant.has("name")) {
-                            val detailResp = AntCooperateRpcCall.queryCooperatePlant(cooperationId)
-                            plant = JSONObject(detailResp).getJSONObject("cooperatePlant")
+                            val detailKey = if (enableCooperateWater) waterKey else beckonKey
+                            val detailJo = ItemContext.with(detailKey) {
+                                JSONObject(AntCooperateRpcCall.queryCooperatePlant(cooperationId))
+                            }
+                            if (!ItemContext.with(detailKey) { ResChecker.checkRes(TAG, detailJo) }) {
+                                if (enableCooperateWater) waterFailed = true
+                                if (enableCooperateBeckon) beckonFailed = true
+                                continue
+                            }
+                            plant = detailJo.getJSONObject("cooperatePlant")
                         }
 
                         val name = plant.getString("name")
@@ -145,7 +188,15 @@ class AntCooperate : ModelTask() {
 
                         // 2. 合种打招呼逻辑 (独立判断，不影响浇水主流程)
                         if (enableCooperateBeckon && UserMap.currentUid == admin) {
-                            cooperateSendCooperateBeckon(cooperationId, name)
+                            when (
+                                ItemContext.with(beckonKey) {
+                                    cooperateSendCooperateBeckon(cooperationId, name)
+                                }
+                            ) {
+                                TaskExecutionOutcome.FAILED -> beckonFailed = true
+                                TaskExecutionOutcome.DEFERRED -> beckonDeferred = true
+                                else -> Unit
+                            }
                         }
 
                         // 3. 记录合种信息到本地 Map
@@ -153,7 +204,7 @@ class AntCooperate : ModelTask() {
                             .getInstance(CooperateMap::class.java)
                             .add(cooperationId, name)
 
-                        if (!enableCooperateWater) {
+                        if (!enableCooperateWater || RiskGovernor.isHolding(waterKey)) {
                             continue
                         }
 
@@ -187,9 +238,12 @@ class AntCooperate : ModelTask() {
                             planToWater = waterDayLimit
                         } else {
                             Log.forest("载入配置 $name 限制总浇水[$configTotalLimit]g")
-                            val totalWatered = getTotalWatering(cooperationId) // 获取已累计浇水
+                            val totalWatered = ItemContext.with(waterKey) {
+                                getTotalWatering(cooperationId)
+                            }
 
                             if (totalWatered < 0) {
+                                waterFailed = true
                                 Log.forest("无法获取用户[${UserMap.currentUid}]的累计浇水数据，跳过 $name")
                                 continue
                             }
@@ -212,37 +266,79 @@ class AntCooperate : ModelTask() {
                         Log.forest("[$name] 结算: 计划 $planToWater, 剩余限额 $waterDayLimit, 背包 $userCurrentEnergy -> 实际: $actualWater")
 
                         if (actualWater <= 0) {
+                            if (userCurrentEnergy <= 0) {
+                                waterDeferred = true
+                            }
                             Log.forest("合种[$name]没有可执行的浇水额度")
                             continue
                         }
-                        try {
-                            val jo = JSONObject(AntCooperateRpcCall.cooperateWater(UserMap.currentUid, cooperationId, actualWater))
-                            if (jo.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
-                                enableCooperateWater = false
-                                Log.error(TAG, "合种浇水受限，停止本轮后续浇水")
-                            } else if (ResChecker.checkRes(TAG, jo)) {
-                                userCurrentEnergy -= actualWater
-                                Status.cooperateWaterToday(UserMap.currentUid, cooperationId)
-                                Log.forest("合种浇水🚿[$name]${jo.optString("barrageText")}")
-                            } else {
-                                Log.error(
-                                    TAG,
-                                    "module=合种 action=cooperateWater rpc=AntCooperateRpcCall.cooperateWater " +
-                                        "code=${jo.optString("resultCode")} msg=${jo.optString("resultDesc")} " +
-                                        "classification=UNKNOWN_NEEDS_REVIEW decision=LOG_ONLY plant=$name",
-                                )
+                        ItemContext.with(waterKey) {
+                            try {
+                                val jo = JSONObject(AntCooperateRpcCall.cooperateWater(UserMap.currentUid, cooperationId, actualWater))
+                                if (jo.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                                    ResChecker.checkRes(TAG, jo)
+                                    waterFailed = true
+                                    enableCooperateWater = false
+                                    Log.error(TAG, "合种浇水受限，停止本轮后续浇水")
+                                } else if (ResChecker.checkRes(TAG, jo)) {
+                                    userCurrentEnergy -= actualWater
+                                    Status.cooperateWaterToday(UserMap.currentUid, cooperationId)
+                                    MetricStore.add(MetricStore.Keys.COOPERATE_NORMAL_WATERED_TODAY, 1L)
+                                    Log.forest("合种浇水🚿[$name]${jo.optString("barrageText")}")
+                                } else {
+                                    waterFailed = true
+                                    Log.error(
+                                        TAG,
+                                        "module=合种 action=cooperateWater rpc=AntCooperateRpcCall.cooperateWater " +
+                                            "code=${jo.optString("resultCode")} msg=${jo.optString("resultDesc")} " +
+                                            "classification=UNKNOWN_NEEDS_REVIEW decision=LOG_ONLY plant=$name",
+                                    )
+                                }
+                            } catch (t: Throwable) {
+                                if (t is CancellationException || t is InterruptedException) throw t
+                                waterFailed = true
+                                Log.printStackTrace(TAG, "cooperateWater err:", t)
                             }
-                        } catch (t: Throwable) {
-                            if (t is CancellationException || t is InterruptedException) throw t
-                            Log.printStackTrace(TAG, "cooperateWater err:", t)
                         }
                     }
+                } else {
+                    if (enableCooperateWater) waterFailed = true
+                    if (enableCooperateBeckon) beckonFailed = true
                 }
             }
         } catch (t: Throwable) {
-            if (t is CancellationException || t is InterruptedException) throw t
+            if (t is CancellationException || t is InterruptedException) {
+                cancelled = true
+                throw t
+            }
+            if (waterConfigured) waterFailed = true
+            if (beckonConfigured && enableCooperateBeckon) beckonFailed = true
             Log.printStackTrace(TAG, t)
         } finally {
+            if (!cancelled) {
+                if (waterConfigured) {
+                    reportItemOutcome(
+                        waterKey,
+                        when {
+                            waterFailed -> TaskExecutionOutcome.FAILED
+                            waterDeferred -> TaskExecutionOutcome.DEFERRED
+                            else -> TaskExecutionOutcome.SUCCESS
+                        },
+                    )
+                }
+                if (beckonConfigured) {
+                    if (beckonFailed) {
+                        reportItemOutcome(beckonKey, TaskExecutionOutcome.FAILED)
+                    } else if (beckonDeferred) {
+                        reportItemOutcome(beckonKey, TaskExecutionOutcome.DEFERRED)
+                    } else {
+                        if (!beforeEighteen) {
+                            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_BECKON_DONE)
+                        }
+                        reportItemOutcome(beckonKey, TaskExecutionOutcome.SUCCESS)
+                    }
+                }
+            }
             io.github.aoguai.sesameag.util.maps.IdMapManager
                 .getInstance(CooperateMap::class.java)
                 .save(UserMap.currentUid)
@@ -258,9 +354,12 @@ class AntCooperate : ModelTask() {
 
     // 真爱合种逻辑
     private fun loveCooperateWater() {
+        var failed = false
+        var deferred = false
         try {
             val target = loveCooperateWaterNum.value ?: 0
             if (target < 20) {
+                deferred = true
                 Log.forest("真爱合种目标不足单次最小浇水量20g，不执行")
                 return
             }
@@ -276,18 +375,21 @@ class AntCooperate : ModelTask() {
                 try {
                     JSONObject(AntCooperateRpcCall.queryLoveHome())
                 } catch (e: Exception) {
+                    failed = true
                     Log.printStackTrace(TAG, "真爱合种响应JSON解析失败", e)
                     return
                 }
 
             if (!ResChecker.checkRes(TAG, queryLoveHome)) {
                 // ResChecker 内部通常已经打印了错误日志
+                failed = true
                 return
             }
 
             // 3. 解析队伍信息
             val teamInfo = queryLoveHome.optJSONObject("teamInfo")
             if (teamInfo == null) {
+                deferred = true
                 Log.error(TAG, "未找到真爱合种队伍信息，可能是未开启或结构变更")
                 // 如果确认是未开启，可以考虑自动关闭开关
                 // loveCooperateWater.value = false
@@ -298,40 +400,56 @@ class AntCooperate : ModelTask() {
                 .ifBlank { teamInfo.optString("teamId") }
             val teamStatus = teamInfo.optString("teamStatus")
             if (teamId.isBlank() || teamStatus.isBlank()) {
+                failed = true
                 Log.error(TAG, "真爱合种缺少队伍标识或状态：$queryLoveHome")
                 return
             }
             if (teamStatus != "ACTIVATED") {
+                deferred = true
                 Log.forest("真爱合种当前状态[$teamStatus]，尚未激活")
                 return
             }
             val myWateredAmount = loveTeamWateredAmount(teamInfo)
             if (myWateredAmount < 0) {
+                failed = true
                 Log.error(TAG, "真爱合种缺少今日浇水记录：$teamInfo")
                 return
             }
+            MetricStore.putAll(
+                mapOf(
+                    MetricStore.Keys.COOPERATE_LOVE_TODAY to myWateredAmount.toLong(),
+                    MetricStore.Keys.COOPERATE_LOVE_TARGET to target.toLong(),
+                ),
+            )
             val waterAmount = target - myWateredAmount
             if (waterAmount < 20) {
                 Log.forest("真爱合种今日已浇${myWateredAmount}g / 目标${target}g，剩余额度不足20g")
-                if (myWateredAmount >= target) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                if (myWateredAmount >= target) {
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                } else {
+                    deferred = true
+                }
                 return
             }
 
             try {
                 val waterJo = JSONObject(AntCooperateRpcCall.loveTeamWater(teamId, waterAmount))
                 if (!ResChecker.checkRes(TAG, waterJo)) {
+                    failed = true
                     Log.error(TAG, "真爱合种浇水失败 code=${waterJo.optString("resultCode")}")
                     return
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                failed = true
                 Log.printStackTrace(TAG, "真爱合种浇水响应异常", e)
                 return
             }
 
             val confirmation = JSONObject(AntCooperateRpcCall.queryLoveHome())
             if (!ResChecker.checkRes(TAG, confirmation)) {
+                failed = true
                 Log.error(
                     TAG,
                     "module=合种 action=loveTeamWater rpc=AntCooperateRpcCall.queryLoveHome " +
@@ -345,9 +463,15 @@ class AntCooperate : ModelTask() {
                     .optJSONObject("teamInfo")
                     ?.let(::loveTeamWateredAmount) ?: 0
             if (confirmedWateredAmount > myWateredAmount) {
+                MetricStore.put(MetricStore.Keys.COOPERATE_LOVE_TODAY, confirmedWateredAmount.toLong())
                 Log.forest("真爱合种💖今日已浇${confirmedWateredAmount}g / 目标${target}g，本轮增加${confirmedWateredAmount - myWateredAmount}g")
-                if (confirmedWateredAmount >= target) DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                if (confirmedWateredAmount >= target) {
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER)
+                } else {
+                    deferred = true
+                }
             } else {
+                failed = true
                 Log.error(
                     TAG,
                     "module=合种 action=loveTeamWater rpc=AntCooperateRpcCall.queryLoveHome " +
@@ -356,21 +480,36 @@ class AntCooperate : ModelTask() {
                 )
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            failed = true
             Log.printStackTrace(TAG, "loveCooperateWater 异常:", t)
+        } finally {
+            reportItemOutcome(
+                loveKey,
+                when {
+                    failed -> TaskExecutionOutcome.FAILED
+                    deferred -> TaskExecutionOutcome.DEFERRED
+                    else -> TaskExecutionOutcome.SUCCESS
+                },
+            )
         }
     }
 
     private fun teamCooperateWater() {
         var switchedToTeamMode = false
+        var failed = false
+        var deferred = false
         try {
             val userDailyTarget = teamCooperateWaterNum.value ?: 0
             if (userDailyTarget < 10) {
+                deferred = true
                 Log.forest("组队合种目标不足单次最小浇水量10g，不执行")
                 return
             }
 
             val homeJo = JSONObject(AntCooperateRpcCall.queryHomePage())
             if (!ResChecker.checkRes(TAG, homeJo)) {
+                failed = true
                 Log.forest("queryHomePage 返回异常")
                 return
             }
@@ -381,12 +520,16 @@ class AntCooperate : ModelTask() {
                     ?.optString("teamId")
                     ?.takeIf { it.isNotBlank() }
             if (teamId == null) {
+                deferred = true
                 Log.forest("未获取到组队合种 TeamID")
                 return
             }
 
             val memberResponse = JSONObject(AntCooperateRpcCall.queryTeamMemberList(teamId))
-            if (!ResChecker.checkRes(TAG, memberResponse)) return
+            if (!ResChecker.checkRes(TAG, memberResponse)) {
+                failed = true
+                return
+            }
             val members = memberResponse.optJSONArray("memberList")
             val self = members?.let { list ->
                 (0 until list.length()).mapNotNull { list.optJSONObject(it) }
@@ -394,6 +537,7 @@ class AntCooperate : ModelTask() {
             }
             val todayUsed = self?.optInt("todayEnergy", -1) ?: -1
             if (todayUsed < 0) {
+                failed = true
                 Log.error(TAG, "组队合种缺少本人的今日浇水记录：$memberResponse")
                 return
             }
@@ -401,8 +545,18 @@ class AntCooperate : ModelTask() {
             val userRemainingQuota = userDailyTarget - todayUsed
             val totalLimit = teamCooperateWaterTotalLimit.value ?: 0
             val totalUsed = self?.opt("totalEnergy")?.toString()?.toLongOrNull()
+            val teamMetrics = linkedMapOf<String, Long?>(
+                MetricStore.Keys.COOPERATE_TEAM_TARGET to userDailyTarget.toLong(),
+                MetricStore.Keys.COOPERATE_TEAM_TODAY to todayUsed.toLong(),
+                MetricStore.Keys.COOPERATE_TEAM_TOTAL_LIMIT to totalLimit.toLong(),
+            )
+            if (totalUsed != null && totalUsed >= 0L) {
+                teamMetrics[MetricStore.Keys.COOPERATE_TEAM_TOTAL] = totalUsed
+            }
+            MetricStore.putAll(teamMetrics)
             val totalRemainingQuota = if (totalLimit > 0) {
                 if (totalUsed == null || totalUsed < 0) {
+                    failed = true
                     Log.error(TAG, "组队合种已设置累计上限，但缺少有效的本人totalEnergy：$memberResponse")
                     return
                 }
@@ -419,15 +573,18 @@ class AntCooperate : ModelTask() {
                 return
             }
             if (homeJo.optString("nextAction") !in setOf("Team", "Cultivate")) {
+                failed = true
                 Log.error(TAG, "组队合种无法确认当前森林模式：${homeJo.optString("nextAction")}")
                 return
             }
             val currentEnergy = homeJo.optJSONObject("userBaseInfo")?.optInt("currentEnergy", -1) ?: -1
             if (currentEnergy < 0) {
+                failed = true
                 Log.error(TAG, "组队合种缺少可用能量，未执行浇水")
                 return
             }
             if (currentEnergy < 10) {
+                deferred = true
                 Log.forest("当前能量不足10g (${currentEnergy}g)，无法浇水")
                 return
             }
@@ -436,6 +593,7 @@ class AntCooperate : ModelTask() {
                 switchedToTeamMode = true
                 val modeResponse = JSONObject(AntCooperateRpcCall.updateUserConfig(true))
                 if (!ResChecker.checkRes(TAG, modeResponse)) {
+                    failed = true
                     Log.error(
                         TAG,
                         "module=合种 action=switchToTeamMode rpc=AntCooperateRpcCall.updateUserConfig " +
@@ -446,6 +604,7 @@ class AntCooperate : ModelTask() {
                 }
                 val switchedHome = JSONObject(AntCooperateRpcCall.queryHomePage())
                 if (!ResChecker.checkRes(TAG, switchedHome) || !isTeam(switchedHome)) {
+                    failed = true
                     Log.error(TAG, "组队合种未确认切换到团队模式：$switchedHome")
                     return
                 }
@@ -454,6 +613,7 @@ class AntCooperate : ModelTask() {
 
             val miscJo = JSONObject(AntCooperateRpcCall.queryMiscInfo("teamCanWaterCount", teamId))
             if (!ResChecker.checkRes(TAG, miscJo)) {
+                failed = true
                 Log.forest("queryMiscInfo 查询失败")
                 return
             }
@@ -463,6 +623,7 @@ class AntCooperate : ModelTask() {
                     ?.optJSONObject("teamCanWaterCount")
                     ?.optInt("waterCount", -1) ?: -1
             if (serverRemaining < 0) {
+                failed = true
                 Log.error(TAG, "组队合种查询未返回剩余浇水额度：$miscJo")
                 return
             }
@@ -478,6 +639,7 @@ class AntCooperate : ModelTask() {
                     .coerceAtMost(serverRemaining)
                     .coerceAtMost(currentEnergy)
             if (finalWaterAmount < 10) {
+                deferred = true
                 Log.forest("计算后浇水量(${finalWaterAmount}g)低于最小限制10g，不执行")
                 return
             }
@@ -485,17 +647,22 @@ class AntCooperate : ModelTask() {
             try {
                 val waterJo = JSONObject(AntCooperateRpcCall.teamWater(teamId, finalWaterAmount))
                 if (!ResChecker.checkRes(TAG, waterJo)) {
+                    failed = true
                     Log.error(TAG, "组队合种浇水失败 code=${waterJo.optString("resultCode")}")
                     return
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                failed = true
                 Log.printStackTrace(TAG, "组队合种浇水响应异常", e)
                 return
             }
             val confirmation = JSONObject(AntCooperateRpcCall.queryTeamMemberList(teamId))
-            if (!ResChecker.checkRes(TAG, confirmation)) return
+            if (!ResChecker.checkRes(TAG, confirmation)) {
+                failed = true
+                return
+            }
             val confirmedMembers = confirmation.optJSONArray("memberList")
             val confirmedSelf = confirmedMembers?.let { list ->
                 (0 until list.length()).mapNotNull { list.optJSONObject(it) }
@@ -504,21 +671,42 @@ class AntCooperate : ModelTask() {
             val confirmedTotal = confirmedSelf?.optInt("todayEnergy", -1) ?: -1
             if (confirmedTotal > todayUsed) {
                 Status.setIntFlagToday(StatusFlags.FLAG_TEAM_WATER_DAILY_COUNT, confirmedTotal)
+                MetricStore.put(MetricStore.Keys.COOPERATE_TEAM_TODAY, confirmedTotal.toLong())
                 Log.forest("组队合种🌲今日已浇${confirmedTotal}g / 目标${userDailyTarget}g，本轮增加${confirmedTotal - todayUsed}g")
+                val confirmedCumulative = confirmedSelf?.opt("totalEnergy")?.toString()?.toLongOrNull()
+                if (confirmedCumulative != null && confirmedCumulative >= 0L) {
+                    MetricStore.put(MetricStore.Keys.COOPERATE_TEAM_TOTAL, confirmedCumulative)
+                }
                 if (totalLimit > 0) {
-                    val confirmedCumulative = confirmedSelf?.opt("totalEnergy")?.toString()?.toLongOrNull()
                     if (confirmedCumulative == null || totalUsed == null || confirmedCumulative <= totalUsed) {
                         Log.error(TAG, "组队浇水后累计进度未确认，保留后续服务端回查：$confirmation")
                     } else {
                         Log.forest("组队合种累计已浇${confirmedCumulative}g / 上限${totalLimit}g")
                     }
                 }
+                val reachedTarget = confirmedTotal >= userDailyTarget
+                val reachedTotalLimit =
+                    totalLimit > 0 && confirmedCumulative != null && confirmedCumulative >= totalLimit
+                if (!reachedTarget && !reachedTotalLimit) {
+                    deferred = true
+                }
             } else {
+                failed = true
                 Log.error(TAG, "组队浇水后未确认进度，未增加本地计数：$confirmation")
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            failed = true
             Log.printStackTrace(TAG, "teamCooperateWater 异常:", t)
         } finally {
+            reportItemOutcome(
+                teamKey,
+                when {
+                    failed -> TaskExecutionOutcome.FAILED
+                    deferred -> TaskExecutionOutcome.DEFERRED
+                    else -> TaskExecutionOutcome.SUCCESS
+                },
+            )
             if (switchedToTeamMode) {
                 restorePersonalCooperateMode()
             }
@@ -544,6 +732,7 @@ class AntCooperate : ModelTask() {
                 )
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "restorePersonalCooperateMode 异常:", t)
         }
     }
@@ -595,10 +784,11 @@ class AntCooperate : ModelTask() {
         private fun cooperateSendCooperateBeckon(
             cooperationId: String,
             name: String,
-        ) {
+        ): TaskExecutionOutcome {
+            var failed = false
             try {
                 if (TimeUtil.isNowBeforeTimeStr("1800")) {
-                    return
+                    return TaskExecutionOutcome.DEFERRED
                 }
                 var jo = JSONObject(AntCooperateRpcCall.queryCooperateRank("D", cooperationId))
                 if (ResChecker.checkRes(TAG, jo)) {
@@ -608,14 +798,23 @@ class AntCooperate : ModelTask() {
                         if (rankInfo.getBoolean("canBeckon")) {
                             jo = JSONObject(AntCooperateRpcCall.sendCooperateBeckon(rankInfo.getString("userId"), cooperationId))
                             if (ResChecker.checkRes(TAG, jo)) {
+                                MetricStore.add(MetricStore.Keys.COOPERATE_BECKON_TODAY, 1L)
                                 Log.forest("合种🚿[" + name + "]#召唤队友[" + rankInfo.getString("displayName") + "]成功")
+                                TimeUtil.sleepCompat(300)
+                            } else {
+                                failed = true
                             }
                         }
                     }
+                } else {
+                    failed = true
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException || t is InterruptedException) throw t
+                failed = true
                 Log.printStackTrace(TAG, "召唤队友和种错误：", t)
             }
+            return if (failed) TaskExecutionOutcome.FAILED else TaskExecutionOutcome.SUCCESS
         }
     }
 }

@@ -21,8 +21,11 @@ internal object ForestDress {
                 val data = envelope.optJSONObject("resData") ?: envelope
                 if (!ResChecker.checkRes("ForestDress", data)) return
                 val owned = data.getJSONArray("userHoldDressVOList")
+                val now = System.currentTimeMillis()
                 val options = (0 until owned.length()).map { owned.getJSONObject(it) }.filter {
-                    it.optInt("remainNum") > 0 && it.optLong("expireTime") > System.currentTimeMillis() &&
+                    val expireTime = it.optLong("expireTime", 0L)
+                    it.optInt("remainNum") > 0 &&
+                        (expireTime <= 0L || expireTime > now) &&
                         it.optString("dressType").isNotBlank() && it.optJSONArray("posList")?.let { slots ->
                             (0 until slots.length()).any { index -> slots.optString(index) == position }
                         } == true

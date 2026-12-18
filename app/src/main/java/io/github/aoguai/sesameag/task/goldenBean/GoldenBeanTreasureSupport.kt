@@ -2,11 +2,13 @@ package io.github.aoguai.sesameag.task.goldenBean
 
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.exchange.ExchangeCost
 import io.github.aoguai.sesameag.task.exchange.ExchangeDisplayMeta
 import io.github.aoguai.sesameag.task.exchange.ExchangeFetchPacing
@@ -63,7 +65,10 @@ internal object GoldenBeanTreasureSupport {
         val parsed =
             response.takeIf { it.isNotBlank() }?.let { raw ->
                 runCatching { JSONObject(raw) }
-                    .onFailure { Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝响应解析失败 raw=$raw") }
+                    .onFailure {
+                        Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝响应解析失败 raw=$raw")
+                        recordFailure()
+                    }
                     .getOrNull()
             }
         if (parsed != null) {
@@ -76,6 +81,12 @@ internal object GoldenBeanTreasureSupport {
             }
         }
         return parsed
+    }
+
+    private fun recordFailure() {
+        if (!ApplicationHookConstants.isOffline()) {
+            TaskExecutionReport.current()?.recordException()
+        }
     }
 
     internal fun isSuccess(response: JSONObject): Boolean {
@@ -94,6 +105,7 @@ internal object GoldenBeanTreasureSupport {
             val snapshot = parseResponse(GoldenBeanRpcCall.sync(listOf("FLOATING_BEANS")))
             if (snapshot == null || !isSuccess(snapshot)) {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "浮动金豆列表查询失败 raw=$snapshot")
+                recordFailure()
                 return false
             }
             val beans = snapshot.optJSONArray("floatingBeans")
@@ -102,19 +114,23 @@ internal object GoldenBeanTreasureSupport {
             if (previousAsset != null) {
                 if (candidates.any { it.optString("assetId") == previousAsset }) {
                     Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "浮动金豆收取后仍待确认 assetId=$previousAsset raw=$snapshot")
+                    recordFailure()
                     return false
                 }
+                MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_FLOATING_COLLECT_TODAY, 1L)
                 Log.goldenBean("浮动金豆已收取并回查 assetId=$previousAsset")
             }
             if (candidates.isEmpty()) return true
             val assetId = candidates.first().optString("assetId")
             if (assetId.isBlank() || !attempted.add(assetId)) {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "浮动金豆资产标识缺失或重复 raw=$snapshot")
+                recordFailure()
                 return false
             }
             val result = parseResponse(GoldenBeanRpcCall.collect(assetId))
             if (result == null || !isSuccess(result)) {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "浮动金豆收取失败 assetId=$assetId raw=$result")
+                recordFailure()
                 return false
             }
             previousAsset = assetId
@@ -181,6 +197,7 @@ internal object GoldenBeanTreasureSupport {
                 GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆夺宝芝麻粒换豆 classification=UNKNOWN_NEEDS_REVIEW 响应缺少有效beanDelta raw=$exchangeResponse",
             )
+            recordFailure()
             return false
         }
 
@@ -201,12 +218,18 @@ internal object GoldenBeanTreasureSupport {
                 "金豆夺宝芝麻粒换豆 classification=UNKNOWN_NEEDS_REVIEW " +
                     "请求成功但同步未确认芝麻粒、配额、金豆罐或任务状态推进 raw=$syncResponse",
             )
+            recordFailure()
             return false
         }
 
+        val confirmedTodayBeans = plan.exchangedToday + beanDelta
         Status.setIntFlagToday(
             StatusFlags.FLAG_GOLDEN_BEAN_ZHIMA_EXCHANGE_BEAN_AMOUNT,
-            plan.exchangedToday + beanDelta,
+            confirmedTodayBeans,
+        )
+        MetricStore.put(
+            MetricStore.Keys.GOLDEN_BEAN_SESAME_EXCHANGE_TODAY,
+            confirmedTodayBeans.toLong(),
         )
         val afterInfo = syncResponse.optJSONObject("manureExchangeInfo")
         Log.goldenBean(
@@ -366,9 +389,14 @@ internal object GoldenBeanTreasureSupport {
             val afterInfo = syncResponse.optJSONObject("manureExchangeInfo")
             val confirmedManureCost = resolveConfirmedManureCost(exchangeResponse, indexResponse, syncResponse)
             if (confirmedManureCost != null) {
+                val confirmedTodayManure = plan.exchangedToday + confirmedManureCost
                 Status.setIntFlagToday(
                     StatusFlags.FLAG_GOLDEN_BEAN_MANURE_EXCHANGE_AMOUNT,
-                    plan.exchangedToday + confirmedManureCost,
+                    confirmedTodayManure,
+                )
+                MetricStore.put(
+                    MetricStore.Keys.GOLDEN_BEAN_MANURE_EXCHANGE_TODAY,
+                    confirmedTodayManure.toLong(),
                 )
             } else {
                 Log.error(
@@ -376,6 +404,7 @@ internal object GoldenBeanTreasureSupport {
                     "金豆夺宝肥料兑换 classification=UNKNOWN_NEEDS_REVIEW " +
                         "服务端已确认状态推进但缺少可计量肥料消耗 raw=$syncResponse",
                 )
+                recordFailure()
                 return false
             }
             Log.goldenBean(
@@ -393,6 +422,7 @@ internal object GoldenBeanTreasureSupport {
                     "请求成功但同步未确认肥料、配额、金豆罐或任务状态推进 " +
                     "amount=${plan.reservedManure} raw=$syncResponse",
             )
+            recordFailure()
         }
         return false
     }
@@ -423,6 +453,7 @@ internal object GoldenBeanTreasureSupport {
                 GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆夺宝芝麻粒换豆 classification=UNKNOWN_NEEDS_REVIEW $phase 缺少字段=$missingField raw=$exchangeInfo",
             )
+            recordFailure()
             return null
         }
         return exchangeInfo
@@ -480,6 +511,7 @@ internal object GoldenBeanTreasureSupport {
                 GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆夺宝肥料兑换 classification=UNKNOWN_NEEDS_REVIEW $phase 缺少字段=$missingField raw=$exchangeInfo",
             )
+            recordFailure()
             return null
         }
         return exchangeInfo
@@ -576,14 +608,15 @@ internal object GoldenBeanTreasureSupport {
                 "resultCode=${response?.optString("resultCode").orEmpty()} " +
                 "desc=${response?.let(::extractFailureMessage).orEmpty()} raw=${response ?: "EMPTY"}",
         )
+        recordFailure()
     }
 
-    internal fun handleFortuneDraw(indexResponse: JSONObject) {
-        if (Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)) return
-        val info = indexResponse.optJSONObject("fortuneDrawInfo") ?: return
+    internal fun handleFortuneDraw(indexResponse: JSONObject): Boolean {
+        if (Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)) return true
+        val info = indexResponse.optJSONObject("fortuneDrawInfo") ?: return true
         if (info.optBoolean("todayDrawn")) {
             Status.setFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)
-            return
+            return true
         }
         val result = parseResponse(GoldenBeanRpcCall.fortuneDraw())
         val succeeded = result != null && isSuccess(result)
@@ -597,14 +630,19 @@ internal object GoldenBeanTreasureSupport {
         }
         if (!confirmed) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆求签未确认完成 raw=${result ?: "EMPTY"}")
-            return
+            recordFailure()
+            return false
         }
         Status.setFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)
         if (succeeded && reward != null) {
+            if (reward.toLong() > 0L) {
+                MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_FORTUNE_BEAN_TODAY, reward.toLong())
+            }
             Log.goldenBean("金豆夺宝🔮[${fortuneType?.optString("typeName").orEmpty()}]获得${reward.toInt()}金豆")
         } else {
             Log.goldenBean("金豆夺宝🔮服务端已确认今日求签完成")
         }
+        return true
     }
 
     internal fun handleDailySign(
@@ -613,48 +651,52 @@ internal object GoldenBeanTreasureSupport {
     ): JSONObject? {
         // [LOCAL FEATURE] 签到每天只有一次，确认完成后当天不再解析签到列表。
         if (DailyActionGuard.handledToday(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)) return indexResponse
-        val signList = indexResponse.optJSONObject("signInfo")?.optJSONArray("signList") ?: return indexResponse
-        var allSigned = true
-        for (index in 0 until signList.length()) {
-            val sign = signList.optJSONObject(index) ?: continue
-            if (!sign.optBoolean("today", false)) {
-                continue
-            }
-            if (sign.optBoolean("signed", false)) {
-                continue
-            }
-            allSigned = false
-            val signKey = sign.optString("signKey").trim()
-            if (signKey.isBlank()) {
-                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到缺少服务端signKey")
-                return null
-            }
-
-            val signResponse = parseResponse(GoldenBeanRpcCall.sign(signKey, entry))
-            if (signResponse == null || !isSuccess(signResponse)) {
-                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到失败 raw=${signResponse ?: "EMPTY"}")
-                return signResponse
-            }
-            val syncResponse = parseResponse(
-                GoldenBeanRpcCall.sync(
-                    listOf("JAR_INFO", "SIGN", "MARKETING_POPUP", "TASK_LIST"),
-                    entry,
-                ),
-            )
-            if (isTodaySigned(syncResponse)) {
-                Log.goldenBean("金豆夺宝签到成功 signKey=$signKey")
-                // [LOCAL FEATURE] 服务端已确认今日签到，写入当日标记，当天不再重复签到。
-                DailyActionGuard.markHandled(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
-            } else {
-                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到未通过服务端状态确认 raw=${syncResponse ?: "EMPTY"}")
-            }
-            return syncResponse
-        }
-        if (allSigned) {
-            // [LOCAL FEATURE] 服务端列表已无今日待签项，写入当日标记避免后续轮次重复解析。
+        val signInfo = indexResponse.optJSONObject("signInfo") ?: return indexResponse
+        // 服务端已明确今日已签，才能写入当日完成标记；不能把“列表里找不到今日待签项”当作完成。
+        if (isTodaySigned(indexResponse)) {
+            Log.goldenBean("金豆夺宝今日签到已由服务端确认")
             DailyActionGuard.markHandled(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
+            return indexResponse
         }
-        return indexResponse
+        val sign = resolveTodaySignEntry(indexResponse, signInfo)
+        if (sign == null) {
+            if ((signInfo.optJSONArray("signList")?.length() ?: 0) > 0) {
+                Log.error(
+                    GOLDEN_BEAN_BLACKLIST_MODULE,
+                    "金豆夺宝签到无法定位今日签到项，保留待确认 raw=$signInfo",
+                )
+                recordFailure()
+            }
+            return indexResponse
+        }
+        val signKey = sign.optString("signKey").trim()
+        if (signKey.isBlank()) {
+            Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到缺少服务端signKey")
+            recordFailure()
+            return null
+        }
+
+        val signResponse = parseResponse(GoldenBeanRpcCall.sign(signKey, entry))
+        if (signResponse == null || !isSuccess(signResponse)) {
+            Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到失败 raw=${signResponse ?: "EMPTY"}")
+            recordFailure()
+            return signResponse
+        }
+        val syncResponse = parseResponse(
+            GoldenBeanRpcCall.sync(
+                listOf("JAR_INFO", "SIGN", "MARKETING_POPUP", "TASK_LIST"),
+                entry,
+            ),
+        )
+        if (isTodaySigned(syncResponse)) {
+            Log.goldenBean("金豆夺宝签到成功 signKey=$signKey")
+            // [LOCAL FEATURE] 服务端已确认今日签到，写入当日标记，当天不再重复签到。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_GOLDEN_BEAN_SIGN_DONE)
+        } else {
+            Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝签到未通过服务端状态确认 raw=${syncResponse ?: "EMPTY"}")
+            recordFailure()
+        }
+        return syncResponse
     }
 
     internal fun handleMarketingPopup(
@@ -669,17 +711,20 @@ internal object GoldenBeanTreasureSupport {
                 GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆夺宝营销弹窗缺少服务端taskId raw=$marketingTask",
             )
+            recordFailure()
             return
         }
 
         val triggerResponse = parseResponse(GoldenBeanRpcCall.trigger(taskId, triggerType, entry))
         if (triggerResponse == null || !isSuccess(triggerResponse)) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝营销弹窗触发失败 taskId=$taskId raw=${triggerResponse ?: "EMPTY"}")
+            recordFailure()
             return
         }
         val syncResponse = parseResponse(GoldenBeanRpcCall.sync(listOf("MARKETING_POPUP"), entry))
         if (syncResponse == null || !isSuccess(syncResponse)) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆夺宝营销弹窗回查失败 taskId=$taskId raw=${syncResponse ?: "EMPTY"}")
+            recordFailure()
         }
     }
 
@@ -804,20 +849,20 @@ internal object GoldenBeanTreasureSupport {
             private var candidates = emptyList<GameCenterPlayRpcCall.DeliveryBenefitCandidate>()
 
             override fun query() = parseResponse(GoldenBeanRpcCall.queryGameList()) ?: JSONObject()
-            override fun isQuerySuccess(response: JSONObject) = isSuccess(response)
+            override fun isQuerySuccess(response: JSONObject): Boolean =
+                isSuccess(response) || response.optJSONObject("resData")?.let { isSuccess(it) } == true
 
             override fun isQueryComplete(response: JSONObject): Boolean {
                 val data = response.optJSONObject("resData") ?: response
-                return (data.optJSONArray("gameThemeList") != null || candidates.isNotEmpty()) &&
-                    (rights?.optInt("quotaCanUse", -1) ?: -1) >= 0
+                return data.optJSONArray("gameThemeList") != null || candidates.isNotEmpty()
             }
 
             override fun extractItems(response: JSONObject): List<TaskFlowItem> {
-                rights = findObjectByKey(response, "gameCenterDrawRights")
+                rights = resolveGameCenterRights(response)
                 candidates = GameCenterPlayRpcCall.collectDeliveryBenefitCandidates(response)
-                val quota = rights?.optInt("quotaCanUse", -1) ?: -1
-                val used = rights?.optInt("usedQuota", 0) ?: 0
-                val limit = rights?.optInt("quotaLimit", 0) ?: 0
+                val quota = optIntAny(rights, "quotaCanUse", "canUseTimes", "drawRightsTimes", default = -1)
+                val used = optIntAny(rights, "usedQuota", "usedTimes", default = 0)
+                val limit = optIntAny(rights, "quotaLimit", "limit", default = 0)
                 return buildList {
                     for (candidate in candidates) add(TaskFlowItem(
                         id = candidate.key, title = candidate.title,
@@ -852,6 +897,18 @@ internal object GoldenBeanTreasureSupport {
             }
 
             override fun blacklistKey(item: TaskFlowItem, action: TaskFlowAction) = "gameCenter:${item.id}"
+
+            override fun afterSuccess(
+                item: TaskFlowItem,
+                action: TaskFlowAction,
+                result: TaskFlowActionResult,
+            ) {
+                if (action == TaskFlowAction.COMPLETE && item.id == "draw" &&
+                    result.success && result.failureType == null
+                ) {
+                    MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_LEYUAN_DRAW_TODAY, 1L)
+                }
+            }
 
             override fun mapPhase(item: TaskFlowItem): TaskFlowPhase {
                 if (item.status == "DONE") return TaskFlowPhase.TERMINAL
@@ -897,6 +954,23 @@ internal object GoldenBeanTreasureSupport {
             override fun logError(message: String) = Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, message)
         }, executionState = executionState).run()
         return GoldenBeanGameFlowResult(result.completed, result.progressed, result.failureCount > 0 || result.interrupted)
+    }
+
+    private fun resolveGameCenterRights(response: JSONObject): JSONObject? =
+        findObjectByKey(response, "gameCenterDrawRights")
+            ?: findObjectByKey(response, "gameDrawAwardActivity")
+            ?: findObjectByKey(response, "gameEntryInfo")
+
+    private fun optIntAny(
+        source: JSONObject?,
+        vararg keys: String,
+        default: Int,
+    ): Int {
+        if (source == null) return default
+        for (key in keys) {
+            if (source.has(key) && !source.isNull(key)) return source.optInt(key, default)
+        }
+        return default
     }
 
     private fun findObjectByKey(
@@ -1020,6 +1094,7 @@ internal object GoldenBeanTreasureSupport {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工抓取后金豆罐回查失败 raw=${syncResponse ?: "EMPTY"}")
                 return false
             }
+            MetricStore.add(MetricStore.Keys.GOLDEN_BEAN_MINER_GRAB_TODAY, 1L)
             if (expectedResult == "BEAN") candidateIndex++
             remainingTimes = updatedRemainingTimes
             canGrab = updatedProgress.optBoolean("canGrab", false)
@@ -1141,17 +1216,47 @@ internal object GoldenBeanTreasureSupport {
             .ifBlank { response.optString("memo") }
 
     internal fun isTodaySigned(response: JSONObject?): Boolean {
-        val signInfo = response?.optJSONObject("signInfo") ?: return false
+        if (response == null) return false
+        val signInfo = response.optJSONObject("signInfo") ?: return false
         if (signInfo.optBoolean("todaySigned", false)) {
             return true
         }
-        val signList = signInfo.optJSONArray("signList") ?: return false
+        val entry = resolveTodaySignEntry(response, signInfo) ?: return false
+        return entry.optBoolean("signed", false)
+    }
+
+    internal fun hasPendingTodaySign(indexResponse: JSONObject?): Boolean {
+        if (indexResponse == null) return false
+        val signInfo = indexResponse.optJSONObject("signInfo") ?: return false
+        if (signInfo.optBoolean("todaySigned", false)) return false
+        val entry = resolveTodaySignEntry(indexResponse, signInfo)
+        if (entry != null) return !entry.optBoolean("signed", false)
+        if (signInfo.has("todaySigned")) return true
+        return (signInfo.optJSONArray("signList")?.length() ?: 0) > 0
+    }
+
+    /**
+     * 定位今日签到项：优先使用列表里的 `today` 标记，其次按 `currentSignKey`
+     * 匹配（与森林七日礼包、庄园签到的服务端契约一致）。
+     */
+    private fun resolveTodaySignEntry(
+        response: JSONObject,
+        signInfo: JSONObject,
+    ): JSONObject? {
+        val signList = signInfo.optJSONArray("signList") ?: return null
+        val currentSignKey =
+            signInfo.optString("currentSignKey").trim()
+                .ifBlank { response.optString("currentSignKey").trim() }
+        var matchedByKey: JSONObject? = null
         for (index in 0 until signList.length()) {
             val sign = signList.optJSONObject(index) ?: continue
-            if (sign.optBoolean("today", false) && sign.optBoolean("signed", false)) {
-                return true
+            if (sign.optBoolean("today", false)) return sign
+            if (matchedByKey == null && currentSignKey.isNotBlank() &&
+                sign.optString("signKey").trim() == currentSignKey
+            ) {
+                matchedByKey = sign
             }
         }
-        return false
+        return matchedByKey
     }
 }

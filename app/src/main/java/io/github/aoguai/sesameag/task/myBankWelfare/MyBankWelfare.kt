@@ -4,6 +4,7 @@ import io.github.aoguai.sesameag.data.Status.Companion.canMyBankWelfareExchangeT
 import io.github.aoguai.sesameag.data.Status.Companion.hasFlagToday
 import io.github.aoguai.sesameag.data.Status.Companion.myBankWelfareExchangeToday
 import io.github.aoguai.sesameag.data.Status.Companion.setFlagToday
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.entity.MapperEntity
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
@@ -57,6 +58,14 @@ class MyBankWelfare : ModelTask() {
         const val TASK_CENTER_ID = "AP1269301"
         const val WELFARE_PURCHASE_TYPE = "MYBK_FULIJIN_POINT_PAY"
         val SUPPORTED_TRIGGER_TYPES = setOf("USER_TRIGGER", "EVENT_TRIGGER")
+        val TERMINAL_TASK_STATUSES = setOf(
+            "RECEIVE_SUCCESS",
+            "RECEIVED",
+            "HAS_RECEIVED",
+            "DONE",
+            "COMPLETED",
+            "COMPLETE_SUCCESS",
+        )
     }
 
     private data class MyBankWelfareExchangeCandidate(
@@ -755,28 +764,103 @@ class MyBankWelfare : ModelTask() {
         return ExchangeAttemptResult()
     }
 
+    @Suppress("ReturnCount")
     private fun handleSign() {
         try {
-            val response = JSONObject(MyBankWelfareRpcCall.signinPlay())
-            if (!response.optBoolean("success")) {
-                Log.mybank(
-                    "${BUSINESS_NAME}📅签到咨询失败#${
-                        extractResponseCode(response).ifBlank { extractResponseMessage(response) }
-                    }"
-                )
+            if (DailyActionGuard.isEnabled() && hasFlagToday(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_STOP)) {
                 return
             }
-            val result = response.optJSONObject("result")
-            val signNotAdmit = result?.optBoolean("signNotAdmit", false) == true
-            val canRetry = result?.optBoolean("canRetry", false) == true
+            val consultResponse = JSONObject(MyBankWelfareRpcCall.signinPlay())
+            if (!consultResponse.optBoolean("success")) {
+                val code = extractResponseCode(consultResponse)
+                val message = extractResponseMessage(consultResponse)
+                Log.mybank("${BUSINESS_NAME}📅签到咨询失败${formatResponseFailure(consultResponse)}")
+                if (isSignTerminalFailure(code, message)) {
+                    markSignStopped()
+                }
+                return
+            }
+            val consultResult = consultResponse.optJSONObject("result")
+            val consultToday = consultResult?.optJSONObject("todaySignInfo")
+            val signNotAdmit = consultResult?.optBoolean("signNotAdmit", false) == true
+            val canRetry = consultResult?.optBoolean("canRetry", false) == true
+            if (consultToday?.optBoolean("signApplyDone", false) == true) {
+                Log.mybank("${BUSINESS_NAME}📅今日签到已处理")
+                recordSignReward(consultToday)
+                DailyActionGuard.markHandled(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
+                return
+            }
             if (signNotAdmit && !canRetry) {
                 Log.mybank("${BUSINESS_NAME}📅今日签到已处理")
                 DailyActionGuard.markHandled(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
+                return
+            }
+
+            // [LOCAL FEATURE] signConsult 只做咨询；真正签到需调用 signApply。
+            val applyResponse = JSONObject(MyBankWelfareRpcCall.signinPlayApply())
+            if (!applyResponse.optBoolean("success")) {
+                val code = extractResponseCode(applyResponse)
+                val message = extractResponseMessage(applyResponse)
+                if (isSignAlreadyHandledFailure(code, message)) {
+                    Log.mybank("${BUSINESS_NAME}📅今日签到已处理${formatResponseFailure(applyResponse)}")
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
+                } else {
+                    Log.mybank("${BUSINESS_NAME}📅签到失败${formatResponseFailure(applyResponse)}")
+                    if (isSignTerminalFailure(code, message)) {
+                        markSignStopped()
+                    }
+                }
+                return
+            }
+            val applyToday = applyResponse.optJSONObject("result")?.optJSONObject("todaySignInfo")
+            if (applyToday?.optBoolean("signApplyDone", false) == true) {
+                val reward = recordSignReward(applyToday)
+                DailyActionGuard.markHandled(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_DONE)
+                Log.mybank("${BUSINESS_NAME}📅签到成功${reward?.let { "#${it}福利金" }.orEmpty()}")
             } else {
-                Log.mybank("${BUSINESS_NAME}📅签到咨询成功")
+                Log.mybank("${BUSINESS_NAME}📅签到未确认#signApplyDone=false")
             }
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "handleSign err:", t)
+        }
+    }
+
+    /** [LOCAL FEATURE] 记录今日签到发放的福利金，供面板展示。 */
+    private fun recordSignReward(todaySignInfo: JSONObject?): String? {
+        val prize = todaySignInfo?.optJSONObject("signPrizeSentPoint") ?: return null
+        val amountText = prize.optString("point").trim().ifBlank { prize.optString("pointShowValue").trim() }
+        if (amountText.isEmpty()) return null
+        val amount = amountText.toBigDecimalOrNull() ?: return null
+        MetricStore.put(MetricStore.Keys.MYBANK_WELFARE_SIGN_REWARD_TODAY, amount.toLong())
+        return amount.stripTrailingZeros().toPlainString()
+    }
+
+    private fun formatResponseFailure(response: JSONObject): String {
+        val code = extractResponseCode(response)
+        val rawMessage = extractResponseMessage(response)
+        val message = rawMessage.takeIf { it.isNotBlank() && it != response.toString() }.orEmpty()
+        return when {
+            code.isNotBlank() && message.isNotBlank() -> "#$code $message"
+            code.isNotBlank() -> "#$code"
+            else -> message
+        }
+    }
+
+    private fun isSignAlreadyHandledFailure(code: String, message: String): Boolean {
+        if (code in setOf("400000030", "400000012")) return true
+        return listOf("已签到", "已经签到", "重复签到", "今日已签到", "已领取", "已完成", "已处理", "已经处理")
+            .any { message.contains(it) }
+    }
+
+    private fun isSignTerminalFailure(code: String, message: String): Boolean {
+        if (code in setOf("20004301", "400000030", "400000012")) return true
+        return listOf("无可用奖品", "预算不足", "活动不存在", "次数限制", "未报名", "活动已结束")
+            .any { message.contains(it) }
+    }
+
+    private fun markSignStopped() {
+        if (DailyActionGuard.isEnabled()) {
+            setFlagToday(StatusFlags.FLAG_MYBANK_WELFARE_SIGN_STOP)
         }
     }
 
@@ -845,6 +929,8 @@ class MyBankWelfare : ModelTask() {
         override val moduleName: String = DISPLAY_NAME
         override val flowName: String = "${BUSINESS_NAME}任务"
 
+        private val loggedBusinessActionKeys = LinkedHashSet<String>()
+
         override fun isFlowHandledToday(): Boolean =
             hasFlagToday(StatusFlags.FLAG_MYBANK_WELFARE_TASKS_DONE)
 
@@ -906,26 +992,48 @@ class MyBankWelfare : ModelTask() {
                     )
                 )
             }
+            // [LOCAL FEATURE] 任务中心指标：任务总数 / 完成 / 待处理。
+            val doneCount = items.count { it.status.uppercase(Locale.ROOT) in TERMINAL_TASK_STATUSES }
+            MetricStore.putAll(
+                mapOf(
+                    MetricStore.Keys.MYBANK_TASK_TOTAL to items.size.toLong(),
+                    MetricStore.Keys.MYBANK_TASK_DONE to doneCount.toLong(),
+                    MetricStore.Keys.MYBANK_TASK_PENDING to (items.size - doneCount).toLong(),
+                )
+            )
             return items
         }
 
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase {
             val status = item.status.uppercase(Locale.ROOT)
-            if (status == "RECEIVE_SUCCESS") {
+            if (status in TERMINAL_TASK_STATUSES) {
                 return TaskFlowPhase.TERMINAL
             }
             if (item.type !in SUPPORTED_TRIGGER_TYPES) {
                 return TaskFlowPhase.UNSUPPORTED
             }
             return when (status) {
+                "TO_RECEIVE", "WAIT_RECEIVE", "FINISHED", "COMPLETE" ->
+                    TaskFlowPhase.REWARD_READY
+
+                "SEND_SUCCESS" -> if (item.raw?.optBoolean("needManuallyReceiveAward", false) == true) {
+                    TaskFlowPhase.REWARD_READY
+                } else {
+                    TaskFlowPhase.TERMINAL
+                }
+
                 "NONE_SIGNUP", "SIGNUP_EXPIRED" ->
                     if (item.raw?.optBoolean("canAccess") == true) TaskFlowPhase.SIGNUP_REQUIRED
                     else TaskFlowPhase.BUSINESS_ACTION
+
                 "SIGNUP_COMPLETE" -> if (item.type == "EVENT_TRIGGER") {
                     TaskFlowPhase.BUSINESS_ACTION
                 } else {
                     TaskFlowPhase.SIGNUP_COMPLETE
                 }
+
+                "TODO", "NOT_DONE", "WAIT_COMPLETE" -> TaskFlowPhase.READY_TO_COMPLETE
+
                 else -> TaskFlowPhase.UNKNOWN
             }
         }
@@ -942,19 +1050,26 @@ class MyBankWelfare : ModelTask() {
                 }
                 return true
             }
+            // [LOCAL FEATURE] 事件类等需业务处理的任务不阻塞当日任务流收敛，避免每轮重复查询。
+            if (mapPhase(item) == TaskFlowPhase.BUSINESS_ACTION) {
+                val taskKey = item.id.ifBlank { item.title }
+                if (loggedBusinessActionKeys.add(taskKey)) {
+                    logInfo(
+                        "$flowName[待业务处理：${item.title}] taskId=${item.id} " +
+                            "status=${item.status.ifBlank { "UNKNOWN" }} type=${item.type.ifBlank { "UNKNOWN" }}"
+                    )
+                }
+                return true
+            }
             return false
         }
 
         override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
-            mapPhase(item) != TaskFlowPhase.TERMINAL && !super<TaskFlowAdapter>.isBlacklisted(item)
+            mapPhase(item) != TaskFlowPhase.TERMINAL &&
+                mapPhase(item) != TaskFlowPhase.BUSINESS_ACTION &&
+                !super<TaskFlowAdapter>.isBlacklisted(item)
 
-        override fun receive(item: TaskFlowItem): TaskFlowActionResult =
-            TaskFlowActionResult.failure(
-                failureType = TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
-                rpc = "MyBankWelfare.receive",
-                detail = taskActionDetail(item, "receive"),
-                message = "当前任务链路无receive动作"
-            )
+        override fun receive(item: TaskFlowItem): TaskFlowActionResult = triggerTaskStage(item, "receive")
 
         override fun complete(item: TaskFlowItem): TaskFlowActionResult = triggerTaskStage(item, "send")
 
@@ -1036,6 +1151,7 @@ class MyBankWelfare : ModelTask() {
             val actionText = when (stageCode) {
                 "signup" -> "报名完成"
                 "send" -> "奖励发放完成"
+                "receive" -> "奖励领取完成"
                 else -> "处理成功"
             }
             Log.mybank("${BUSINESS_NAME}🎯[${item.title}]$actionText")

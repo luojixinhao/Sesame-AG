@@ -33,6 +33,7 @@ import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleRegistry
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleState
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
 import io.github.aoguai.sesameag.hook.status.RuntimeMetrics
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
 import io.github.aoguai.sesameag.hook.HookReadyChecker
 import io.github.aoguai.sesameag.util.GameTask
@@ -1163,6 +1164,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             Log.forest("蚂蚁森林任务协程被取消")
             throw e // 重新抛出，让协程系统处理
         } catch (t: Throwable) {
+            TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, "执行蚂蚁森林任务时发生错误: ", t)
         } finally {
             friendOperationRun.compareAndSet(friendRun, null)
@@ -1493,13 +1495,14 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      */
     internal fun collectEnergyBomb(selfHomeObj: JSONObject) {
         try {
-            val usingUserProps = if (isTeam(selfHomeObj)) {
-                selfHomeObj.optJSONObject("teamHomeResult")
+            val usingUserProps = when {
+                isTeam(selfHomeObj) -> selfHomeObj.optJSONObject("teamHomeResult")
                     ?.optJSONObject("mainMember")
                     ?.optJSONArray("usingUserProps")
                     ?: JSONArray()
-            } else {
-                selfHomeObj.optJSONArray("usingUserPropsNew") ?: JSONArray()
+                else -> selfHomeObj.optJSONArray("usingUserPropsNew")
+                    ?: selfHomeObj.optJSONArray("usingUserProps")
+                    ?: JSONArray()
             }
 
             if (usingUserProps.length() == 0) return
@@ -2058,7 +2061,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     return TaskFlowPhase.UNSUPPORTED
                 }
                 return if (item.status == "CAN_EXCHANGE" && project.optLong("energy") > 0L) {
-                    TaskFlowPhase.BUSINESS_ACTION
+                    TaskFlowPhase.READY_TO_COMPLETE
                 } else {
                     TaskFlowPhase.UNKNOWN
                 }
@@ -2305,7 +2308,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     internal fun querySelfHome(): JSONObject? {
         var userHomeObj: JSONObject? = null
         try {
-            val start = System.currentTimeMillis()
             val response = AntForestRpcCall.queryHomePage()
             if (response.trim { it <= ' ' }.isEmpty()) {
                 //               Log.error(TAG, "获取自己主页信息失败：响应为空$response")
@@ -2319,11 +2321,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
 
             updateSelfHomePage(userHomeObj)
-            val end = System.currentTimeMillis()
-            // 安全获取服务器时间，如果没有则使用当前时间
-            val serverTime = userHomeObj.optLong("now", System.currentTimeMillis())
-            val offsetTime = offsetTimeMath.nextInteger(((start + end) / 2 - serverTime).toInt())
-            // Log.forest("服务器时间：$serverTime，本地与服务器时间差：$offsetTime")
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "查询自己主页异常", t)
         }
@@ -2370,7 +2367,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         }
         var friendHomeObj: JSONObject? = null
         try {
-            val start = System.currentTimeMillis()
             val response = AntForestRpcCall.queryFriendHomePage(safeUserId, actualFromAct, source)
             if (response.trim { it <= ' ' }.isEmpty()) {
                 //               Log.error( TAG, "获取好友主页信息失败：响应为空, userId: " + UserMap.getMaskName(userId) + response)
@@ -2420,11 +2416,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 FriendCapabilityRecorder.record(safeUserId, "FOREST", FriendCapabilityState.OPEN, "AntForest.queryFriendHomePage")
             }
             friendHomeCache[cacheKey] = friendHomeObj
-            val end = System.currentTimeMillis()
-            // 安全获取服务器时间，如果没有则使用当前时间
-            val serverTime = friendHomeObj.optLong("now", System.currentTimeMillis())
-            val offsetTime = offsetTimeMath.nextInteger(((start + end) / 2 - serverTime).toInt())
-            //  Log.forest("服务器时间：$serverTime，本地与服务器时间差：$offsetTime")
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "查询好友主页异常, userId: " + UserMap.getMaskName(userId), t)
         }
@@ -2771,7 +2762,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      */
     private data class CollectVivaResult(
         val failedBubbleIds: Set<Long>,
-        val allFailedBubblesExpired: Boolean
+        val allFailedBubblesExpired: Boolean,
+        val collectedEnergy: Int = 0,
     )
 
     /**
@@ -2796,6 +2788,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         val safeUserId = userId ?: return CollectVivaResult(emptySet(), false)
         if (bubbleIds.isEmpty()) return CollectVivaResult(emptySet(), false)
         var allFailedBubblesExpired = true
+        var collectedEnergy = 0
         val isBatchCollect = shouldUseBatchRobEnergyOnForestHomePage(fromTag, bubbleIds.size)
         if (isBatchCollect) {
             var i = 0
@@ -2812,6 +2805,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     rpcSource = rpcSource
                 )
                 collectEnergy(collectEnergyEntity)
+                collectedEnergy += collectEnergyEntity.collectedEnergy
                 failedBubbleIds.addAll(collectEnergyEntity.failedBubbleIds)
                 if (collectEnergyEntity.failedBubbleIds.isNotEmpty()) {
                     allFailedBubblesExpired = allFailedBubblesExpired && collectEnergyEntity.areAllFailedBubblesExpired()
@@ -2830,6 +2824,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     rpcSource = rpcSource
                 )
                 collectEnergy(collectEnergyEntity)
+                collectedEnergy += collectEnergyEntity.collectedEnergy
                 failedBubbleIds.addAll(collectEnergyEntity.failedBubbleIds)
                 if (collectEnergyEntity.failedBubbleIds.isNotEmpty()) {
                     allFailedBubblesExpired = allFailedBubblesExpired && collectEnergyEntity.areAllFailedBubblesExpired()
@@ -2838,7 +2833,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         }
         return CollectVivaResult(
             failedBubbleIds = failedBubbleIds,
-            allFailedBubblesExpired = failedBubbleIds.isNotEmpty() && allFailedBubblesExpired
+            allFailedBubblesExpired = failedBubbleIds.isNotEmpty() && allFailedBubblesExpired,
+            collectedEnergy = collectedEnergy,
         )
     }
 
@@ -3698,7 +3694,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val tryCount = collectEnergyEntity.addTryCount()
                 var collected = 0
                 val startTime = collectEnergyQueue.execute {
-                    val interval = when {
+                    val baseInterval = when {
                         needDouble -> {
                             collectEnergyEntity.unsetNeedDouble()
                             doubleCollectIntervalEntity!!.interval ?: 1000
@@ -3709,6 +3705,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         }
                         else -> collectIntervalEntity!!.interval ?: 1000
                     }
+                    val balanceExtra = if (balanceNetworkDelay?.value == true) {
+                        delayTimeMath.getAverageInteger().coerceIn(0, 5000)
+                    } else {
+                        0
+                    }
+                    val interval = baseInterval + balanceExtra
                     val sleep = interval - (System.currentTimeMillis() - lastCollectEnergyTime)
                     // 补足普通收取、双击或重试各自配置的请求间隔；已耗时会扣除，不再额外整段等待。
                     if (sleep > 0) GlobalThreadPools.sleepCompat(sleep)
@@ -3822,6 +3824,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         collected += bubble.getInt("collectedEnergy")
                     }
                     if (collected > 0) {
+                        collectEnergyEntity.collectedEnergy += collected
                         val randomIndex = random.nextInt(emojiList.size)
                         val randomEmoji = emojiList[randomIndex]
                         val collectType = "一键收取️"
@@ -3829,12 +3832,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                             collectType + randomEmoji + collected + "g[" + getAndCacheUserName(
                                 userId
                             ) + "]#" + bombSuffix
-                        selfId?.takeIf { it.isNotBlank() }?.let { uid ->
-                            Statistics.addData(uid, Statistics.DataType.COLLECTED, collected)
-                            totalCollected = Statistics.getData(uid, Statistics.TimeType.DAY, Statistics.DataType.COLLECTED)
-                        } ?: run {
-                            totalCollected += collected
-                        }
+                        recordCollectedEnergy(collected)
                         if (needDouble) {
                             Log.forest(str + "耗时[" + spendTime + "]ms[双击]")
                             Toast.show("$str[双击]")
@@ -3854,10 +3852,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         collectEnergyEntity.resetTryCount()
                         collectEnergy(collectEnergyEntity)
                     }
+                    maybeReturnWaterForCollectedFriend(collectEnergyEntity, userId)
                 } else if (jaBubbleLength == 1) {
                     val bubble = jaBubbles.getJSONObject(0)
                     collected += bubble.getInt("collectedEnergy")
                     if (collected > 0) {
+                        collectEnergyEntity.collectedEnergy += collected
                         val randomIndex = random.nextInt(emojiList.size)
                         val randomEmoji = emojiList[randomIndex]
                         val collectType = when (collectEnergyEntity.fromTag) {
@@ -3869,12 +3869,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                             collectType + randomEmoji + collected + "g[" + getAndCacheUserName(
                                 userId
                             ) + "]" + if (bombSuffix.isNotEmpty()) "#$bombSuffix" else ""
-                        selfId?.takeIf { it.isNotBlank() }?.let { uid ->
-                            Statistics.addData(uid, Statistics.DataType.COLLECTED, collected)
-                            totalCollected = Statistics.getData(uid, Statistics.TimeType.DAY, Statistics.DataType.COLLECTED)
-                        } ?: run {
-                            totalCollected += collected
-                        }
+                        recordCollectedEnergy(collected)
                         if (needDouble) {
                             Log.forest(str + "耗时[" + spendTime + "]ms[双击]")
                             Toast.show("$str[双击]")
@@ -3887,21 +3882,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         collectEnergyEntity.setNeedDouble()
                         collectEnergyEntity.resetTryCount()
                         collectEnergy(collectEnergyEntity)
+                        maybeReturnWaterForCollectedFriend(collectEnergyEntity, userId)
                         return@Runnable
                     }
-
-                    val userHome = collectEnergyEntity.userHome
-                    if (userHome != null) {
-                        val bizNo = userHome.optString("bizNo")
-                        if (bizNo.isNotEmpty()) {
-                            val returnCount = getReturnCount(collected)
-                            if (returnCount > 0 && isForestWateringEnabled()) {
-                                // ✅ 调用 returnFriendWater 增加通知好友开关
-                                val shouldNotifyFriend = notifyFriend?.value == true
-                                returnFriendWater(userId, bizNo, 1, returnCount, shouldNotifyFriend, selfId)
-                            }
-                        }
-                    }
+                    maybeReturnWaterForCollectedFriend(collectEnergyEntity, userId)
                 }
             } catch (e: Exception) {
                 Log.printStackTrace(TAG, "collectEnergy err", e)
@@ -3914,6 +3898,31 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         }
         taskCount.incrementAndGet()
         runnable.run()
+    }
+
+    private fun maybeReturnWaterForCollectedFriend(collectEnergyEntity: CollectEnergyEntity, userId: String) {
+        if (collectEnergyEntity.returnWaterHandled) return
+        if (userId == selfId || userId == UserMap.currentUid) return
+        if (!isForestWateringEnabled()) return
+        val userHome = collectEnergyEntity.userHome ?: return
+        val bizNo = userHome.optString("bizNo")
+        if (bizNo.isEmpty()) return
+        val returnCount = getReturnCount(collectEnergyEntity.collectedEnergy)
+        if (returnCount <= 0) return
+        collectEnergyEntity.returnWaterHandled = true
+        val shouldNotifyFriend = notifyFriend?.value == true
+        returnFriendWater(userId, bizNo, 1, returnCount, shouldNotifyFriend, selfId)
+    }
+
+    internal fun recordCollectedEnergy(energyCount: Int) {
+        if (energyCount <= 0) return
+        val uid = selfId?.takeIf { it.isNotBlank() } ?: UserMap.currentUid
+        if (uid.isNullOrBlank()) {
+            totalCollected += energyCount
+            return
+        }
+        Statistics.addData(uid, Statistics.DataType.COLLECTED, energyCount)
+        totalCollected = Statistics.getData(uid, Statistics.TimeType.DAY, Statistics.DataType.COLLECTED)
     }
 
     private fun getReturnCount(collected: Int): Int {
@@ -3971,6 +3980,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 }
             }
             appendUsingProps(teamUsingUserProps)
+            appendUsingProps(homeObj.optJSONArray("usingUserProps"))
             appendUsingProps(homeObj.optJSONArray("usingUserPropsNew"))
             appendUsingProps(homeObj.optJSONArray("loginUserUsingPropNew"))
             if (!ResChecker.checkRes(TAG, "刷新自己主页失败:", homeObj)) {
@@ -5937,11 +5947,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      */
     internal fun receiveTaskAward() {
         try {
-            val isSigned = Status.hasFlagToday(StatusFlags.FLAG_ANTFOREST_SIGN_DONE)
             val taskSources = mutableListOf(
                 "popupTask" to { AntForestRpcCall.popupTask() },
                 "home_leaves_task_list" to { AntForestRpcCall.queryLeafTaskList() },
                 "take_look_end_task_list" to { AntForestRpcCall.queryTakeLookEndTaskList() },
+                "home_task_list" to { AntForestRpcCall.queryTaskList() },
                 "open_green_home_task_list" to { AntForestRpcCall.queryOpenGreenHomeTaskList() },
                 "open_green_project_task_list" to {
                     AntForestRpcCall.listTaskopengreen(
@@ -5950,9 +5960,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     )
                 }
             )
-            if (!isSigned) {
-                taskSources.add("home_task_list" to { AntForestRpcCall.queryTaskList() })
-            }
             TaskFlowEngine(
                 ForestTaskFlowAdapter(taskSources = taskSources),
                 roundSleepMs = 1275L
@@ -6855,11 +6862,15 @@ class AntForest : ModelTask(), EnergyCollectCallback {
 
     internal fun giveProp() {
         val set = whoYouWantToGiveTo?.resolvedIds() ?: emptySet()
-        if (set.isNotEmpty()) {
-            for (userId in set.shuffled()) {
-                if (FriendGuard.shouldSkipFriend(userId, TAG, "赠送森林道具")) continue
-                if (queryFriendHome(userId, "giveProp") == null) continue
-                giveProp(userId)
+        if (set.isEmpty()) return
+        var gaveAny = false
+        for (userId in set.shuffled()) {
+            if (FriendGuard.shouldSkipFriend(userId, TAG, "赠送森林道具")) continue
+            if (queryFriendHome(userId, "giveProp") == null) continue
+            val given = giveProp(userId)
+            if (given) {
+                gaveAny = true
+            } else if (gaveAny) {
                 break
             }
         }
@@ -6869,9 +6880,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      * 向指定用户赠送道具。 这个方法首先查询可用的道具列表，然后选择一个道具赠送给目标用户。 如果有多个道具可用，会尝试继续赠送，直到所有道具都赠送完毕。
      *
      * @param targetUserId 目标用户的ID。
+     * @return 本次是否至少赠送成功一个道具。
      */
-    private fun giveProp(targetUserId: String?) {
-        val safeTargetUserId = targetUserId ?: return
+    private fun giveProp(targetUserId: String?): Boolean {
+        val safeTargetUserId = targetUserId ?: return false
+        var given = false
         try {
             do {
                 // 查询道具列表
@@ -6879,55 +6892,72 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val propListPayload = unwrapResData(propListJo)
                 if (ResChecker.checkRes(TAG, "查询道具列表失败:", propListPayload)) {
                     val forestPropVOList = propListPayload.optJSONArray("forestPropVOList")
-                    if (forestPropVOList != null && forestPropVOList.length() > 0) {
-                        val propJo = forestPropVOList.getJSONObject(0)
-                        // 部分道具没有赠送配置，属于正常业务状态，按“本道具不可赠”跳过而不是抛异常。
-                        val giveConfigVo = propJo.optJSONObject("giveConfigVO")
-                        if (giveConfigVo == null) {
-                            Log.forest("赠送道具跳过[${propJo.optString("propName")}无赠送配置]")
-                            return
+                    var propJo: JSONObject? = null
+                    var skippedNonGiftable = false
+                    if (forestPropVOList != null) {
+                        for (index in 0 until forestPropVOList.length()) {
+                            val candidate = forestPropVOList.optJSONObject(index) ?: continue
+                            // 部分道具没有赠送配置，属于正常业务状态，跳过并继续查找其他可赠送道具。
+                            val giveConfigVo = candidate.optJSONObject("giveConfigVO")
+                            if (giveConfigVo == null) {
+                                skippedNonGiftable = true
+                                Log.forest("赠送道具跳过[${candidate.optString("propName")}无赠送配置]")
+                                continue
+                            }
+                            val giveConfigId = giveConfigVo.optString("giveConfigId")
+                            val propGroup = candidate.optString("propGroup")
+                            val propId = candidate.optJSONArray("propIdList")?.optString(0).orEmpty()
+                            if (giveConfigId.isBlank() || propGroup.isBlank() || propId.isBlank()) {
+                                skippedNonGiftable = true
+                                Log.forest("赠送道具跳过[${candidate.optJSONObject("propConfigVO")?.optString("propName") ?: candidate.optString("propName")}]缺少必要字段")
+                                continue
+                            }
+                            propJo = candidate
+                            break
                         }
-                        val giveConfigId = giveConfigVo.optString("giveConfigId")
-                        val propName = propJo.optJSONObject("propConfigVO")?.optString("propName")
-                            ?: propJo.optString("propName")
-                        val propGroup = propJo.optString("propGroup")
-                        val propId = propJo.optJSONArray("propIdList")?.optString(0).orEmpty()
-                        if (propGroup.isBlank() || giveConfigId.isBlank() || propId.isBlank()) {
-                            Log.forest("赠送道具跳过[$propName]缺少必要字段")
-                            return
+                    }
+                    if (propJo == null) {
+                        if (skippedNonGiftable) {
+                            Log.forest("背包中没有具备赠送配置的可用道具")
                         }
-                        val giveResultPayload = unwrapResData(JSONObject(
-                            AntForestRpcCall.giveProp(
-                                giveConfigId,
-                                propGroup,
-                                propId,
-                                safeTargetUserId
-                            )
-                        ))
-                        if (ResChecker.checkRes(TAG, "赠送道具失败:", giveResultPayload)) {
-                            Log.forest("赠送道具🎭[" + UserMap.getMaskName(safeTargetUserId) + "]#" + propName)
-                            invalidatePropBagCache()
-                        } else {
-                            Log.error(
-                                TAG,
-                                "module=森林 action=giveProp code=${giveResultPayload.optString("resultCode", "UNKNOWN")} " +
-                                    "msg=${giveResultPayload.optString("resultDesc")} " +
-                                    "retriable=${giveResultPayload.optBoolean("retriable", false)} raw=$giveResultPayload"
-                            )
-                            return
-                        }
+                        return given
+                    }
+                    val giveConfigId = propJo.optJSONObject("giveConfigVO")?.optString("giveConfigId").orEmpty()
+                    val propName = propJo.optJSONObject("propConfigVO")?.optString("propName")
+                        ?: propJo.optString("propName")
+                    val propGroup = propJo.optString("propGroup")
+                    val propId = propJo.optJSONArray("propIdList")?.optString(0).orEmpty()
+                    val giveResultPayload = unwrapResData(JSONObject(
+                        AntForestRpcCall.giveProp(
+                            giveConfigId,
+                            propGroup,
+                            propId,
+                            safeTargetUserId
+                        )
+                    ))
+                    if (ResChecker.checkRes(TAG, "赠送道具失败:", giveResultPayload)) {
+                        Log.forest("赠送道具🎭[" + UserMap.getMaskName(safeTargetUserId) + "]#" + propName)
+                        invalidatePropBagCache()
+                        given = true
                     } else {
-                        return
+                        Log.error(
+                            TAG,
+                            "module=森林 action=giveProp code=${giveResultPayload.optString("resultCode", "UNKNOWN")} " +
+                                "msg=${giveResultPayload.optString("resultDesc")} " +
+                                "retriable=${giveResultPayload.optBoolean("retriable", false)} raw=$giveResultPayload"
+                        )
+                        return given
                     }
                 } else {
                     Log.error(TAG, "赠送道具查询结果${propListPayload.optString("resultDesc")}")
-                    return
+                    return given
                 }
             } while (!Thread.currentThread().isInterrupted)
         } catch (th: Throwable) {
             // 打印异常信息
             Log.printStackTrace(TAG, "giveProp err", th)
         }
+        return given
     }
 
     /**
@@ -7083,7 +7113,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     }
 
     private fun hasUsingPropStatePayload(homeObj: JSONObject): Boolean {
-        if (homeObj.optJSONArray("usingUserPropsNew") != null ||
+        if (homeObj.optJSONArray("usingUserProps") != null ||
+            homeObj.optJSONArray("usingUserPropsNew") != null ||
             homeObj.optJSONArray("loginUserUsingPropNew") != null
         ) {
             return true
@@ -7114,8 +7145,23 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         return props
     }
 
-    private fun selectPreferredBoostProp(bagObject: JSONObject?): JSONObject? {
-        val boostProps = collectAvailablePropsByGroup(bagObject, "boost")
+    private fun isLimitedTimeProp(propObject: JSONObject?): Boolean {
+        if (propObject == null) return false
+        val type = getPropType(propObject)
+        if (type.contains("LIMIT_TIME", ignoreCase = true)) return true
+        return propObject.optLong("recentExpireTime", 0L) > 0L
+    }
+
+    private fun selectPreferredBoostProp(
+        bagObject: JSONObject?,
+        choice: Int = ApplyPropType.ALL,
+    ): JSONObject? {
+        val allBoostProps = collectAvailablePropsByGroup(bagObject, "boost")
+        val boostProps = if (choice == ApplyPropType.ONLY_LIMIT_TIME) {
+            allBoostProps.filter { isLimitedTimeProp(it) }.toMutableList()
+        } else {
+            allBoostProps
+        }
         if (boostProps.isEmpty()) {
             return null
         }
@@ -7684,8 +7730,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 // 尝试使用道具
                 Log.forest("尝试使用卡: $propName")
                 if (usePropBag(propObj)) {
-                    // 使用成功，更新状态并结束循环
-                    doubleEndTime = System.currentTimeMillis() + 5 * TimeFormatter.ONE_MINUTE_MS
+                    // usePropBag 内部已刷新主页并写入服务端 endTime；仅在没有更晚状态时回退 5 分钟。
+                    val usedAt = System.currentTimeMillis()
+                    if (doubleEndTime <= usedAt) {
+                        doubleEndTime = usedAt + 5 * TimeFormatter.ONE_MINUTE_MS
+                    }
                     Status.doubleToday()
                     success = true
                     break
@@ -7707,12 +7756,22 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      * @param bagObject 背包的JSON对象
      */
     private fun useStealthCard(bagObject: JSONObject?) {
+        val choice = stealthCard?.value ?: ApplyPropType.CLOSE
+        if (choice == ApplyPropType.CLOSE) return
+        val propTypes = if (choice == ApplyPropType.ONLY_LIMIT_TIME) {
+            arrayOf<String>("LIMIT_TIME_STEALTH_CARD")
+        } else {
+            arrayOf<String>("LIMIT_TIME_STEALTH_CARD", "STEALTH_CARD")
+        }
         val config = PropConfig(
             "隐身卡",
-            arrayOf<String>("LIMIT_TIME_STEALTH_CARD", "STEALTH_CARD"),
+            propTypes,
             null,  // 无特殊条件
             { replenishSelectedRewardsForMissingProp("隐身卡", stealthCardConstant?.value == true, ExchangeEffectNeed.FOREST_STEALTH) != null },
-            { time: Long? -> stealthEndTime = time!! + TimeFormatter.ONE_DAY_MS }
+            { time: Long? ->
+                val base = time ?: System.currentTimeMillis()
+                stealthEndTime = maxOf(stealthEndTime, base + TimeFormatter.ONE_DAY_MS)
+            }
         )
         usePropTemplate(bagObject, config, stealthCardConstant?.value == true)
     }
@@ -7827,6 +7886,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     private fun useBubbleBoostCard(bag: JSONObject? = queryPropList()): JSONObject? {
         var latestHome: JSONObject? = null
         try {
+            val choice = bubbleBoostCard?.value ?: ApplyPropType.CLOSE
+            if (choice == ApplyPropType.CLOSE) return null
             // 先检查自己是否有未成熟的能量球
             val selfHomeObj = querySelfHome()
             if (selfHomeObj == null) {
@@ -7835,7 +7896,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
             // 检查是否有未来才会成熟的能量球（bubbleCount > 0且produceTime > serverTime）
             val serverTime = selfHomeObj.optLong("now", System.currentTimeMillis())
-            val bubbles = selfHomeObj.optJSONArray("bubbles")
+            val bubbles = if (isTeam(selfHomeObj)) {
+                selfHomeObj.optJSONObject("teamHomeResult")?.optJSONObject("mainMember")?.optJSONArray("bubbles")
+            } else {
+                selfHomeObj.optJSONArray("bubbles")
+            }
             var hasWaitingBubbles = false
             if (bubbles != null && bubbles.length() > 0) {
                 for (i in 0..<bubbles.length()) {
@@ -7857,9 +7922,9 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 return selfHomeObj
             }
 
-            var jo = selectPreferredBoostProp(bag)
+            var jo = selectPreferredBoostProp(bag, choice)
             if (jo == null && YouthPrivilege.claimForestPropsFromForest()) {
-                jo = selectPreferredBoostProp(queryPropList(true))
+                jo = selectPreferredBoostProp(queryPropList(true), choice)
             }
             if (jo != null) {
                 val propName = getPropName(jo)
@@ -7875,7 +7940,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     bubbleBoostCard?.value != ApplyPropType.CLOSE,
                     ExchangeEffectNeed.FOREST_BUBBLE_BOOST
                 )
-                val exchangedProp = selectPreferredBoostProp(refreshedBag)
+                val exchangedProp = selectPreferredBoostProp(refreshedBag, choice)
                 if (exchangedProp != null && usePropBag(exchangedProp, needRefreshHome = false)) {
                     Log.forest("使用补兑加速卡🌪[${getPropName(exchangedProp)}]")
                     latestHome = collectSelfEnergyImmediately("补兑加速卡")
@@ -8264,10 +8329,44 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      *
      * @param bagObject 背包的JSON对象
      */
+    private fun collectEnergyBombCardProps(bagObject: JSONObject?): MutableList<JSONObject> {
+        val result: MutableList<JSONObject> = ArrayList()
+        val forestPropVOList = bagObject?.optJSONArray("forestPropVOList") ?: return result
+        val now = System.currentTimeMillis()
+        for (i in 0 until forestPropVOList.length()) {
+            val prop = forestPropVOList.optJSONObject(i) ?: continue
+            if (!hasPropStock(prop)) continue
+            val propGroup = prop.optString("propGroup")
+            val propType = getPropType(prop)
+            if (propGroup != "energyBombCard" &&
+                !propType.contains("BOMB_CARD", ignoreCase = true) &&
+                !propType.contains("NO_EXPIRE", ignoreCase = true)
+            ) {
+                continue
+            }
+            val expireTime = prop.optLong("recentExpireTime", 0L)
+            if (expireTime > 0L && expireTime <= now) continue
+            result.add(prop)
+        }
+        return result
+    }
+
+    private fun selectEnergyBombCardProp(bagObject: JSONObject?, choice: Int): JSONObject? {
+        if (choice == ApplyPropType.CLOSE) return null
+        return collectEnergyBombCardProps(bagObject)
+            .filter { choice != ApplyPropType.ONLY_LIMIT_TIME || isLimitedTimeProp(it) }
+            .sortedBy { prop ->
+                prop.optLong("recentExpireTime", 0L).takeIf { it > 0L } ?: Long.MAX_VALUE
+            }
+            .firstOrNull()
+    }
+
     private fun useEnergyBombCard(bagObject: JSONObject?) {
         try {
+            val choice = energyBombCardType?.value ?: ApplyPropType.CLOSE
+            if (choice == ApplyPropType.CLOSE) return
             Log.forest("尝试使用炸弹卡...")
-            var jo = findPropBag(bagObject, "ENERGY_BOMB_CARD")
+            var jo = selectEnergyBombCardProp(bagObject, choice)
             if (jo == null) {
                 Log.forest("背包中没有炸弹卡，尝试兑换...")
                 val replenishResult = ExchangeReplenisher.replenish(
@@ -8278,7 +8377,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     queryPropList(true)
                 }
                 if (replenishResult == ExchangeReplenishResult.EXCHANGED) {
-                    jo = findPropBag(queryPropList(true), "ENERGY_BOMB_CARD")
+                    jo = selectEnergyBombCardProp(queryPropList(true), choice)
                 } else {
                     Log.forest("能量炸弹卡补兑未完成#$replenishResult")
                 }
@@ -8347,6 +8446,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             private var optionalTasks: List<ForestLeyuanOptionalTask>? = null
             private var candidates = emptyList<ForestGameCenterProgressCandidate>()
             private var rights: JSONObject? = null
+            private val quotaRejected = mutableSetOf<String>()
+            private val quotaAttempted = mutableSetOf<String>()
 
             override fun query(): JSONObject {
                 val response = JSONObject(AntForestRpcCall.queryGameList(currentForestGameCenterRecentAppRecords()))
@@ -8369,6 +8470,16 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val limit = rights?.let(::getForestDrawQuotaLimit) ?: 0
                 candidates = buildForestGameCenterProgressCandidates(optionalTasks.orEmpty(), response)
                 rememberForestGameCenterAppIdsFromCandidates(candidates)
+                val remaining = if (quota >= 0 && used >= 0 && limit > 0) {
+                    (limit - used - quota).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                val canReplenish = remaining > 0 && candidates.any { candidate ->
+                    isForestQuotaReplenishable(candidate) &&
+                        candidate.key !in quotaRejected &&
+                        !TaskBlacklist.isTaskInBlacklist(forestTaskBlacklistModule, "gameCenter:${candidate.key}")
+                }
                 return buildList {
                     for (candidate in candidates) add(TaskFlowItem(
                         id = candidate.key, title = candidate.title,
@@ -8383,6 +8494,14 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         progress = "${candidate.status}:${candidate.rightTimes}:${candidate.rightTimesLimit}",
                         blacklistKeys = listOf("gameCenter:${candidate.key}"),
                     ))
+                    if (canReplenish) {
+                        add(TaskFlowItem(
+                            id = "quota", title = "森林乐园补宝箱次数",
+                            status = "TODO", raw = rights, current = quota, limit = limit,
+                            progress = "remaining=$remaining quota=$quota used=$used limit=$limit",
+                            blacklistKeys = emptyList(),
+                        ))
+                    }
                     if (rights != null && quota >= 0 && used >= 0) {
                         add(TaskFlowItem(
                             id = "draw", title = "森林乐园开宝箱",
@@ -8413,6 +8532,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 if (action == TaskFlowAction.RECEIVE) super.blacklistKey(item, action) else "gameCenter:${item.id}"
 
             override fun mapPhase(item: TaskFlowItem): TaskFlowPhase {
+                if (item.id == "quota") return if (item.status == "TODO") TaskFlowPhase.READY_TO_COMPLETE else TaskFlowPhase.TERMINAL
                 if (item.id == "draw") return if (item.status == "TODO") TaskFlowPhase.READY_TO_COMPLETE else TaskFlowPhase.TERMINAL
                 val candidate = candidates.firstOrNull { it.key == item.id } ?: return TaskFlowPhase.UNKNOWN
                 if (candidate.rawTask != null && item.status in FOREST_LEYUAN_REWARD_READY_STATUSES) return TaskFlowPhase.REWARD_READY
@@ -8438,15 +8558,48 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
 
             override fun complete(item: TaskFlowItem): TaskFlowActionResult {
+                if (item.id == "quota") {
+                    return runBlocking {
+                        val (updatedRights, gained) = replenishForestGameCenterDrawQuota(
+                            candidates, rights, quotaRejected, quotaAttempted,
+                        )
+                        if (updatedRights != null) rights = updatedRights
+                        if (gained) {
+                            TaskFlowActionResult.success(progressChanged = true).copy(submissionStarted = true)
+                        } else {
+                            TaskFlowActionResult.defer(
+                                DeferredReason.PREREQUISITE_PENDING,
+                                "当前没有可补充宝箱次数的游戏任务",
+                            ).copy(submissionStarted = false)
+                        }
+                    }
+                }
                 if (item.id == "draw") {
-                    val count = (rights?.let(::getForestDrawQuotaCanUse) ?: 0).coerceAtMost(10)
+                    val currentRights = rights
+                    val quota = currentRights?.let(::getForestDrawQuotaCanUse) ?: 0
+                    val used = currentRights?.let(::getForestDrawUsedCount) ?: 0
+                    val limit = currentRights?.let(::getForestDrawQuotaLimit) ?: 0
+                    val count = if (limit > 0) {
+                        (limit - used).coerceAtLeast(0).coerceAtMost(quota)
+                    } else {
+                        quota
+                    }
                     if (count <= 0) return TaskFlowActionResult.success(progressChanged = false).copy(submissionStarted = false)
                     val response = JSONObject(AntForestRpcCall.drawGameCenterAward(count))
                     if (!ResChecker.checkRes(TAG, response)) return forestTaskActionFailureResult(response, "drawGameCenterAward", "count=$count")
                     val awards = findForestDrawAwardList(response.optJSONObject("resData") ?: response)
+                    var energyGain = 0
                     for (i in 0 until (awards?.length() ?: 0)) {
                         val award = awards?.optJSONObject(i) ?: continue
-                        Log.forest("森林乐园🎁[${award.optString("awardName")}×${award.optInt("awardCount")}]")
+                        val awardCount = award.optInt("awardCount")
+                        val awardName = award.optString("awardName")
+                        Log.forest("森林乐园🎁[$awardName×$awardCount]")
+                        if (award.optString("awardType").equals("ENERGY", ignoreCase = true) || awardName.contains("能量")) {
+                            energyGain += awardCount
+                        }
+                    }
+                    if (energyGain > 0) {
+                        MetricStore.add(MetricStore.Keys.FOREST_LEYUAN_ENERGY_TODAY, energyGain.toLong())
                     }
                     return TaskFlowActionResult.success(progressChanged = false)
                 }
@@ -8461,6 +8614,130 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             override fun logInfo(message: String) = Log.forest(message)
             override fun logError(message: String) = Log.error(TAG, message)
         }).run()
+    }
+
+    private fun isForestQuotaReplenishable(candidate: ForestGameCenterProgressCandidate): Boolean {
+        if (candidate.sourceName != "queryGameList" || candidate.rawBenefit == null) return false
+        val decision = forestGameCenterDecision(candidate)
+        val task = decision.mappedTask ?: return false
+        if (decision.action != GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT) return false
+        return task.actions.isNotEmpty() || task.protocolParameters.keys.any { it.startsWith("action.") }
+    }
+
+    private suspend fun replenishForestGameCenterDrawQuota(
+        candidates: List<ForestGameCenterProgressCandidate>,
+        initialRights: JSONObject?,
+        rejected: MutableSet<String>,
+        attempted: MutableSet<String>,
+    ): Pair<JSONObject?, Boolean> {
+        var latestRights = initialRights
+        var quota = latestRights?.let(::getForestDrawQuotaCanUse) ?: -1
+        var used = latestRights?.let(::getForestDrawUsedCount) ?: -1
+        var limit = latestRights?.let(::getForestDrawQuotaLimit) ?: 0
+        if (quota < 0 || used < 0 || limit <= 0 || used + quota >= limit) {
+            return latestRights to false
+        }
+        var gained = false
+        var attempts = 0
+        val maxAttempts = 60
+        for (candidate in candidates) {
+            if (used + quota >= limit || attempts >= maxAttempts) break
+            if (!isForestQuotaReplenishable(candidate)) continue
+            if (candidate.key in rejected) continue
+            if (TaskBlacklist.isTaskInBlacklist(forestTaskBlacklistModule, "gameCenter:${candidate.key}")) continue
+            val snapshotKey = "${candidate.key}:${candidate.rightTimes}:${candidate.rightTimesLimit}"
+            if (snapshotKey in attempted) continue
+            attempted += snapshotKey
+            val decision = forestGameCenterDecision(candidate)
+            val mappedTask = decision.mappedTask ?: continue
+            attempts++
+            val beforeQuota = quota
+            val beforeRightTimes = candidate.rightTimes
+            val beforeStatus = candidate.status
+            var responseAfterReport: JSONObject? = null
+            val result = try {
+                NonDurationGameTask.advance(
+                    mappedTask,
+                    candidate.rawTask,
+                    candidate.rawBenefit,
+                    candidate.rawGame,
+                    channel = GameTask.Forest_slxcc.channel,
+                    detail = "replenish taskId=${candidate.taskType}",
+                    logger = Log::forest,
+                    confirmProgress = {
+                        val response = JSONObject(AntForestRpcCall.queryGameList(currentForestGameCenterRecentAppRecords()))
+                        if (!ResChecker.checkRes(TAG, "森林游戏补宝箱上报后列表查询失败:", response)) {
+                            null
+                        } else {
+                            responseAfterReport = response
+                            val rightsAfter = resolveForestDrawRights(response, true)?.drawRights
+                            val quotaAfter = rightsAfter?.let(::getForestDrawQuotaCanUse) ?: -1
+                            if (quotaAfter > beforeQuota) {
+                                true
+                            } else {
+                                val current = GameCenterPlayRpcCall.collectDeliveryBenefitCandidates(response)
+                                    .firstOrNull { it.appId == candidate.appId && it.taskId == candidate.taskType }
+                                if (current == null) {
+                                    Log.error(TAG, "森林补宝箱候选消失[${candidate.key}]")
+                                    null
+                                } else {
+                                    current.rightTimes > beforeRightTimes ||
+                                        current.taskStatus != beforeStatus &&
+                                        (current.taskStatus in FOREST_LEYUAN_REWARD_READY_STATUSES ||
+                                            isForestGameCenterDeliveryTerminal(current.taskStatus))
+                                }
+                            }
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is InterruptedException) throw t
+                Log.printStackTrace(TAG, "森林乐园补宝箱次数[${candidate.title}]异常", t)
+                TaskFlowActionResult.failure(
+                    TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                    message = t.message.orEmpty(),
+                )
+            }
+            responseAfterReport?.let { response ->
+                val rightsAfter = resolveForestDrawRights(response, true)?.drawRights
+                if (rightsAfter != null) {
+                    val quotaAfter = rightsAfter.let(::getForestDrawQuotaCanUse)
+                    val usedAfter = rightsAfter.let(::getForestDrawUsedCount)
+                    val limitAfter = rightsAfter.let(::getForestDrawQuotaLimit)
+                    if (quotaAfter >= 0 && usedAfter >= 0) {
+                        if (quotaAfter > quota) gained = true
+                        latestRights = rightsAfter
+                        quota = quotaAfter
+                        used = usedAfter
+                        if (limitAfter > 0) limit = limitAfter
+                    }
+                }
+            }
+            if (result.failureType != null) {
+                Log.error(
+                    TAG,
+                    "森林乐园补宝箱次数[${candidate.title}]失败: code=${result.code} msg=${result.message} raw=${result.raw}",
+                )
+                rejected += candidate.key
+                if (result.failureType in setOf(
+                        TaskRpcFailureType.NON_RETRYABLE_INVALID,
+                        TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
+                    )
+                ) {
+                    TaskBlacklist.addToBlacklist(
+                        forestTaskBlacklistModule,
+                        "gameCenter:${candidate.key}",
+                        candidate.title,
+                    )
+                }
+                continue
+            }
+            if (!result.success && result.deferredReason != null) {
+                rejected += candidate.key
+            }
+        }
+        Log.forest("森林乐园补宝箱次数完成[quota=$quota used=$used limit=$limit gained=$gained]")
+        return latestRights to gained
     }
 
     private data class ForestDrawRightsSource(
@@ -9034,6 +9311,11 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         return userName
     }
 
+    override fun destroy() {
+        if (instance === this) instance = null
+        super.destroy()
+    }
+
     companion object {
         val TAG: String = AntForest::class.java.getSimpleName()
 
@@ -9066,8 +9348,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         @JvmField
         var instance: AntForest? = null
 
-
-        private val offsetTimeMath = Average(5)
 
         /** 保护罩默认在剩余 24 小时时尝试续用。 */
         private const val DEFAULT_SHIELD_RENEW_THRESHOLD_HOURS = 24
@@ -9256,9 +9536,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val targetBubbleIds = mutableListOf(targetBubbleId)
             Log.forest("蹲点收取确认目标能量球[$targetBubbleId]可收；同页其他${availableBubbles.size - 1}个气泡不随本任务提交")
 
-            // 记录收取前的总能量
-            val beforeTotal = totalCollected
-
             if (!canRunWaitingCollection()) {
                 return CollectResult(
                     success = false,
@@ -9277,8 +9554,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             )
             val failedBubbleIds = collectVivaResult.failedBubbleIds
 
-            // 计算收取的能量数量
-            val collectedEnergy = totalCollected - beforeTotal
+            // 使用本次实体独立累计的收取量，避免与主流程并发修改 totalCollected 产生竞态。
+            val collectedEnergy = collectVivaResult.collectedEnergy
             val requestedBubbleIds = targetBubbleIds.toSet()
             val allRequestedFailed = failedBubbleIds.isNotEmpty() && failedBubbleIds.containsAll(requestedBubbleIds)
 
@@ -9606,18 +9883,20 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     /**
      * 手动触发森林打地鼠
      */
-    suspend fun manualWhackMole() {
-        try {
+    suspend fun manualWhackMole(): Boolean {
+        return try {
             val obj = querySelfHome()
             if (obj != null) {
                 Log.forest("🎮 手动触发拼手速任务")
                 WhackMole.startSuspend()
             } else {
                 Log.forest("无法获取自己主页信息")
+                false
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Log.printStackTrace(TAG, t)
+            false
         }
     }
 
@@ -9625,38 +9904,43 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      * 手动运行能量雨逻辑
      * @param exchange 是否在机会耗尽后使用库存卡并按配置补兑
      */
-    suspend fun manualUseEnergyRain(exchange: Boolean) {
-        try {
+    suspend fun manualUseEnergyRain(exchange: Boolean): Boolean {
+        return try {
             Log.forest("🚀 开始执行手动能量雨任务...")
             val obj = querySelfHome()
-            if (obj != null) {
-
-                if (EnergyRainCoroutine.execEnergyRain(
-                        isManual = true,
-                        chanceCardUser = { attemptedPropIds ->
-                            exchange && useEnergyRainChanceCard(attemptedPropIds)
-                        },
-                        gameTaskCloser = EnergyRainCoroutine.EnergyRainGameDriveCloser { request ->
-                            closeEnergyRainGameDriveTask(request)
-                        }
-                    )
-                ) {
-                    handleEnergyRainPostFlow()
-                    if (!hasPendingRobMultiplierEnergy()) {
-                        updateSelfHomePage(homePageSource = AntForestRpcCall.BACK_FROM_ENERGY_RAIN_SOURCE)
-                    }
-                    if (hasPendingRobMultiplierEnergy()) {
-                        updateSelfHomePage(
-                            collectRobMultiplierEnergy = true
-                        )
-                    }
-                }
-                Log.forest("✅ 手动能量雨任务处理完毕")
-            } else {
+            if (obj == null) {
                 Log.forest("无法获取自己主页信息")
+                return false
             }
+
+            val executed = EnergyRainCoroutine.execEnergyRain(
+                isManual = true,
+                chanceCardUser = { attemptedPropIds ->
+                    exchange && useEnergyRainChanceCard(attemptedPropIds)
+                },
+                gameTaskCloser = EnergyRainCoroutine.EnergyRainGameDriveCloser { request ->
+                    closeEnergyRainGameDriveTask(request)
+                }
+            )
+            if (!executed) {
+                Log.forest("⚠️ 手动能量雨未执行或今日无可用机会")
+                return false
+            }
+            handleEnergyRainPostFlow()
+            if (!hasPendingRobMultiplierEnergy()) {
+                updateSelfHomePage(homePageSource = AntForestRpcCall.BACK_FROM_ENERGY_RAIN_SOURCE)
+            }
+            if (hasPendingRobMultiplierEnergy()) {
+                updateSelfHomePage(
+                    collectRobMultiplierEnergy = true
+                )
+            }
+            Log.forest("✅ 手动能量雨任务处理完毕")
+            true
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.printStackTrace(TAG, "manualUseEnergyRain 异常:", t)
+            false
         }
     }
 }

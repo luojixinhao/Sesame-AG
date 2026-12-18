@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antOrchard
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
@@ -91,6 +92,7 @@ internal fun AntOrchard.runOrchardChouChouLe(userId: String, rewardsOnly: Boolea
                 Log.error(TAG, "农场抽抽乐余额未推进，停止本次抽奖 raw=$response")
                 return TaskExecutionOutcome.FAILED
             }
+            MetricStore.add(MetricStore.Keys.FARM_CHOUCHOULE_DRAW_TODAY, (previousBalance - balance).toLong())
             // 剩余次数大于零时按农场 executeInterval 配置衔接下一次抽奖。
             if (balance > 0) CoroutineUtils.sleepCompat(executeIntervalInt.toLong())
         }

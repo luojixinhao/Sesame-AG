@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antMember
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
@@ -8,6 +9,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
+import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
@@ -68,6 +70,10 @@ private class YebExpGoldTaskGroup(
 }
 
 internal fun AntMember.handleYebExpGoldTasks() {
+    if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_DONE)) {
+        Log.member("余额宝体验金今日已处理，跳过")
+        return
+    }
     try {
         val indexResult = TaskFlowEngine(YebExpGoldTaskFlowAdapter(this, useIndex = true), roundSleepMs = 425L).run()
         if (indexResult.interrupted || ApplicationHookConstants.isOffline()) return
@@ -85,11 +91,13 @@ internal fun AntMember.handleYebExpGoldTasks() {
             if (!adapter.queryStopped) handleYebExpGoldCertVouchers()
             return
         }
+        recordYebExpGoldMetrics(queryResponse)
         val vouchersConverted = handleYebExpGoldCertVouchers()
         handledTask = vouchersConverted || handledTask
         if (ApplicationHookConstants.isOffline()) return
         if (vouchersConverted) {
             queryResponse = JSONObject(AntMemberYebExpGoldRpcCall.queryYebExpGoldMain())
+            if (isYebExpGoldSuccess(queryResponse)) recordYebExpGoldMetrics(queryResponse)
         }
         if (isYebExpGoldSuccess(queryResponse)) {
             handledTask = handleYebExpGoldExchange(queryResponse) || handledTask
@@ -100,11 +108,43 @@ internal fun AntMember.handleYebExpGoldTasks() {
         if (manualTaskTitles.isNotEmpty()) {
             Log.member("余额宝体验金任务未完成: "+manualTaskTitles.joinToString("、"))
         }
+        maybeMarkYebExpGoldDone(indexResult, runResult, manualTaskTitles)
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
         Log.printStackTrace("AntMemberYebExpGold", "handleYebExpGoldTasks err:", t)
     }
+}
+
+private fun maybeMarkYebExpGoldDone(
+    indexResult: TaskFlowRunResult,
+    runResult: TaskFlowRunResult,
+    manualTaskTitles: Set<String>,
+) {
+    if (manualTaskTitles.isNotEmpty()) return
+    if (!indexResult.completed || !runResult.completed) return
+    if (indexResult.failureCount > 0 || runResult.failureCount > 0) return
+    if (!Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_SIGN_DONE)) return
+    if (!Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_VOUCHER_CONVERT_DONE)) return
+    if (!Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE)) return
+    Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_DONE)
+}
+
+private fun recordYebExpGoldMetrics(response: JSONObject) {
+    val resultData = response.optJSONObject("resultData") ?: return
+    val balance = resultData.optString("balance").trim().toDoubleOrNull()
+    val threshold = when (val value = resultData.opt("subThreshold")) {
+        is Number -> value.toDouble()
+        is String -> value.trim().toDoubleOrNull()
+        else -> null
+    }
+    if (balance == null && threshold == null) return
+    MetricStore.putAll(
+        linkedMapOf(
+            MetricStore.Keys.MEMBER_YEB_GOLD_BALANCE to balance?.let { Math.round(it * 100.0) },
+            MetricStore.Keys.MEMBER_YEB_GOLD_THRESHOLD to threshold?.let { Math.round(it * 100.0) },
+        )
+    )
 }
 
 private class YebExpGoldTaskFlowAdapter(
@@ -155,6 +195,7 @@ private class YebExpGoldTaskFlowAdapter(
         queryStopped = RpcDailyCircuit.isStopResponse(main) || RpcOfflineRisk.isHardBlocked(main) ||
             ApplicationHookConstants.isOffline()
         if (!isYebExpGoldSuccess(main) || queryStopped) return main
+        recordYebExpGoldMetrics(main)
         mainResponse = main
         queryRpc = "com.alipay.yebpromobff.promosdk2024.task.query"
         val taskResponse = JSONObject(AntMemberYebExpGoldRpcCall.queryYebExpGoldTaskList())
@@ -338,6 +379,7 @@ private class YebExpGoldTaskFlowAdapter(
 }
 
 private fun handleYebExpGoldCertVouchers(): Boolean {
+    if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_VOUCHER_CONVERT_DONE)) return false
     var queryResponse = runCatching {
         JSONObject(AntMemberYebExpGoldRpcCall.queryYebTrialCertVoucher())
     }.onFailure {
@@ -355,7 +397,11 @@ private fun handleYebExpGoldCertVouchers(): Boolean {
             Log.error("AntMemberYebExpGold", "余额宝体验金券查询缺少totalCount/certVoucherInfoList rpc=alipay.yebprod.query.queryYebTrialCertVoucher raw=$queryResponse")
             return false
         }
-    if (pendingCount == 0) return false
+    MetricStore.put(MetricStore.Keys.MEMBER_YEB_VOUCHER_COUNT, pendingCount.toLong())
+    if (pendingCount == 0) {
+        Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_VOUCHER_CONVERT_DONE)
+        return false
+    }
 
     var handled = false
     while (pendingCount > 0) {
@@ -393,6 +439,7 @@ private fun handleYebExpGoldCertVouchers(): Boolean {
             Log.error("AntMemberYebExpGold", "余额宝体验金券使用后回查缺少totalCount/certVoucherInfoList rpc=alipay.yebprod.query.queryYebTrialCertVoucher raw=$queryResponse")
             return handled
         }
+        MetricStore.put(MetricStore.Keys.MEMBER_YEB_VOUCHER_COUNT, remainingCount.toLong())
         if (remainingCount == 0) {
             Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_VOUCHER_CONVERT_DONE)
             return handled
@@ -716,6 +763,7 @@ private fun handleYebExpGoldExchange(queryResponse: JSONObject): Boolean {
     }
 
     val resultData = queryResponse.optJSONObject("resultData") ?: return false
+    recordYebExpGoldMetrics(queryResponse)
     val balanceText = resultData.optString("balance")
     val balance = balanceText.toDoubleOrNull() ?: return false
     val threshold = when (val thresholdValue = resultData.opt("subThreshold")) {
@@ -725,10 +773,14 @@ private fun handleYebExpGoldExchange(queryResponse: JSONObject): Boolean {
     }
     val thresholdText = resultData.opt("subThreshold")?.toString().orEmpty()
 
-    if (balance <= 0.0) return false
+    if (balance <= 0.0) {
+        Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE)
+        return false
+    }
 
     if (threshold > 0.0 && balance < threshold) {
         Log.member("余额宝体验金未达兑换门槛: 当前$balanceText，最低需${thresholdText.ifBlank { threshold.toString() }}")
+        Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE)
         return false
     }
 
@@ -776,6 +828,7 @@ private fun handleYebExpGoldExchange(queryResponse: JSONObject): Boolean {
     }
     Log.member("余额宝体验金💰[兑换激活]#${amountText}元$extraInfo")
     Status.setFlagToday(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE)
+    MetricStore.put(MetricStore.Keys.MEMBER_YEB_GOLD_BALANCE, 0L)
     val assetResponse = JSONObject(AntMemberYebExpGoldRpcCall.queryYebTrialAsset())
     if (!isYebExpGoldSuccess(assetResponse)) {
         Log.error("AntMemberYebExpGold", "体验金激活成功后资产回查失败: ${getYebExpGoldErrorDesc(assetResponse)} raw=$assetResponse")

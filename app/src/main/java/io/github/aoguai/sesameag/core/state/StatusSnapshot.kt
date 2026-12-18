@@ -1,8 +1,13 @@
 package io.github.aoguai.sesameag.core.state
 
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
+import io.github.aoguai.sesameag.core.catalog.ItemKind
 import io.github.aoguai.sesameag.core.catalog.ItemKey
 import io.github.aoguai.sesameag.core.catalog.ItemTier
+import io.github.aoguai.sesameag.core.catalog.isEnabledBusinessField
+import io.github.aoguai.sesameag.core.catalog.isGateOpen
+import io.github.aoguai.sesameag.model.Model
+import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 
 /**
  * [LOCAL FEATURE] 状态快照构建：把目录 + 状态 + 指标整理成 dashboard 可直接消费的结构。
@@ -24,20 +29,38 @@ object StatusSnapshot {
         val dayKey = ItemStateStore.dayKey(nowMs)
         val stateSnapshot = ItemStateStore.snapshot(activeUserId)
         val records = stateSnapshot.items.values.associateBy { it.key }
+        val modelConfigs = Model.getModelConfigMap()
 
         val majors = ItemCatalog.majors().map { major ->
+            val config = modelConfigs[major.code]
+            // 配置尚未加载时导出 null（未知），不能把所有项误标成“未启用”。
+            val majorEnabled = config?.let {
+                (it.fields["enable"] as? BooleanModelField)?.value == true
+            }
             val items = major.items.map { item ->
                 val record = records[item.key.toString()]
-                renderItem(item, record, nowMs, dayKey)
+                renderItem(item, record, nowMs, dayKey, config?.fields, majorEnabled)
             }
             // SWITCH 与 BUSINESS 都参与统计；PARAM 只做参考。
-            val switchStates = items.filter { it["kind"] == "SWITCH" || it["kind"] == "BUSINESS" }
-            val state = aggregateState(switchStates)
+            // 未启用的小项不参与聚合：否则任一未启用项都会把大项永远压在“未完成”。
+            val switchStates = items.filter {
+                (it["kind"] == "SWITCH" || it["kind"] == "BUSINESS") && it["enabled"] != false
+            }
+            val modelRecord = records[ItemKey.model(major.code).toString()]
+            val itemState = aggregateState(switchStates)
+            // 小项只在大项失败且没有具体失败项时也不连坐；大项本身的失败仍要显示出来。
+            val state = if (modelRecord?.state == ItemRunState.FAILED.name &&
+                itemState != ItemRunState.BLOCKED.label && itemState != ItemRunState.PAUSED.label
+            ) {
+                ItemRunState.FAILED.label
+            } else {
+                itemState
+            }
             // [LOCAL FEATURE] 大项次数必须取「大项级记录」而不是小项求和。
             // 求和会把「跑了几轮」放大成「轮数 × 启用小项数」：
             // 蚂蚁森林有十几个启用小项，保护地只有一两个，同样跑 5 轮会显示成 60 次 vs 5 次，
             // 面板上看起来就像「靠前的大项跑得多、靠后的没跑」。
-            val modelStats = records[ItemKey.model(major.code).toString()]
+            val modelStats = modelRecord
             val runCount = modelStats?.runCount?.takeIf { it > 0L }
                 ?: (switchStates.maxOfOrNull { (it["runCount"] as? Long) ?: 0L } ?: 0L)
             val failCount = modelStats?.failCount?.takeIf { it > 0L }
@@ -57,6 +80,7 @@ object StatusSnapshot {
                 "code" to major.code,
                 "name" to major.name,
                 "tier" to major.policy.tier.name,
+                "enabled" to majorEnabled,
                 "state" to state,
                 "runCount" to runCount,
                 "failCount" to failCount,
@@ -79,7 +103,10 @@ object StatusSnapshot {
 
         val blocked = majors
             .flatMap { major -> (major["items"] as List<*>).mapNotNull { it as? Map<*, *> } }
-            .filter { it["state"] == ItemRunState.BLOCKED.label || it["state"] == ItemRunState.PAUSED.label }
+            .filter {
+                (it["state"] == ItemRunState.BLOCKED.label || it["state"] == ItemRunState.PAUSED.label) &&
+                    it["enabled"] != false
+            }
             .map { item ->
                 val itemKey = item["item"] as? String ?: ""
                 val isModelLevel = itemKey.endsWith("/${ItemKey.MODEL_LEVEL_FIELD}")
@@ -137,7 +164,7 @@ object StatusSnapshot {
     /**
      * [LOCAL FEATURE] 导出指标分组，并派生“森林其他来源获得”。
      *
-     * 服务端今日汇总只给总获得；能量雨/打地鼠由本机结算时各自记录，
+     * 服务端今日汇总只给总获得；能量雨/打地鼠/乐园宝箱由本机结算时各自记录，
      * 剩余部分作为“其他来源”展示，不额外落盘。
      */
     private fun buildMetrics(activeUserId: String?): Map<String, Map<String, Long>> {
@@ -146,16 +173,32 @@ object StatusSnapshot {
             val visible = values.filterKeys { it !in INTERNAL_METRICS }
             if (visible.isNotEmpty()) groups[group] = visible
         }
+        enrichAnswerAiMetrics(groups)
         val forest = LinkedHashMap(groups["forest"].orEmpty())
         val obtained = forest["todayObtained"]
         if (obtained != null) {
+            val leyuan = forest["leyuanEnergyToday"] ?: 0L
+            forest["leyuanEnergyToday"] = leyuan
             val other = obtained -
                 (forest["energyRainToday"] ?: 0L) -
-                (forest["whackMoleToday"] ?: 0L)
+                (forest["whackMoleToday"] ?: 0L) -
+                leyuan
             forest["otherObtainedToday"] = other.coerceAtLeast(0L)
             groups["forest"] = forest
         }
         return groups
+    }
+
+    /** AI答题的服务状态与正确缓存条目数按当前配置/缓存实时派生，不落盘成当日累计。 */
+    private fun enrichAnswerAiMetrics(groups: LinkedHashMap<String, Map<String, Long>>) {
+        val config = Model.getModelConfigMap()["AnswerAI"] ?: return
+        val enabled = (config.fields["enable"] as? BooleanModelField)?.value ?: return
+        val ai = LinkedHashMap(groups["ai"].orEmpty())
+        ai[MetricStore.Keys.AI_ENABLED.substringAfter('.')] = if (enabled) 1L else 0L
+        runCatching {
+            io.github.aoguai.sesameag.task.AnswerAI.AnswerAI.cachedAnswerCount()
+        }.getOrNull()?.let { ai[MetricStore.Keys.AI_CACHE_ENTRIES.substringAfter('.')] = it.toLong() }
+        groups["ai"] = ai
     }
 
     /** 只用于计算今日新增、不在面板展示的日初基线。 */
@@ -179,8 +222,17 @@ object StatusSnapshot {
         record: ItemStateStore.ItemStateRecord?,
         nowMs: Long,
         dayKey: String,
+        fields: Map<String, io.github.aoguai.sesameag.model.ModelField<*>>?,
+        majorEnabled: Boolean?,
     ): Map<String, Any?> {
         val isSwitch = item.policy.kind.isSwitch
+        val field = fields?.get(item.key.field)
+        val enabled = if (fields == null) null else if (majorEnabled == false) false else when (item.policy.kind) {
+            ItemKind.SWITCH -> item.policy.isGateOpen(fields) && (field as? BooleanModelField)?.value == true
+            ItemKind.BUSINESS -> item.policy.isGateOpen(fields) && item.policy.isEnabledBusinessField(field)
+            ItemKind.GROUP -> (field as? BooleanModelField)?.value == true
+            else -> null
+        }
         val runState = if (record == null) {
             ItemRunState.PENDING
         } else {
@@ -207,7 +259,12 @@ object StatusSnapshot {
             "model" to item.key.model,
             "name" to item.name,
             "kind" to item.policy.kind.name,
-            "state" to if (!isSwitch) "—" else runState.label,
+            "enabled" to enabled,
+            "state" to if (!isSwitch && runState != ItemRunState.BLOCKED && runState != ItemRunState.PAUSED) {
+                "—"
+            } else {
+                runState.label
+            },
         )
         if (runState != ItemRunState.PENDING) out["rawState"] = runState.name
         if (blockedUntil > 0L) out["blockedUntilMs"] = blockedUntil

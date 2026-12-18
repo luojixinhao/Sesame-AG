@@ -1269,8 +1269,6 @@ object EnergyWaitingManager {
                     return@submit
                 }
 
-                // 更新用户模式数据
-                UserEnergyPatternManager.updateUserPattern(task.userId, result, executeTime)
                 // 处理结果
 
                 if (result.success) {
@@ -1542,9 +1540,6 @@ object EnergyWaitingManager {
                     val cleanupInterval = getCleanupInterval()
                     delay(cleanupInterval)
                     cleanExpiredTasks()
-
-                    // 定期清理用户模式数据
-                    UserEnergyPatternManager.cleanupExpiredPatterns()
                 } catch (_: CancellationException) {
                     break
                 } catch (e: Exception) {

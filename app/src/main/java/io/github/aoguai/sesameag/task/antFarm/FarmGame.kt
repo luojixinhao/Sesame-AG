@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antFarm
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.task.TaskStatus
@@ -11,6 +12,7 @@ import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.TaskExecutionReport
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -118,13 +120,17 @@ object FarmGame {
         }
         if (FarmGameCompletion.UNCONFIRMED in results) {
             Log.error(TAG, "庄园游戏本轮未形成完整确认状态，保留下一轮重试")
+            // “已提交但状态未推进”不是失败，保留待续接，避免每天累计失败数白涨。
+            recordFarmItemOutcome("recordFarmGame", TaskExecutionOutcome.DEFERRED)
             return
         }
         if (FarmGameCompletion.BUSINESS_LIMIT in results) {
             Log.farm("庄园游戏受饲料容量限制，等待正常消费后继续")
+            recordFarmItemOutcome("recordFarmGame", TaskExecutionOutcome.SKIPPED)
             return
         }
         Status.setFlagToday(StatusFlags.FLAG_FARM_GAME_FINISHED)
+        recordFarmItemOutcome("recordFarmGame", TaskExecutionOutcome.SUCCESS)
         Log.farm("今日庄园游戏改分已完成")
     }
 
@@ -172,6 +178,10 @@ object FarmGame {
                     }
                     AntFarm.instance?.let { it.syncAnimalStatus(it.ownerFarmId) }
                     val awardStr = parseGameAward(joRecord)
+                    val receivedFood = joRecord.optString("receiveFoodCount", "").toIntOrNull() ?: 0
+                    if (receivedFood > 0) {
+                        MetricStore.add(MetricStore.Keys.ANT_FARM_GAME_FEED_TODAY, receivedFood.toLong())
+                    }
                     Log.farm("庄园游戏🎮[${gameType.gameName()}]#$awardStr")
 
                     val afterSnapshot = queryFarmGameSnapshot(gameType) ?: return FarmGameCompletion.UNCONFIRMED
@@ -200,7 +210,9 @@ object FarmGame {
             Log.farm("recordFarmGame 协程被取消")
             throw e
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "recordFarmGame err:", t)
+            recordFarmFailure()
             return FarmGameCompletion.UNCONFIRMED
         }
     }
@@ -227,6 +239,10 @@ object FarmGame {
             return FarmGameCompletion.UNCONFIRMED
         }
         val award = parseGameAward(recordResponse)
+        val receivedFood = recordResponse.optString("receiveFoodCount", "").toIntOrNull() ?: 0
+        if (receivedFood > 0) {
+            MetricStore.add(MetricStore.Keys.ANT_FARM_GAME_FEED_TODAY, receivedFood.toLong())
+        }
         Log.farm("庄园游戏🎮[${gameType.gameName()}]#$award")
 
         val afterSnapshot = queryFarmGameSnapshot(gameType) ?: return FarmGameCompletion.UNCONFIRMED
@@ -269,7 +285,9 @@ object FarmGame {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "查询庄园游戏状态失败:", t)
+            recordFarmFailure()
             null
         }
     }
@@ -412,13 +430,16 @@ object FarmGame {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "查询庄园游戏任务列表失败:", t)
+            recordFarmFailure()
             null
         }
     }
 
-    internal suspend fun drawGameCenterAward() {
+    internal suspend fun drawGameCenterAward(): Boolean {
         var totalParadiseCoins = 0
+        var confirmed = false
         try {
             runCatching {
                 val warmup = JSONObject(AntFarmRpcCall.refinedOperation("ENTERSELFWITHOUTPOP"))
@@ -428,7 +449,7 @@ object FarmGame {
             }
             val optionalActions = TaskFlowExecutionState()
             receiveLeyuanLimitedBenefitAwards(optionalActions)
-            TaskFlowEngine(object : TaskFlowAdapter {
+            val flowResult = TaskFlowEngine(object : TaskFlowAdapter {
                 override val moduleName = "蚂蚁庄园"
                 override val flowName = "庄园乐园"
                 override val continueCurrentRoundOnRetryableFailure = true
@@ -548,13 +569,18 @@ object FarmGame {
                 override fun logInfo(message: String) = Log.farm(message)
                 override fun logError(message: String) = Log.error(TAG, message)
             }, roundSleepMs = 255L).run()
+            confirmed = flowResult.completed && !flowResult.interrupted && !ApplicationHookConstants.isOffline()
             if (!ApplicationHookConstants.isOffline()) receiveLeyuanLimitedBenefitAwards(optionalActions)
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
             TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, "drawGameCenterAward 流程异常", t)
         }
-        if (totalParadiseCoins > 0) Log.farm("庄园小鸡🎁[本次获得乐园币: $totalParadiseCoins]")
+        if (totalParadiseCoins > 0) {
+            MetricStore.add(MetricStore.Keys.ANT_FARM_LEYUAN_COIN_TODAY, totalParadiseCoins.toLong())
+            Log.farm("庄园小鸡🎁[本次获得乐园币: $totalParadiseCoins]")
+        }
+        return confirmed
     }
 
     private fun receiveLeyuanLimitedBenefitAwards(executionState: TaskFlowExecutionState) {

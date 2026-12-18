@@ -119,10 +119,13 @@ internal object ThreeHoursSession {
         val file = Files.getConfigV2File(userId)
         if (!file.exists()) return false
         val fields = JSONObject(Files.readText(file)).optJSONObject("modelFieldsMap")?.optJSONObject("AntSports") ?: return false
-        return fields.optJSONObject("enable")?.optBoolean("value") == true &&
-            listOf("threeHoursDonate", "threeHoursVote", "threeHoursWish", "threeHoursSteps").any {
-                fields.optJSONObject(it)?.optBoolean("value") == true
-            }
+        if (fields.optJSONObject("enable")?.optBoolean("value") != true) return false
+        val donate = fields.optJSONObject("threeHoursDonate")?.optBoolean("value") == true &&
+            fields.optJSONObject("threeHoursDonateCount")?.optInt("value", 1) != 0
+        return donate ||
+            fields.optJSONObject("threeHoursVote")?.optBoolean("value") == true ||
+            fields.optJSONObject("threeHoursWish")?.optBoolean("value") == true ||
+            fields.optJSONObject("threeHoursSteps")?.optBoolean("value") == true
     }
 
     fun load(identity: AccountSessionIdentity): Credential? = AccountSessionCoordinator.withCurrentSession(identity) {

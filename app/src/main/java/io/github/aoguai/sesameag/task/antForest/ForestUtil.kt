@@ -4,6 +4,7 @@ package io.github.aoguai.sesameag.task.antForest
 
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.maps.UserMap
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -194,13 +195,28 @@ object ForestUtil {
         return protectionEndTime > energyMaturityTime
     }
 
+    private fun collectUsingProps(userHomeObj: JSONObject): List<JSONObject> {
+        val result = ArrayList<JSONObject>()
+        fun append(array: JSONArray?) {
+            if (array == null) return
+            for (i in 0 until array.length()) {
+                array.optJSONObject(i)?.let(result::add)
+            }
+        }
+        append(userHomeObj.optJSONArray("usingUserProps"))
+        append(userHomeObj.optJSONArray("usingUserPropsNew"))
+        append(userHomeObj.optJSONArray("loginUserUsingPropNew"))
+        append(
+            userHomeObj.optJSONObject("teamHomeResult")
+                ?.optJSONObject("mainMember")
+                ?.optJSONArray("usingUserProps")
+        )
+        return result
+    }
+
     private fun hasPropGroup(userHomeObj: JSONObject, group: String, serverTime: Long): Boolean {
-        val props = userHomeObj.optJSONArray("usingUserProps")
-            ?: userHomeObj.optJSONArray("usingUserPropsNew")
-            ?: return false
-        return (0 until props.length()).any { i ->
-            val prop = props.optJSONObject(i)
-            prop?.optString("propGroup") == group && prop.optLong("endTime", 0L) > serverTime
+        return collectUsingProps(userHomeObj).any { prop ->
+            prop.optString("propGroup") == group && prop.optLong("endTime", 0L) > serverTime
         }
     }
 
@@ -211,16 +227,10 @@ object ForestUtil {
      * @return 结束时间戳，如果没有该道具则返回0
      */
     private fun getPropGroupEndTime(userHomeObj: JSONObject, group: String): Long {
-        val props = userHomeObj.optJSONArray("usingUserProps")
-            ?: userHomeObj.optJSONArray("usingUserPropsNew")
-            ?: return 0L
-
         var latestEndTime = 0L
-        for (i in 0 until props.length()) {
-            val prop = props.optJSONObject(i) ?: continue
+        for (prop in collectUsingProps(userHomeObj)) {
             if (prop.optString("propGroup") == group) {
-                val endTime = prop.optLong("endTime", 0L)
-                latestEndTime = maxOf(latestEndTime, endTime)
+                latestEndTime = maxOf(latestEndTime, prop.optLong("endTime", 0L))
             }
         }
         return latestEndTime

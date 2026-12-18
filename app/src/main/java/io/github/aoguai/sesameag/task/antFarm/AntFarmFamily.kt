@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antFarm
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
@@ -38,6 +39,10 @@ data object AntFarmFamily {
     private const val TAG = "AntFarmFamily"
     private const val DAILY_DONATE_TASK_ID = "DAILY_DONATE"
     private const val FAMILY_MEMBER_LIMIT = 6
+
+    private fun reportFamilyFailure() {
+        recordFarmItemOutcome("family")
+    }
 
     private data class DecorationExchangeConfirmation(
         val confirmed: Boolean,
@@ -410,7 +415,10 @@ data object AntFarmFamily {
         try {
             enterFamily(familyOptions, familyShareList, familyShareMode, familyAssignStrategy)
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(TAG, e)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -523,9 +531,16 @@ data object AntFarmFamily {
                 }
                 runFamilyTaskFlow(taskState)
                 familyClaimRewardList()
+            } else {
+                Log.error(TAG, "进入家庭失败: $enterRes")
+                reportFamilyFailure()
+                recordFarmFailure()
             }
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(TAG, e)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -651,9 +666,15 @@ data object AntFarmFamily {
             if (ResChecker.checkRes(TAG, res)) {
                 Status.setFlagToday(StatusFlags.FLAG_FARM_FAMILY_SIGNED)
                 Log.farm("家庭任务🏡每日签到")
+            } else {
+                Log.error(TAG, "家庭任务🏡每日签到失败: $res")
+                reportFamilyFailure()
             }
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(TAG, e)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -670,8 +691,9 @@ data object AntFarmFamily {
                 val ja = jo.getJSONArray("familyAwardRecordList")
                 for (i in 0..<ja.length()) {
                     jo = ja.getJSONObject(i)
+                    // 字段缺失不能按“已领取”处理，否则整个家庭奖励列表都会被静默跳过。
                     if (jo.optBoolean("expired") ||
-                        jo.optBoolean("received", true) ||
+                        (jo.has("received") && jo.optBoolean("received")) ||
                         jo.has("linkUrl") ||
                         (jo.has("operability") && !jo.getBoolean("operability"))
                     ) {
@@ -691,11 +713,20 @@ data object AntFarmFamily {
                     val receveRes = JSONObject(AntFarmRpcCall.receiveFamilyAward(rightId))
                     if (ResChecker.checkRes(TAG, receveRes)) {
                         Log.farm("家庭奖励[$awardName]领取已受理")
+                    } else {
+                        Log.error(TAG, "家庭奖励[$awardName]领取失败: $receveRes")
+                        reportFamilyFailure()
                     }
                 }
+            } else {
+                Log.error(TAG, "家庭奖励列表查询失败: $jo")
+                reportFamilyFailure()
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "家庭领取奖励", t)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -744,9 +775,13 @@ data object AntFarmFamily {
                         .ifBlank { jo.optString("errorMsg") }
                         .ifBlank { jo.toString() }
                 Log.farm("家庭任务🏡[使用顶梁柱特权] $assignDesc 失败: $failMsg")
+                reportFamilyFailure()
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, t)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -755,6 +790,7 @@ data object AntFarmFamily {
      * @param animals 家庭动物列表
      */
     fun familyFeedFriendAnimal(animals: JSONArray) {
+        var fedCount = 0
         try {
             val farm = AntFarm.instance ?: run {
                 Log.error(TAG, "家庭帮喂未取得庄园实例，停止本轮帮喂")
@@ -851,13 +887,18 @@ data object AntFarmFamily {
                     return
                 }
                 AntFarm.foodStock = remainingFood
+                fedCount += 1
                 val maskName = UserMap.getMaskName(userId) ?: userId
                 Log.farm("家庭任务🏠帮喂小鸡🥣[$maskName]180g #剩余${remainingFood}g")
                 continue
             }
+            if (fedCount > 0) {
+                MetricStore.add(MetricStore.Keys.ANT_FARM_FEED_FRIEND_TODAY, fedCount.toLong())
+            }
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "familyFeedFriendAnimal err:", t)
+            reportFamilyFailure()
             TaskExecutionReport.current()?.recordException()
         }
     }
@@ -902,7 +943,7 @@ data object AntFarmFamily {
                 }
             }
             if (nextStart != Long.MAX_VALUE) AntFarm.instance?.deferFarmWork("meal", nextStart)
-            val mealFlag = "antFarm::familyMeal::$groupId::$periodStart"
+            val mealFlag = StatusFlags.FLAG_FARM_FAMILY_MEAL_PREFIX + "$groupId::$periodStart"
             for (i in 0 until familyInteractActions.length()) {
                 val action = familyInteractActions.optJSONObject(i) ?: continue
                 if (action.optString("familyInteractType") == "EatTogether" && action.optLong("interactEndTime") > now) {
@@ -940,12 +981,19 @@ data object AntFarmFamily {
                     action?.optString("familyInteractType") == "EatTogether" && action.optLong("interactEndTime") > now
                 }) {
                     Status.setFlagToday(mealFlag)
+                    MetricStore.add(MetricStore.Keys.ANT_FARM_FAMILY_MEAL_TODAY, 1)
                 } else {
                     Log.farm("家庭请客响应成功但用餐状态未确认，保留待办")
                 }
+            } else {
+                Log.error(TAG, "家庭请客失败: $jo")
+                reportFamilyFailure()
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "familyEatTogether err:", t)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -1086,8 +1134,12 @@ data object AntFarmFamily {
             }
 
             Log.farm("家庭任务🏠捐步做公益失败: ${exchangeJo.optString("resultDesc", exchangeResponse)}")
+            reportFamilyFailure()
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "familyDonateStep err:", t)
+            reportFamilyFailure()
+            recordFarmFailure()
         }
     }
 
@@ -1396,9 +1448,14 @@ data object AntFarmFamily {
             if (ResChecker.checkRes(TAG, resp4)) {
                 Log.farm("家庭任务🏠道早安: $content 🌈")
                 Status.setFlagToday(StatusFlags.FLAG_FARM_FAMILY_DELIVER_MSG_SEND)
+            } else {
+                Log.error(TAG, "家庭任务🏠道早安#DeliverMsgSend 调用失败: $resp4")
+                reportFamilyFailure()
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "deliverMsgSend err:", t)
+            reportFamilyFailure()
         }
     }
 
@@ -1510,7 +1567,9 @@ data object AntFarmFamily {
                 }
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "familyShareToFriends err:", t)
+            reportFamilyFailure()
         }
     }
 
@@ -1677,7 +1736,9 @@ data object AntFarmFamily {
                 Log.farm("[家庭装扮] 今日检查已确认完成，购买${purchasedCount}件，剩余装修金${currentBalance / 100}")
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "autoExchangeFamilyDecoration 失败", t)
+            reportFamilyFailure()
         }
     }
 

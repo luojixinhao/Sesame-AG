@@ -1312,11 +1312,11 @@ const CONFIG_SCHEMA = {
     },
     "aiKitchenFoodReserve": {
      "code": "aiKitchenFoodReserve",
-     "name": "小鸡大厨 | 额外保留饲料(g)",
+     "name": "饲料管理 | 额外保留饲料(g)",
      "type": "INTEGER",
      "default": 0,
      "min": 0,
-     "desc": "在当前照料所需之外额外保留的饲料。"
+     "desc": "面包、大厨、帮喂和好友雇佣共用的额外预留量，已确定的照料成本另计；必要投喂可使用预留。"
     },
     "aiKitchenShareFriendList": {
      "code": "aiKitchenShareFriendList",
@@ -1394,7 +1394,18 @@ const CONFIG_SCHEMA = {
      "name": "饲料兑换面包",
      "type": "BOOLEAN",
      "default": false,
-     "desc": "活动开放且领奖容量不足时，保留喂食和雇佣所需饲料，按需兑换面包。"
+     "desc": "活动开放且领奖容量不足时，保留配置的额外饲料及雇佣用量，按需兑换面包。"
+    },
+    "snackExchangeTiming": {
+     "code": "snackExchangeTiming",
+     "name": "面包兑换时机",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "每轮消耗处理后",
+      "仅睡眠确认后"
+     ],
+     "desc": "只为已完成且放不下的奖励按需腾位；睡后模式仅在确认小鸡已睡着后兑换。"
     },
     "specialFoodSelection": {
      "code": "specialFoodSelection",
@@ -2365,7 +2376,19 @@ const CONFIG_SCHEMA = {
      "name": "黄金票 | 签到与收取",
      "type": "BOOLEAN",
      "default": false,
-     "desc": "执行黄金票首页签到与日常收取，持续累积黄金票。"
+     "desc": "执行黄金票首页签到、日常收取及猜涨跌。"
+    },
+    "goldTicketGuessStrategy": {
+     "code": "goldTicketGuessStrategy",
+     "name": "黄金票 | 猜涨跌策略",
+     "type": "CHOICE",
+     "default": 0,
+     "options": [
+      "随机",
+      "选择人数最多",
+      "猜涨",
+      "猜跌"
+     ]
     },
     "enableGoldTicketConsume": {
      "code": "enableGoldTicketConsume",
@@ -2568,13 +2591,6 @@ const CONFIG_SCHEMA = {
      "type": "BOOLEAN",
      "default": false,
      "desc": "允许按首页实时成本消耗芝麻粒炼金；关闭时仅使用免费次数。"
-    },
-    "sesameAlchemyIgnoreStamina": {
-     "code": "sesameAlchemyIgnoreStamina",
-     "name": "芝麻炼金 | 体力不足时继续",
-     "type": "BOOLEAN",
-     "default": false,
-     "desc": "体力不足时继续使用可用炼金次数。"
     },
     "enableZhimaTree": {
      "code": "enableZhimaTree",
@@ -3301,9 +3317,9 @@ const CONFIG_SCHEMA = {
      "name": "AI服务 | 服务商",
      "type": "CHOICE",
      "options": [
-      "OPENAI",
-      "GEMINI",
-      "CLAUDE"
+      "OpenAI",
+      "Gemini",
+      "Claude"
      ],
      "desc": "选择当前用于自动答题的 AI 服务。"
     },
@@ -3312,8 +3328,8 @@ const CONFIG_SCHEMA = {
      "name": "AI服务 | API格式",
      "type": "CHOICE",
      "options": [
-      "OFFICIAL",
-      "OPENAI_COMPAT_CHAT"
+      "官方原生/Responses",
+      "OpenAI兼容 Chat Completions"
      ],
      "desc": "选择官方原生格式或 OpenAI 兼容 Chat Completions 格式；实际请求格式由 AI 服务共同决定。"
     }

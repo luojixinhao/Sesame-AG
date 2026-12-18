@@ -1,5 +1,10 @@
 package io.github.aoguai.sesameag.core.catalog
 
+import io.github.aoguai.sesameag.model.ModelField
+import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
+import io.github.aoguai.sesameag.model.modelFieldExt.FriendSelectionCountModelField
+import io.github.aoguai.sesameag.model.modelFieldExt.FriendSelectionModelField
+
 /**
  * [LOCAL FEATURE] 小项类型。
  *
@@ -61,6 +66,17 @@ data class ItemPolicy(
     val maxDailyRuns: Int? = null,
     /** 完成后是否写当日标记（配合 onceDaily）。 */
     val onceDaily: Boolean = false,
+    /** BUSINESS 数值字段仅在值大于 0 时视为启用（如组队合种每日目标）。 */
+    val enabledWhenPositive: Boolean = false,
+    /** BUSINESS 集合字段仅在非空时视为启用（如古树城市列表）。 */
+    val enabledWhenNonEmpty: Boolean = false,
+    /**
+     * [LOCAL FEATURE] 该小项依附的父开关字段（同大项）。
+     *
+     * 列表/策略型 BUSINESS 只有在父开关开启时才真正执行；父开关关闭时不应登记，
+     * 否则会出现「父功能未启用、列表小项却被记为完成」的假完成。
+     */
+    val requiresEnabled: List<String> = emptyList(),
     /** 需要先完成的小项/大项，用于波次依赖。 */
     val dependsOn: List<String> = emptyList(),
     /** 小项自身的时间窗字段代码（如同模块的 `energyRainTime`）；null 表示不受时限。 */
@@ -83,4 +99,35 @@ data class ItemPolicy(
         /** 大项总开关。 */
         val GROUP = ItemPolicy(kind = ItemKind.GROUP, tier = ItemTier.REWARD)
     }
+}
+
+/** [LOCAL FEATURE] 父开关是否全部开启；配置缺失按未启用处理。 */
+fun ItemPolicy.isGateOpen(fields: Map<String, ModelField<*>>): Boolean =
+    requiresEnabled.all { code ->
+        (fields[code] as? BooleanModelField)?.value == true
+    }
+
+/** BUSINESS 字段在运行期是否真正启用：阈值/列表为空时不计入执行与每日计划。 */
+fun ItemPolicy.isEnabledBusinessField(field: ModelField<*>?): Boolean {
+    if (field == null) return false
+    if (enabledWhenPositive) {
+        return when (val value = field.value) {
+            is Number -> value.toLong() > 0L
+            is String -> value.trim().toLongOrNull()?.let { it > 0L } == true
+            else -> false
+        }
+    }
+    if (enabledWhenNonEmpty) {
+        if (field is FriendSelectionModelField) return !field.isEmpty()
+        if (field is FriendSelectionCountModelField) return !field.isEmpty()
+        return when (val value = field.value) {
+            null -> false
+            is Collection<*> -> value.isNotEmpty()
+            is Map<*, *> -> value.isNotEmpty()
+            is Array<*> -> value.isNotEmpty()
+            is CharSequence -> value.isNotBlank()
+            else -> true
+        }
+    }
+    return true
 }

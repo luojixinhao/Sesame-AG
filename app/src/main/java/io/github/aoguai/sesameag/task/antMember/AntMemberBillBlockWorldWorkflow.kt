@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antMember
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
@@ -15,6 +16,10 @@ import org.json.JSONObject
 import java.util.Calendar
 
 internal fun AntMember.runBillBlockWorld() {
+    if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_BILL_BLOCK_WORLD_DONE)) {
+        Log.member("账单拼贴世界⏭️今日已处理，跳过")
+        return
+    }
     BillBlockWorldWorkflow().run()
 }
 
@@ -325,7 +330,7 @@ private class BillBlockWorldWorkflow {
             null
         }
         val prosperityInfo = data.optJSONObject("prosperityInfo")
-        return BlockWorldSnapshot(
+        val snapshot = BlockWorldSnapshot(
             canvas = canvas,
             chapters = parseChapters(data.optJSONArray("chapterTasks")),
             pendingBlocks = pendingBlocks,
@@ -341,6 +346,22 @@ private class BillBlockWorldWorkflow {
             prosperityLevel = prosperityInfo?.let { optionalInt(it, "level") },
             prosperityProgress = prosperityInfo?.let { optionalInt(it, "progress") },
             stickerCount = prosperityInfo?.let { optionalInt(it, "stickerCount") },
+        )
+        recordMetrics(snapshot)
+        return snapshot
+    }
+
+    private fun recordMetrics(snapshot: BlockWorldSnapshot) {
+        MetricStore.putAll(
+            linkedMapOf(
+                MetricStore.Keys.MEMBER_BILL_COIN to snapshot.coinBalance?.toLong(),
+                MetricStore.Keys.MEMBER_BILL_DAILY_COIN to snapshot.dailyProductAmt?.toLong(),
+                MetricStore.Keys.MEMBER_BILL_PENDING_BLOCKS to snapshot.pendingBlocks.size.toLong(),
+                MetricStore.Keys.MEMBER_BILL_STICKER_COUNT to snapshot.stickerCount?.toLong(),
+                MetricStore.Keys.MEMBER_BILL_PROSPERITY_LEVEL to snapshot.prosperityLevel?.toLong(),
+                MetricStore.Keys.MEMBER_BILL_PROSPERITY_PROGRESS to snapshot.prosperityProgress?.toLong(),
+                MetricStore.Keys.MEMBER_BILL_WAREHOUSE_BLOCKS to snapshot.warehouseBlocks?.size?.toLong(),
+            )
         )
     }
 

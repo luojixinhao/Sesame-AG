@@ -47,7 +47,7 @@ object DailyActionGuard {
         val name = if (separator > 0) flag.substring(separator + 2) else flag
         ItemCatalog.majors().forEach { major ->
             val hit = major.items.firstOrNull { item ->
-                item.isSwitch && registry.fieldKeys(
+                item.isSwitch && registry.completionFieldKeys(
                     io.github.aoguai.sesameag.data.Status.INSTANCE, major.code, item.key.field,
                 ).any { it.module == module && (it.name == name || name.startsWith(it.name)) }
             } ?: return@forEach

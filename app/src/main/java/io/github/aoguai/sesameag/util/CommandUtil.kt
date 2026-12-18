@@ -94,6 +94,16 @@ object CommandUtil {
         false
     }
 
+    fun deleteStatusExport(path: String): Boolean = try {
+        storageService().deleteStatusExport(path)
+    } catch (e: RemoteException) {
+        handleServiceLost()
+        false
+    } catch (e: Exception) {
+        android.util.Log.w(TAG, "删除状态导出失败", e)
+        false
+    }
+
     /**
      * [LOCAL FEATURE] 经模块存储服务读取主用户下载目录中的外部配置。
      *

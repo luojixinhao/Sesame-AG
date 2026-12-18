@@ -657,6 +657,27 @@ object ItemStateStore {
         }
     }
 
+    /** 记录一次执行结束但结论未确认（延期/一次性动作无服务端完成标记）：保留 PENDING，不写失败。 */
+    @JvmStatic
+    fun onRunPending(
+        key: ItemKey,
+        durationMs: Long,
+        userId: String? = null,
+        runToken: String = "",
+    ) {
+        val now = System.currentTimeMillis()
+        update(key, userId) { state ->
+            val today = if (state.today.dayKey == dayKey(now)) state.today else ItemTodayCounters(dayKey = dayKey(now))
+            if (runToken.isNotBlank() && state.runToken != runToken) {
+                return@update state.copy(lastDurationMs = durationMs, today = today)
+            }
+            if (state.state != ItemRunState.PENDING) {
+                return@update state.copy(lastDurationMs = durationMs, today = today)
+            }
+            state.copy(lastDurationMs = durationMs, nextEligibleAtMs = 0L, today = today)
+        }
+    }
+
     /**
      * [LOCAL FEATURE] 结算一次「没能真正跑完」的执行（会话失效/离线/停滞超时导致整轮取消）。
      *

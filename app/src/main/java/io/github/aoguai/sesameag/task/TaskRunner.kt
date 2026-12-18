@@ -519,7 +519,7 @@ class CoroutineTaskRunner(allModels: List<Model>) {
             }
             RunMode.RETRY,
             RunMode.CATCH_UP,
-            -> items.any { it.state in pendingPlanStates }
+            -> task is AntForest || items.any { it.state in pendingPlanStates }
             RunMode.WINDOW -> task is AntForest ||
                 items.any { it.completionKind == CompletionKind.WINDOWED && it.state in pendingPlanStates }
         }

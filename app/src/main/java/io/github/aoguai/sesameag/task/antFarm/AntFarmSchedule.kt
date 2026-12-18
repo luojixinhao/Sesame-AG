@@ -3,6 +3,7 @@ package io.github.aoguai.sesameag.task.antFarm
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.UserDataStoreManager
 import org.json.JSONObject
@@ -122,7 +123,14 @@ internal suspend fun AntFarm.runDueFarmWork() {
                 if (isZhimaPigeonConfigured()) handleNpcAnimalLogic()
                 if (shouldHireAnimalNow()) {
                     runHireAnimalFeedTaskFlow()
-                    hireAnimal()
+                    val hired = hireAnimal()
+                    if (!hired.success && hired.deferredReason == null) {
+                        Log.error("AntFarm", "到期待办雇佣失败: $hired")
+                        recordFarmItemOutcome("hireAnimal", TaskExecutionOutcome.FAILED)
+                        recordFarmFailure()
+                    } else if (!hired.success) {
+                        recordFarmItemOutcome("hireAnimal", TaskExecutionOutcome.SKIPPED)
+                    }
                 }
                 runNpcTaskFlow()
             }
@@ -136,7 +144,7 @@ internal suspend fun AntFarm.runDueFarmWork() {
             }
         }
         // 到期待办只负责一次收尾；未确认的业务状态仍由下一轮自然调度读取。
-        if (reason in setOf("awards", "dolls", "draw", "exchange", "loveChicken", "zhimaPigeon")) {
+        if (reason in setOf("awards", "dolls", "draw", "exchange", "meal", "loveChicken", "zhimaPigeon")) {
             val pending = store.getOrCreate<MutableMap<String, Long>>(FARM_PENDING_WORK)
             if ((pending[reason] ?: Long.MAX_VALUE) <= now) {
                 pending.remove(reason)

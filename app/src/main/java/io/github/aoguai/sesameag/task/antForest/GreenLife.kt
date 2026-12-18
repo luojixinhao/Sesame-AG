@@ -95,7 +95,7 @@ object GreenLife {
     fun checkIn() {
         // [LOCAL FEATURE] 集市打卡每天只有一次，完成后当天不再查询活动与任务。
         if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)) return
-        TaskFlowEngine(object : TaskFlowAdapter {
+        val result = TaskFlowEngine(object : TaskFlowAdapter {
             override val moduleName = "AntForest"
             override val flowName = "森林集市打卡"
 
@@ -105,7 +105,9 @@ object GreenLife {
 
             override fun isQueryComplete(response: JSONObject): Boolean {
                 val data = response.optJSONObject("data") ?: return false
-                return !data.has("currentActivity") || data.optJSONObject("currentTask") != null
+                return !data.has("currentActivity") ||
+                    data.optJSONObject("currentActivity") == null ||
+                    data.optJSONObject("currentTask") != null
             }
 
             override fun extractItems(response: JSONObject): List<TaskFlowItem> {
@@ -161,6 +163,13 @@ object GreenLife {
             override fun logInfo(message: String) = Log.forest(message)
             override fun logError(message: String) = Log.error(TAG, message)
         }).run()
+        if (!result.interrupted && !result.stopped && result.failureCount == 0 &&
+            result.deferredCount == 0 && !result.actionAttempted &&
+            !DailyActionGuard.handledToday(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)
+        ) {
+            // 没有当前活动/任务时也视为今日打卡闭环，避免一次性小项一直停在未完成。
+            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTFOREST_MARKET_CHECKIN_DONE)
+        }
     }
 
     fun collectRentEnergy() {
@@ -176,6 +185,7 @@ object GreenLife {
             val amount = response.optJSONObject("resultObject")?.optJSONObject("energyGenerated")
                 ?.optInt("zulinshangpinliulan", 0) ?: 0
             Log.forest(if (amount > 0) "绿色租赁浏览产生能量 ${amount}g" else "绿色租赁浏览已受理，回查奖励资格")
+            if (amount > 0) AntForest.instance?.recordCollectedEnergy(amount)
             if (!ApplicationHookConstants.isOffline()) {
                 val refreshed = JSONObject(AntForestRpcCall.checkUserSecondSceneChance())
                 ResChecker.checkRes(TAG, "绿色租赁奖励后回查失败:", refreshed)
@@ -218,6 +228,7 @@ object GreenLife {
             } ?: 0
             if (receivedEnergyAmount > 0) {
                 Log.forest("集市逛街🛍[来源:$sourceType][获得:能量${receivedEnergyAmount}g]")
+                AntForest.instance?.recordCollectedEnergy(receivedEnergyAmount)
                 return MarketAttemptResult(collected = true, shouldContinue = false)
             }
 

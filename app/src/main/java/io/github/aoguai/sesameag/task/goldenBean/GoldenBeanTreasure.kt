@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.task.goldenBean
 
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.model.ModelFields
 import io.github.aoguai.sesameag.model.ConfigPortScope
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
@@ -15,6 +16,7 @@ import io.github.aoguai.sesameag.model.withPortScope
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.util.SerialTaskQueue
 import io.github.aoguai.sesameag.util.Log
 import kotlin.math.max
@@ -125,6 +127,9 @@ class GoldenBeanTreasure : ModelTask() {
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace("GoldenBeanTreasure", "start.run err:", t)
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
         } finally {
             Log.goldenBean("执行结束-${getName()}")
         }
@@ -139,6 +144,9 @@ class GoldenBeanTreasure : ModelTask() {
             GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index(GoldenBeanRpcCall.ZHIMA_ENTRY))
         if (indexResponse == null || !GoldenBeanTreasureSupport.isSuccess(indexResponse)) {
             Log.error("GoldenBeanTreasure", "金豆夺宝芝麻粒换豆资格查询失败 raw=${indexResponse ?: "EMPTY"}")
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             return false
         }
         val plan = GoldenBeanTreasureSupport.planSesameExchange(indexResponse, configuredBeanAmount) ?: return false
@@ -155,10 +163,16 @@ class GoldenBeanTreasure : ModelTask() {
                 GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index())
             } catch (error: Exception) {
                 Log.printStackTrace("GoldenBeanTreasure", "肥料换豆资格查询异常:", error)
+                if (!ApplicationHookConstants.isOffline()) {
+                    TaskExecutionReport.current()?.recordException()
+                }
                 return false
             }
         if (indexResponse == null || !GoldenBeanTreasureSupport.isSuccess(indexResponse)) {
             Log.error("金豆夺宝", "金豆夺宝肥料换豆资格查询失败 raw=${indexResponse ?: "EMPTY"}")
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             return false
         }
         val plan = GoldenBeanTreasureSupport.planManureExchange(
@@ -169,6 +183,9 @@ class GoldenBeanTreasure : ModelTask() {
         val finalIndexResponse = GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index())
         if (finalIndexResponse == null || !GoldenBeanTreasureSupport.isSuccess(finalIndexResponse)) {
             Log.error("金豆夺宝", "金豆夺宝肥料兑换最终查询失败 raw=${finalIndexResponse ?: "EMPTY"}")
+            if (!ApplicationHookConstants.isOffline()) {
+                TaskExecutionReport.current()?.recordException()
+            }
             return false
         }
         return GoldenBeanTreasureSupport.exchangePlannedManure(finalIndexResponse, plan)

@@ -185,6 +185,10 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
 
     private fun processScene(s: Scene) =
         runCatching {
+            if (Status.hasFlagToday(s.flag)) {
+                Log.forest("⏭️ ${s.name} 今日已完成，跳过")
+                return@runCatching
+            }
             Log.forest("👉 开始处理: ${s.name}")
 
             // 1. 检查活动有效期
@@ -221,11 +225,12 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                         ?.takeIf { it.check() } ?: return@runCatching
                 }
                 val balance = drawBalance(activity) ?: return@runCatching
-                if (balance == 0 && tasks.completed) {
+                val noActionableTasks = !tasks.actionAttempted && !tasks.interrupted && !tasks.stopped &&
+                    tasks.failureCount == 0 && tasks.deferredCount == 0
+                if (balance == 0 && (tasks.completed || noActionableTasks)) {
                     if (!Status.hasFlagToday(s.flag)) Status.setFlagToday(s.flag)
                     return@runCatching
                 }
-                if (Status.hasFlagToday(s.flag)) Status.removeFlag(s.flag)
                 if (balance <= 0 || !processLottery(s, activity)) return@runCatching
                 activity = AntForestRpcCall.enterDrawActivityopengreen(s.id, s.code, SOURCE).toJson()
                     ?.takeIf { it.check() } ?: return@runCatching
@@ -387,14 +392,23 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
 
         override fun isQueryComplete(response: JSONObject): Boolean {
             val tasks = response.optJSONArray("taskInfoList") ?: return false
-            return tasks.length() > 0 && (0 until tasks.length()).all { index ->
+            return (0 until tasks.length()).all { index ->
                 val base = tasks.optJSONObject(index)?.optJSONObject("taskBaseInfo") ?: return@all false
                 base.optString("taskType").isNotBlank() && base.optString("sceneCode").isNotBlank() &&
                     base.optString("taskStatus").isNotBlank()
             }
         }
 
-        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean = mapPhase(item) != TaskFlowPhase.TERMINAL
+        override fun shouldSkip(item: TaskFlowItem): Boolean {
+            val phase = mapPhase(item)
+            return phase == TaskFlowPhase.UNSUPPORTED || phase == TaskFlowPhase.BUSINESS_ACTION
+        }
+
+        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
+            mapPhase(item) != TaskFlowPhase.TERMINAL &&
+                mapPhase(item) != TaskFlowPhase.UNSUPPORTED &&
+                mapPhase(item) != TaskFlowPhase.BUSINESS_ACTION &&
+                !super<TaskFlowAdapter>.isBlacklisted(item)
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> {
             val taskList = response.optJSONArray("taskInfoList") ?: return emptyList()

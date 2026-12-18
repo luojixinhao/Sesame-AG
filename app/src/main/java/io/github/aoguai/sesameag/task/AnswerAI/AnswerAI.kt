@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.task.AnswerAI
 
+import com.fasterxml.jackson.core.type.TypeReference
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.ModelFields
 import io.github.aoguai.sesameag.model.ModelGroup
@@ -152,8 +154,40 @@ class AnswerAI : Model() {
         private const val FALLBACK_ANSWER_LOG_FORMAT = "兜底回答🤖 [%s] | 原因: %s"
         private const val ERROR_AI_ANSWER = "AI回答异常：无法获取有效答案，请检查AI服务配置是否正确"
 
+        @Volatile
         private var enable = false
+
+        @Volatile
         private var answerAIInterface: AnswerAIInterface? = null
+
+        @Volatile
+        private var cachedAnswerCountCache: Int = -1
+
+        private val ANSWER_CACHE_TYPE = object : TypeReference<MutableMap<String, String>>() {}
+
+        private fun recordAnswerMetric(key: String, delta: Long = 1L) {
+            runCatching { MetricStore.add(key, delta) }
+                .onFailure { Log.error(TAG, "记录AI答题指标失败：${it.message}") }
+        }
+
+        private fun syncCachedAnswerCount(size: Int) {
+            cachedAnswerCountCache = size
+        }
+
+        @JvmStatic
+        fun cachedAnswerCount(): Int {
+            val cached = cachedAnswerCountCache
+            if (cached >= 0) return cached
+            val size = runCatching {
+                DataStore.getOrCreate<MutableMap<String, String>>(ANSWER_CACHE_KEY).size
+            }.getOrElse { error ->
+                Log.error(TAG, "读取AI答题缓存条目数失败：${error.message}")
+                0
+            }
+            cachedAnswerCountCache = size
+            return size
+        }
+
         private val aiProvider = ChoiceModelField(
             "aiProvider",
             "AI服务 | 服务商",
@@ -230,6 +264,7 @@ class AnswerAI : Model() {
         private fun getVerifiedCachedAnswer(text: String, answerList: List<String>, flag: String): String? {
             return try {
                 val cache = DataStore.getOrCreate<MutableMap<String, String>>(ANSWER_CACHE_KEY)
+                syncCachedAnswerCount(cache.size)
                 matchCachedAnswer(cache[buildAnswerCacheKey(flag, text)], answerList)
             } catch (t: Throwable) {
                 Log.error(TAG, "读取AI答题正确缓存失败：${t.message}")
@@ -243,11 +278,17 @@ class AnswerAI : Model() {
                 return
             }
             val matchedAnswer = matchCachedAnswer(answer, answerList) ?: return
+            val cacheKey = buildAnswerCacheKey(flag, text)
             try {
-                val cache = DataStore.getOrCreate<MutableMap<String, String>>(ANSWER_CACHE_KEY)
-                cache[buildAnswerCacheKey(flag, text)] = matchedAnswer
-                trimAnswerCache(cache)
-                DataStore.put(ANSWER_CACHE_KEY, cache)
+                val updated = DataStore.update(ANSWER_CACHE_KEY, ANSWER_CACHE_TYPE) { current ->
+                    val cache = LinkedHashMap(current ?: emptyMap<String, String>())
+                    cache[cacheKey] = matchedAnswer
+                    trimAnswerCache(cache)
+                    cache
+                }
+                if (updated != null) {
+                    syncCachedAnswerCount(updated.size)
+                }
             } catch (t: Throwable) {
                 Log.error(TAG, "写入AI答题正确缓存失败：${t.message}")
             }
@@ -258,10 +299,18 @@ class AnswerAI : Model() {
             if (text.isNullOrBlank()) {
                 return
             }
+            val cacheKey = buildAnswerCacheKey(flag, text)
             try {
-                val cache = DataStore.getOrCreate<MutableMap<String, String>>(ANSWER_CACHE_KEY)
-                if (cache.remove(buildAnswerCacheKey(flag, text)) != null) {
-                    DataStore.put(ANSWER_CACHE_KEY, cache)
+                val updated = DataStore.update(ANSWER_CACHE_KEY, ANSWER_CACHE_TYPE) { current ->
+                    if (current == null || !current.containsKey(cacheKey)) {
+                        return@update current
+                    }
+                    val cache = LinkedHashMap(current)
+                    cache.remove(cacheKey)
+                    cache
+                }
+                if (updated != null) {
+                    syncCachedAnswerCount(updated.size)
                 }
             } catch (t: Throwable) {
                 Log.error(TAG, "移除AI答题正确缓存失败：${t.message}")
@@ -298,8 +347,10 @@ class AnswerAI : Model() {
                 logAnswerError(flag, "答案列表为空")
                 return ""
             }
+            recordAnswerMetric(MetricStore.Keys.AI_QUESTIONS_TODAY)
             if (text.isNullOrBlank()) {
                 logAnswerError(flag, "问题为空")
+                recordAnswerMetric(MetricStore.Keys.AI_FALLBACKS_TODAY)
                 return fallbackAnswer(answerList, flag, "问题为空")
             }
             var answerStr = ""
@@ -309,29 +360,37 @@ class AnswerAI : Model() {
 
                 getVerifiedCachedAnswer(text, answerList, flag)?.let { cachedAnswer ->
                     answerStr = cachedAnswer
+                    recordAnswerMetric(MetricStore.Keys.AI_CACHE_HITS_TODAY)
                     logAnswerInfo(flag, String.format(CACHE_ANSWER_LOG_FORMAT, answerStr))
                     return answerStr
                 }
 
-                if (enable && answerAIInterface != null) {
-                    val answer = answerAIInterface?.getAnswer(text, answerList)
+                val service = answerAIInterface
+                if (enable && service != null) {
+                    val answer = service.getAnswer(text, answerList)
                     if (answer != null && answer >= 0 && answer < answerList.size) {
                         answerStr = answerList[answer]
+                        recordAnswerMetric(MetricStore.Keys.AI_ANSWERS_TODAY)
                         val logMsg = String.format(
                             AI_ANSWER_LOG_FORMAT,
                             answerStr,
                             getCurrentAiLabel(),
-                            answerAIInterface?.getModelName() ?: ""
+                            service.getModelName()
                         )
                         logAnswerInfo(flag, logMsg)
                     } else {
+                        recordAnswerMetric(MetricStore.Keys.AI_ERRORS_TODAY)
+                        recordAnswerMetric(MetricStore.Keys.AI_FALLBACKS_TODAY)
                         logAnswerError(flag, ERROR_AI_ANSWER)
                         answerStr = fallbackAnswer(answerList, flag, "AI未返回有效答案")
                     }
                 } else {
+                    recordAnswerMetric(MetricStore.Keys.AI_FALLBACKS_TODAY)
                     answerStr = fallbackAnswer(answerList, flag, "AI服务未启用")
                 }
             } catch (t: Throwable) {
+                recordAnswerMetric(MetricStore.Keys.AI_ERRORS_TODAY)
+                recordAnswerMetric(MetricStore.Keys.AI_FALLBACKS_TODAY)
                 Log.printStackTrace(TAG, "AI获取答案异常:", t)
                 answerStr = fallbackAnswer(answerList, flag, "AI异常")
             }

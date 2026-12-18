@@ -2,10 +2,12 @@ package io.github.aoguai.sesameag.task.antFarm
 
 
 import android.net.Uri
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.ExchangeOptionsRefreshBridge
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.task.TaskStatus
 import io.github.aoguai.sesameag.task.common.DeferredReason
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
@@ -160,9 +162,11 @@ class ChouChouLe {
     private fun executeAndSync(antFarm: AntFarm, allowSnackExchange: Boolean) {
         if (this.chouchoule(useDailyState = true, allowSnackExchange = allowSnackExchange)) {
             Status.setFlagToday(StatusFlags.FLAG_FARM_CHOUCHOULE_FINISHED)
+            recordFarmItemOutcome("enableChouchoule", TaskExecutionOutcome.SUCCESS)
             antFarm.syncAnimalStatus(antFarm.ownerFarmId)
             Log.farm("今日抽抽乐已完成")
         } else {
+            recordFarmItemOutcome("enableChouchoule", TaskExecutionOutcome.SKIPPED)
             antFarm.syncAnimalStatus(antFarm.ownerFarmId)
             antFarm.deferFarmWork("draw", farmTimeToday(23, 30))
             Log.farm("抽抽乐尚有未完成项，保留原因并等待下一次自然调度")
@@ -226,7 +230,9 @@ class ChouChouLe {
 
             return allFinished
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace("chouchoule err:", t)
+            recordFarmFailure()
             return false
         }
     }
@@ -313,9 +319,11 @@ class ChouChouLe {
                 override fun logError(message: String) = Log.error(TAG, message)
             }, roundSleepMs = 255L, executionState = executionState).run().completed
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             val taskName = if (drawType == "ipDraw") "IP抽抽乐" else "日常抽抽乐"
             Log.printStackTrace("doChouchoule err:", t)
             Log.error(TAG, "${taskName}任务流处理异常，保留任务重试，继续独立抽奖余额处理")
+            recordFarmFailure()
         }
 
         if (ApplicationHookConstants.isOffline()) {
@@ -335,7 +343,10 @@ class ChouChouLe {
                 kitchenDraw.success && handleDailyDraw().success
             }
 
-        if (!drawSuccess) return false
+        if (!drawSuccess) {
+            recordFarmFailure()
+            return false
+        }
 
         // 最后校验是否真的全部完成
         return tasksCompleted && verifyFinished(drawType)
@@ -636,6 +647,7 @@ class ChouChouLe {
                         Log.farm("IP抽抽乐响应成功但余额未确认减少，本轮停止抽奖")
                         return false
                     }
+                    MetricStore.add(MetricStore.Keys.ANT_FARM_CHOUCHOULE_DRAW_TODAY, batchCount.toLong())
                     remainingTimes = afterTimes
                 }
             }
@@ -644,7 +656,9 @@ class ChouChouLe {
             }
             return allSuccess
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace("handleIpDraw err:", t)
+            recordFarmFailure()
             return false
         }
     }
@@ -721,11 +735,14 @@ class ChouChouLe {
                     )
                 }
                 drawnTimes += batchCount
+                MetricStore.add(MetricStore.Keys.ANT_FARM_CHOUCHOULE_DRAW_TODAY, batchCount.toLong())
                 remainingTimes = afterTimes
             }
             return TaskFlowActionResult.success(progressChanged = drawnTimes > 0)
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace("handleDailyDraw err:", t)
+            recordFarmFailure()
             return TaskFlowActionResult.failure(
                 TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW, message = t.message.orEmpty(),
             )
@@ -946,7 +963,16 @@ class ChouChouLe {
             }
             Log.farm("IP抽抽乐商店任务已处理完毕")
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
+            val message = e.message.orEmpty()
+            if (message.contains("活动已结束") || message.contains("活动已变化")) {
+                Log.farm("IP抽抽乐活动已结束/状态变化，本轮停止兑换: $message")
+                recordFarmItemOutcome("autoExchange", TaskExecutionOutcome.SKIPPED)
+                return
+            }
             Log.printStackTrace(TAG, "自动兑换异常", e)
+            recordFarmItemOutcome("autoExchange", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -1351,9 +1377,7 @@ class ChouChouLe {
         ) {
             return true
         }
-        if (refreshedItem == null) {
-            return true
-        }
+        // 商品从回查列表消失且余额未减少时不能视为确认，避免重复兑换超限。
         return false
     }
 

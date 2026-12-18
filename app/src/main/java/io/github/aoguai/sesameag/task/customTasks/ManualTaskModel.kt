@@ -5,7 +5,6 @@ import io.github.aoguai.sesameag.model.ModelGroup
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
 import io.github.aoguai.sesameag.task.ModelTask
-import io.github.aoguai.sesameag.util.GlobalThreadPools
 import io.github.aoguai.sesameag.util.Log
 
 /**
@@ -49,7 +48,7 @@ class ManualTaskModel : ModelTask() {
     /**
      * 关键修复：返回 false。
      * 这确保了该任务永远不会被 TaskRunner 的自动执行循环选中。
-     * 只有通过首页按钮发送广播，显式调用 startTask 时才会运行。
+     * 只有通过首页按钮发送广播，显式调用 startManualTask 时才会运行。
      */
     override fun check(): Boolean {
         return false
@@ -61,7 +60,7 @@ class ManualTaskModel : ModelTask() {
 
     override suspend fun runSuspend() {
         Log.record("ManualTask", "🔍 正在检查运行环境...")
-        
+
         // 检查是否有其他自动任务正在运行 (不包括自己)
         val otherRunningTasks = modelArray.filterIsInstance<ModelTask>()
             .filter { it != this && it.isRunning }
@@ -79,13 +78,14 @@ class ManualTaskModel : ModelTask() {
         if (farmSendBackAnimal.value == true) selectedTasks.add(CustomTask.FARM_SEND_BACK_ANIMAL)
         if (farmGameLogic.value == true) selectedTasks.add(CustomTask.FARM_GAME_LOGIC)
         if (farmChouChouLe.value == true) selectedTasks.add(CustomTask.FARM_CHOUCHOULE)
+        if (selectedTasks.isEmpty()) {
+            Log.record("ManualTask", "⚠️ 未选中任何手动任务，已跳过本次执行")
+            return
+        }
 
         val extraParams = HashMap<String, Any>()
         extraParams["exchangeEnergyRainCard"] = exchangeEnergyRainCard.value == true
 
-        GlobalThreadPools.execute {
-            ManualTask.run(selectedTasks, extraParams)
-        }
+        ManualTask.run(selectedTasks, extraParams)
     }
 }
-

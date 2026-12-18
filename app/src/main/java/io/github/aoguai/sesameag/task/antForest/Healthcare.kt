@@ -104,6 +104,7 @@ object Healthcare {
             if (collectedEnergy > 0) {
                 val title = if (scene == "FEEDS") "绿色医疗" else "电子小票"
                 Log.forest("医疗健康🚑收取[$title]#获得[${collectedEnergy}g能量]")
+                AntForest.instance?.recordCollectedEnergy(collectedEnergy)
                 return true
             }
         } catch (th: Throwable) {

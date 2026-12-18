@@ -1,5 +1,7 @@
 package io.github.aoguai.sesameag.task.antForestPatrol
 
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Statistics
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.model.ConfigPortScope
@@ -11,6 +13,8 @@ import io.github.aoguai.sesameag.model.modelFieldExt.IntegerModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.model.withPortScope
 import io.github.aoguai.sesameag.task.ModelTask
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.antForest.AntForestRpcCall
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.ResChecker
@@ -25,7 +29,16 @@ import org.json.JSONObject
 
 internal fun parsePatrolResponse(raw: String): JSONObject {
     val response = JSONObject(raw)
-    return response.optJSONObject("resData") ?: response
+    val payload = response.optJSONObject("resData") ?: return response
+    // 部分 RPC 只在外层给 success/resultCode，业务数据放在 resData。
+    // 解包后补齐这些状态字段，避免后续判定把成功响应当成失败。
+    listOf(
+        "success", "isSuccess", "resultCode", "resultDesc", "memo", "code", "desc",
+        "errorCode", "errorMsg", "retriable", "retryable", "canRetry",
+    ).forEach { key ->
+        if (!payload.has(key) && response.has(key)) payload.put(key, response.opt(key))
+    }
+    return payload
 }
 
 class AntForestPatrol : ModelTask() {
@@ -91,6 +104,7 @@ class AntForestPatrol : ModelTask() {
     override suspend fun runSuspend() {
         val uid = UserMap.currentUid?.takeIf { it.isNotBlank() } ?: return
         Log.forestPatrol("执行开始-${getName()}")
+        fun key(field: String) = ItemKey("AntForestPatrol", field)
         val stages: List<Pair<String, () -> Unit>> = listOf(
             "旧版动物能量" to { if (collectAnimalEnergy.value == true) collectLegacyEnergy(uid) },
             "新版动物能量" to { if (collectAnimalEnergy.value == true) collectMonopolyEnergy(uid) },
@@ -111,8 +125,20 @@ class AntForestPatrol : ModelTask() {
             },
             "动物派遣" to { if (dispatchAnimal.value == true) dispatchAnimal(uid) },
         )
+        val stageKeys: List<List<ItemKey>> = listOf(
+            listOf(key("collectAnimalEnergy")),
+            listOf(key("collectAnimalEnergy")),
+            listOf(key("legacyPatrol")),
+            listOf(key("combineAnimalPiece")),
+            listOf(
+                key("monopolyPatrol"), key("monopolyTasks"), key("exchangeCertificate"),
+                key("earlyExchangeCertificate"), key("autoSwitchMap"),
+            ),
+            listOf(key("dispatchAnimal")),
+        )
         try {
-            for ((name, action) in stages) {
+            for ((index, stage) in stages.withIndex()) {
+                val (name, action) = stage
                 currentCoroutineContext().ensureActive()
                 if (ApplicationHookConstants.isOffline() || UserMap.currentUid != uid) return
                 try {
@@ -120,9 +146,15 @@ class AntForestPatrol : ModelTask() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: MonopolyPatrolWorkflow.RegionRestoreException) {
+                    stageKeys.getOrNull(index)?.forEach {
+                        TaskExecutionReport.current()?.recordItemOutcome(it, TaskExecutionOutcome.FAILED)
+                    }
                     Log.printStackTrace(TAG, "巡护区域尚未恢复，结束本轮", e)
                     return
                 } catch (e: Exception) {
+                    stageKeys.getOrNull(index)?.forEach {
+                        TaskExecutionReport.current()?.recordItemOutcome(it, TaskExecutionOutcome.FAILED)
+                    }
                     Log.printStackTrace(TAG, "$name 失败", e)
                 }
             }
@@ -170,12 +202,12 @@ class AntForestPatrol : ModelTask() {
                 ?.optString("extInfo")?.takeIf { it.isNotBlank() }?.let(::JSONObject)
             if (confirmed?.optString("shortDay") == ext.getString("shortDay") && confirmed.optBoolean("isCollected")) {
                 val energy = ext.optInt("energy", 0)
+                if (energy > 0) MetricStore.add(MetricStore.Keys.PATROL_ANIMAL_ENERGY_TODAY, energy.toLong())
                 if (accepted && energy > 0) Statistics.addData(uid, Statistics.DataType.COLLECTED, energy)
                 Log.forestPatrol("已确认收取[${ext.optJSONObject("animal")?.optString("name")}]派遣能量${if (accepted) "[$energy g]" else "，本次响应未确认到账量"}")
             } else {
                 Log.forestPatrol("旧版动物[${animal.getString("propId")}]能量尚未确认领取，留待下次查询")
             }
-            return
         }
     }
 
@@ -206,7 +238,10 @@ class AntForestPatrol : ModelTask() {
                 if (collected < 0) {
                     Log.error(TAG, "新版动物领取成功但缺少实际到账量:$response")
                 } else {
-                    if (collected > 0) Statistics.addData(uid, Statistics.DataType.COLLECTED, collected)
+                    if (collected > 0) {
+                        MetricStore.add(MetricStore.Keys.PATROL_ANIMAL_ENERGY_TODAY, collected.toLong())
+                        Statistics.addData(uid, Statistics.DataType.COLLECTED, collected)
+                    }
                     Log.forestPatrol("收取[${creature.optString("creatureName", code)}]派遣能量[$collected g]")
                 }
             }
@@ -380,6 +415,7 @@ class AntForestPatrol : ModelTask() {
                     energyOf(using) > 0 && energyOf(best.third) > energyOf(using)) -> best
                 continuous && (expired || remain > 0 && maxDays > remain) ->
                     candidates.firstOrNull { it.third.optString("creatureCode") == using.optString("creatureCode") }
+                        ?: best
                 expired -> best
                 else -> {
                     Log.forestPatrol("当前伙伴无需续派或替换")

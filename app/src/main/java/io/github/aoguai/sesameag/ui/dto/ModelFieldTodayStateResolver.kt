@@ -99,11 +99,21 @@ object ModelFieldTodayStateResolver {
             }
 
             "YouthPrivilege.youthPrivilegeCheckIn" -> {
-                flag(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE, "今日青春特权签到已处理")
+                when {
+                    Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_DONE) ->
+                        inactive("今日青春特权签到已处理")
+                    Status.hasFlagToday(StatusFlags.FLAG_YOUTH_PRIVILEGE_CHECK_IN_NOT_TARGET) ->
+                        inactive("当前账号非青春特权目标用户，今日已跳过")
+                    else -> ModelFieldTodayState()
+                }
             }
 
             "YouthPrivilege.youthPrivilegeTasks" -> {
                 flag(StatusFlags.FLAG_YOUTH_PRIVILEGE_TASKS_DONE, "今日青春特权任务已处理")
+            }
+
+            "YouthPrivilege.youthPrivilegeMultiDraws" -> {
+                flag(StatusFlags.FLAG_YOUTH_PRIVILEGE_MULTI_DRAW_DONE, "今日青春豆十连抽已完成")
             }
 
             "AntForest.ecoLife",
@@ -138,9 +148,7 @@ object ModelFieldTodayStateResolver {
                 flag(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_DONE, "今日会员签到已处理")
             }
 
-            "AntMember.memberTask",
-            "AntMember.memberSignPageTask",
-            "AntMember.memberSignInAdTask" -> {
+            "AntMember.memberTask" -> {
                 when {
                     Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY) -> {
                         ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
@@ -156,12 +164,30 @@ object ModelFieldTodayStateResolver {
                 }
             }
 
+            "AntMember.memberSignPageTask" -> {
+                if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE)) {
+                    inactive("今日会员签到页任务已处理")
+                } else if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY)) {
+                    ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
+                } else {
+                    ModelFieldTodayState()
+                }
+            }
+
+            "AntMember.memberSignInAdTask" -> {
+                if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE)) {
+                    inactive("今日会员签到广告任务已处理")
+                } else if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY)) {
+                    ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
+                } else {
+                    ModelFieldTodayState()
+                }
+            }
+
             "AntMember.yebExpGold" -> {
-                allFlags(
-                    StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_SIGN_DONE,
-                    StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_VOUCHER_CONVERT_DONE,
-                    StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE,
-                    reason = "今日余额宝体验金签到、券处理及兑换检查已完成",
+                flag(
+                    StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_DONE,
+                    "今日余额宝体验金签到、券处理及兑换检查已完成",
                 )
             }
 
@@ -212,8 +238,19 @@ object ModelFieldTodayStateResolver {
                 )
             }
 
-            "AntSesameCredit.sesameAlchemy" -> {
-                flag(StatusFlags.FLAG_SESAME_ALCHEMY_CHECKIN_DONE, "今日炼金签到已处理")
+            "AntSesameCredit.sesameAlchemy",
+            "AntSesameCredit.sesameAlchemyConsume",
+            -> {
+                when {
+                    Status.hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_DONE) ->
+                        inactive("今日芝麻炼金已处理")
+                    Status.hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_CHECKIN_DONE) ||
+                        Status.hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_TIME_LIMIT_DONE) ||
+                        Status.hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_TASKS_DONE) ||
+                        Status.hasFlagToday(StatusFlags.FLAG_SESAME_ALCHEMY_NEXT_DAY_AWARD) ->
+                        ModelFieldTodayState(reason = "今日炼金已处理部分阶段，其余阶段待完成")
+                    else -> ModelFieldTodayState()
+                }
             }
 
             "GreenFinance.greenFinanceLsxd" -> greenFinanceTickState("lsxd")
@@ -230,12 +267,36 @@ object ModelFieldTodayStateResolver {
                 flag(StatusFlags.FLAG_ANTMEMBER_BEAN_DRAW_PRIZE_DONE, "今日安心豆抽奖已处理")
             }
 
+            "AntMember.beanExchangeRight" -> {
+                flag(StatusFlags.FLAG_ANTMEMBER_BEAN_EXCHANGE_DONE, "今日安心豆兑换已处理")
+            }
+
+            "AntMember.beanExchangeRightList" -> {
+                selectedSetFlagState(
+                    modelField,
+                    StatusFlags.FLAG_ANTMEMBER_BEAN_EXCHANGE_DONE,
+                    "今日安心豆兑换已处理",
+                )
+            }
+
             "AntMember.collectInsuredGold" -> {
                 flag(StatusFlags.FLAG_ANTMEMBER_INSURED_GOLD_DONE, "今日蚂蚁保保障金已处理")
             }
 
             "AntSesameCredit.sesameTask" -> {
                 sesameTaskState()
+            }
+
+            "AntSesameCredit.sesameSplitActivity" -> {
+                if (hasFlagTodayWithPrefix(StatusFlags.FLAG_SESAME_SPLIT_SIGNED_PREFIX)) {
+                    inactive("今日瓜分活动已报名")
+                } else {
+                    ModelFieldTodayState()
+                }
+            }
+
+            "AntSesameCredit.sesameAchievements" -> {
+                flag(StatusFlags.FLAG_SESAME_ACHIEVEMENTS_DONE, "今日成就馆奖励已处理")
             }
 
             "AntSesameCredit.enableZhimaTree" -> {
@@ -269,19 +330,16 @@ object ModelFieldTodayStateResolver {
             }
 
             "AntMember.merchantKmdk" -> {
-                allFlags(
-                    StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNIN_DONE,
-                    StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNUP_DONE,
-                    reason = "今日开门打卡已处理",
+                flag(
+                    StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_DONE,
+                    "今日开门打卡已处理",
                 )
             }
 
             "AntMember.enableGoldTicket" -> {
-                allFlags(
-                    StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_SIGN_DONE,
-                    StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_HOME_DONE,
-                    StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_WELFARE_DONE,
-                    reason = "今日黄金票签到已处理",
+                flag(
+                    StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_DONE,
+                    "今日黄金票签到已处理",
                 )
             }
 
@@ -290,11 +348,7 @@ object ModelFieldTodayStateResolver {
             }
 
             "AntSports.sportsTasks" -> {
-                allFlags(
-                    StatusFlags.FLAG_ANTSPORTS_DAILY_TASKS_DONE,
-                    StatusFlags.FLAG_ANTSPORTS_MOTION_DAILY_QUIZ_DONE,
-                    reason = "今日运动任务和问答已处理",
-                )
+                flag(StatusFlags.FLAG_ANTSPORTS_TASKS_ALL_DONE, "今日运动任务和问答已处理")
             }
 
             "AntSports.trainFriend",
@@ -349,12 +403,7 @@ object ModelFieldTodayStateResolver {
             }
 
             "AntSports.neverlandTask" -> {
-                allFlags(
-                    StatusFlags.FLAG_NEVERLAND_SIGN_DONE,
-                    StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE,
-                    StatusFlags.FLAG_NEVERLAND_LIGHT_FEEDS_DONE,
-                    reason = "今日健康岛任务已处理",
-                )
+                flag(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_TASK_DONE, "今日健康岛任务已处理")
             }
 
             "AntSports.neverlandAutoReward",
@@ -413,11 +462,7 @@ object ModelFieldTodayStateResolver {
             }
 
             "GoldenBeanTreasure.goldenBeanTreasure" -> {
-                if (Status.hasFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_FORTUNE_DRAWN)) {
-                    flag(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE, "今日金豆夺宝任务与求签已处理")
-                } else {
-                    ModelFieldTodayState()
-                }
+                flag(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE, "今日金豆夺宝签到、求签、任务、矿工与乐园奖励已处理")
             }
 
             "GoldenBeanTreasure.goldenBeanMallExchange",
@@ -457,6 +502,22 @@ object ModelFieldTodayStateResolver {
 
             "AntStall.stallAutoTask" -> {
                 flag(StatusFlags.FLAG_ANTSTALL_TASKS_DONE, "今日新村任务已处理")
+            }
+
+            "AntStall.roadmap" -> {
+                flag(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY, "今日村庄升级检查已处理")
+            }
+
+            "AntStall.stallDonate" -> {
+                flag(StatusFlags.FLAG_ANTSTALL_DONATE_DONE, "今日公益捐赠已完成")
+            }
+
+            "AntStall.stallAssistFriend" -> {
+                flag(StatusFlags.FLAG_ANTSTALL_ASSIST_DONE, "今日新村助力已处理")
+            }
+
+            "AntStall.stallAutoTicket" -> {
+                flag(StatusFlags.FLAG_ANTSTALL_TICKET_DONE, "今日贴罚单已贴完")
             }
 
             "AntFarm.paradiseCoinExchangeBenefit",
@@ -554,8 +615,12 @@ object ModelFieldTodayStateResolver {
 
     private fun sesameTaskState(): ModelFieldTodayState =
         when {
-            Status.hasFlagToday(StatusFlags.FLAG_SESAME_DO_ALL_AVAILABLE_TASK) -> {
+            Status.hasFlagToday(StatusFlags.FLAG_SESAME_TASK_DONE) -> {
                 inactive("今日芝麻信用任务已处理")
+            }
+
+            Status.hasFlagToday(StatusFlags.FLAG_SESAME_DO_ALL_AVAILABLE_TASK) -> {
+                ModelFieldTodayState(reason = "今日涨分任务已处理，成长锦囊接取待确认")
             }
 
             Status.hasFlagToday(StatusFlags.FLAG_SESAME_JOIN_LIMIT_REACHED) -> {

@@ -1,6 +1,7 @@
 package io.github.aoguai.sesameag.task.antForestPatrol
 
 import android.net.Uri
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.AccountSessionCheck
@@ -28,6 +29,68 @@ import java.util.TimeZone
 
 internal object MonopolyPatrolWorkflow {
     private const val TAG = "AntForestPatrol"
+    private val TASK_TERMINAL_CODES = setOf(
+        "400000030", "400000012", "RECEIVE_REWARD_REPEATED",
+        "TASK_ALREADY_FINISHED", "TASK_HAS_FINISHED", "REPEAT_FINISH", "REPEAT_REWARD",
+    )
+
+    private data class PatrolMapStat(
+        val completed: Boolean = false,
+        val certObtained: Boolean = false,
+    )
+
+    private fun isPatrolRpcSuccess(response: JSONObject): Boolean {
+        if (response.opt("success") == false || response.opt("isSuccess") == false) return false
+        if (response.optBoolean("success") || response.optBoolean("isSuccess")) return true
+        if (response.optString("code") == "100000000") return true
+        when (val resultCode = response.opt("resultCode")) {
+            is Number -> if (resultCode.toInt() == 100 || resultCode.toInt() == 200) return true
+            is String -> if (
+                resultCode.equals("SUCCESS", ignoreCase = true) ||
+                resultCode == "100" || resultCode == "200"
+            ) return true
+        }
+        return response.optString("memo").equals("SUCCESS", ignoreCase = true)
+    }
+
+    private fun recordEntryMetrics(state: JSONObject) {
+        val energyCount = state.optJSONObject("userInfo")?.optLong("energyCount", -1L) ?: -1L
+        if (energyCount >= 0L) MetricStore.put(MetricStore.Keys.PATROL_ENERGY_TOTAL, energyCount)
+    }
+
+    private fun recordMapStats(
+        stats: MutableMap<String, PatrolMapStat>,
+        regionCode: String,
+        maps: JSONArray,
+    ) {
+        for (index in 0 until maps.length()) {
+            val map = maps.optJSONObject(index) ?: continue
+            val mapCode = map.optString("mapCode")
+            if (mapCode.isBlank()) continue
+            val creatures = map.optJSONArray("creatureList")
+            val completed = creatures != null && creatures.length() > 0 &&
+                (0 until creatures.length()).all { animalIndex ->
+                    val animal = creatures.optJSONObject(animalIndex)
+                    animal != null && animal.optInt("maxLevel", -1) > 0 &&
+                        animal.optInt("level", -1) >= animal.optInt("maxLevel")
+                }
+            stats["$regionCode/$mapCode"] = PatrolMapStat(
+                completed = completed,
+                certObtained = map.optString("certificateStatus") == "OBTAINED",
+            )
+        }
+    }
+
+    private fun publishMapStats(stats: Map<String, PatrolMapStat>) {
+        if (stats.isEmpty()) return
+        MetricStore.putAll(
+            mapOf(
+                MetricStore.Keys.PATROL_MAP_TOTAL to stats.size.toLong(),
+                MetricStore.Keys.PATROL_MAP_COMPLETED to stats.values.count { it.completed }.toLong(),
+                MetricStore.Keys.PATROL_CERT_TOTAL to stats.values.count { it.certObtained }.toLong(),
+            ),
+        )
+    }
 
     private fun run(tasksEnabled: Boolean, patrolEnabled: Boolean, onMapCompleted: (() -> Unit)? = null) {
         var state = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyEntryInfo())
@@ -38,6 +101,7 @@ internal object MonopolyPatrolWorkflow {
             Log.error(TAG, "新巡护入口缺少区域、地图或用户状态:$state")
             return
         }
+        recordEntryMetrics(state)
         val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).apply {
             timeZone = TimeZone.getTimeZone("Asia/Shanghai")
             isLenient = false
@@ -72,6 +136,7 @@ internal object MonopolyPatrolWorkflow {
         }
         state = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyEntryInfo())
         if (!ResChecker.checkRes(TAG, "刷新新巡护状态失败:", state)) return
+        recordEntryMetrics(state)
         if (state.has("eventInfo")) pendingEvent = state.optJSONObject("eventInfo")
         val confirmedEvents = mutableSetOf<String>()
         val completedMaps = mutableSetOf<String>()
@@ -115,10 +180,11 @@ internal object MonopolyPatrolWorkflow {
                     val results = confirmation.getJSONArray("eventResult")
                     if (isPropEvent) {
                         val resultItems = (0 until results.length()).map { results.getJSONObject(it) }
-                        val prop = resultItems.single { it.optString("resultType") == "PROP" }
-                        val reward = resultItems.single {
+                        val prop = resultItems.firstOrNull { it.optString("resultType") == "PROP" }
+                            ?: error("新巡护道具结果缺少PROP项[$eventId]")
+                        val reward = resultItems.firstOrNull {
                             it.optString("resultType") == "REWARD" && it.optString("rewardCode") == "GREEN_ENERGY"
-                        }
+                        } ?: error("新巡护道具结果缺少绿色能量奖励[$eventId]")
                         check(prop.getString("propId").isNotBlank() && prop.getString("propCode").isNotBlank()) {
                             "新巡护道具结果缺少道具身份[$eventId]"
                         }
@@ -136,6 +202,7 @@ internal object MonopolyPatrolWorkflow {
                                 propData.optString("targetUserId") == rewardData.optString("targetUserId"))) {
                             "新巡护道具与奖励结果未对应[$eventId]"
                         }
+                        if (energy > 0L) MetricStore.add(MetricStore.Keys.PATROL_ENERGY_TODAY, energy)
                         val confirmedUser = confirmation.getJSONObject("userInfo")
                         val energyCount = confirmedUser.getLong("energyCount")
                         check(energyCount >= 0L &&
@@ -170,6 +237,7 @@ internal object MonopolyPatrolWorkflow {
                     }
                     state = refreshed
                     pendingEvent = refreshedEvent
+                    recordEntryMetrics(state)
                     Log.forestPatrol("新巡护事件完成[$eventId]")
                 } catch (e: CancellationException) {
                     throw e
@@ -203,6 +271,7 @@ internal object MonopolyPatrolWorkflow {
                 state = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyEntryInfo())
                 if (!ResChecker.checkRes(TAG, "切图后刷新巡护入口失败:", state)) return
                 pendingEvent = state.optJSONObject("eventInfo")
+                recordEntryMetrics(state)
                 if (state.optJSONObject("mapInfo")?.optString("mapCode") != mapCode) {
                     guideRoll = state.optJSONObject("userInfo")?.optBoolean("firstEnterMonopoly", false) == true
                     if (tasksEnabled) runTasks(state.optJSONObject("regionInfo")?.optString("regionCode").orEmpty(), taskState)
@@ -223,6 +292,7 @@ internal object MonopolyPatrolWorkflow {
                     state = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyEntryInfo())
                     if (!ResChecker.checkRes(TAG, "刷新新巡护任务奖励失败:", state)) return
                     pendingEvent = state.optJSONObject("eventInfo")
+                    recordEntryMetrics(state)
                     continue
                 }
                 Log.forestPatrol("新巡护当前无可用骰子，后续调度继续查询")
@@ -238,10 +308,13 @@ internal object MonopolyPatrolWorkflow {
                 Log.error(TAG, "新巡护掷骰后未确认状态变化，保留后续调度:$roll")
                 return
             }
+            val diceNumber = roll.optInt("diceNumber", 0)
+            MetricStore.add(MetricStore.Keys.PATROL_DICE_TODAY, 1L)
             tasksMayHaveChanged = true
-            Log.forestPatrol("新巡护掷骰🎲[${roll.optInt("diceNumber")}] 剩余${roll.optInt("totalDiceCount")}次")
+            Log.forestPatrol("新巡护掷骰🎲[$diceNumber] 剩余${roll.optInt("totalDiceCount")}次")
             state = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyEntryInfo())
             if (!ResChecker.checkRes(TAG, "刷新新巡护掷骰状态失败:", state)) return
+            recordEntryMetrics(state)
             if (state.has("eventInfo")) pendingEvent = state.optJSONObject("eventInfo")
         }
         if (tasksEnabled && tasksMayHaveChanged && !ApplicationHookConstants.isOffline() &&
@@ -273,16 +346,21 @@ internal object MonopolyPatrolWorkflow {
         tasksEnabled: Boolean,
         patrolEnabled: Boolean,
     ) {
-        visitRegions { page ->
-            updateRegionMaps(page, exchangeEnabled, earlyExchange, switchEnabled, energyReserve, showRanking)
-            if (tasksEnabled || patrolEnabled) {
-                run(tasksEnabled, patrolEnabled) {
-                    val refreshed = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyMapPage())
-                    if (ResChecker.checkRes(TAG, "刷新巡护地图失败:", refreshed)) {
-                        updateRegionMaps(refreshed, exchangeEnabled, earlyExchange, switchEnabled, energyReserve, false)
+        val mapStats = LinkedHashMap<String, PatrolMapStat>()
+        try {
+            visitRegions { page ->
+                updateRegionMaps(page, exchangeEnabled, earlyExchange, switchEnabled, energyReserve, showRanking, mapStats)
+                if (tasksEnabled || patrolEnabled) {
+                    run(tasksEnabled, patrolEnabled) {
+                        val refreshed = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyMapPage())
+                        if (ResChecker.checkRes(TAG, "刷新巡护地图失败:", refreshed)) {
+                            updateRegionMaps(refreshed, exchangeEnabled, earlyExchange, switchEnabled, energyReserve, false, mapStats)
+                        }
                     }
                 }
             }
+        } finally {
+            publishMapStats(mapStats)
         }
     }
 
@@ -398,6 +476,7 @@ internal object MonopolyPatrolWorkflow {
         switchEnabled: Boolean,
         energyReserve: Int,
         showRanking: Boolean,
+        mapStats: MutableMap<String, PatrolMapStat>,
     ) {
         var page = initialPage
         if (!ResChecker.checkRes(TAG, "查询巡护地图失败:", page)) return
@@ -408,6 +487,7 @@ internal object MonopolyPatrolWorkflow {
             return
         }
         var maps = page.getJSONArray("currentRegionMapList")
+        recordMapStats(mapStats, regionCode, maps)
         if (showRanking) {
             val regions = page.getJSONArray("regionList")
             for (index in 0 until regions.length()) {
@@ -511,9 +591,11 @@ internal object MonopolyPatrolWorkflow {
                     page = parsePatrolResponse(AntForestPatrolRpcCall.queryMonopolyMapPage())
                     if (!ResChecker.checkRes(TAG, "回查巡护证书地图失败:", page)) return
                     maps = page.getJSONArray("currentRegionMapList")
+                    recordMapStats(mapStats, regionCode, maps)
                     val confirmed = (0 until maps.length()).map { maps.getJSONObject(it) }
                         .firstOrNull { it.optString("mapCode") == candidateCode }
                     if (confirmed?.optString("certificateStatus") == "OBTAINED") {
+                        MetricStore.add(MetricStore.Keys.PATROL_CERT_TODAY, 1L)
                         Log.forestPatrol("已确认获得地图[$candidateCode]保护证书")
                     } else {
                         Log.error(TAG, "地图[$candidateCode]证书回查尚未确认，不重复消耗")
@@ -584,41 +666,50 @@ internal object MonopolyPatrolWorkflow {
 
         override fun query(): JSONObject = parsePatrolResponse(AntForestPatrolRpcCall.listMonopolyTasks(regionCode, sceneCode))
         override fun isQuerySuccess(response: JSONObject): Boolean =
-            response.optBoolean("success") && response.optJSONArray("taskInfoList") != null
+            isPatrolRpcSuccess(response) && response.optJSONArray("taskInfoList") != null
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> {
-            val tasks = response.getJSONArray("taskInfoList")
-            return (0 until tasks.length()).map { index ->
-                val task = tasks.getJSONObject(index)
-                val base = task.getJSONObject("taskBaseInfo")
-                val rights = task.getJSONObject("taskRights")
-                val type = base.getString("taskType")
-                val taskScene = base.getString("sceneCode")
-                require(type.isNotBlank() && taskScene.isNotBlank()) { "巡护任务场景或标识无效:$task" }
-                val bizInfo = base.optString("bizInfo").takeIf { it.isNotBlank() }?.let { JSONObject(it) }
-                TaskFlowItem(
-                    id = type,
-                    title = bizInfo?.optString("title")?.takeIf { it.isNotBlank() } ?: type,
-                    status = base.getString("taskStatus"),
-                    type = type,
-                    sceneCode = taskScene,
-                    actionType = base.optString("taskProdPlayType"),
-                    raw = task,
-                    current = rights.optInt("rightsTimes"),
-                    limit = rights.optInt("rightsTimesLimit"),
-                    progress = "rights=${rights.optInt("rightsTimes")}/${rights.optInt("rightsTimesLimit")} " +
-                        "received=${rights.optInt("alreadyReceiveAwardCount")} " +
-                        "task=${base.optInt("taskProgress")}/${base.optInt("taskRequire")}",
+            val tasks = response.optJSONArray("taskInfoList") ?: return emptyList()
+            val items = mutableListOf<TaskFlowItem>()
+            for (index in 0 until tasks.length()) {
+                val task = tasks.optJSONObject(index) ?: continue
+                val base = task.optJSONObject("taskBaseInfo") ?: continue
+                val rights = task.optJSONObject("taskRights") ?: JSONObject()
+                val type = base.optString("taskType").trim()
+                val taskScene = base.optString("sceneCode").trim().ifBlank { sceneCode }
+                if (type.isBlank() || taskScene.isBlank()) {
+                    Log.error(TAG, "巡护任务缺少类型或场景:$task")
+                    continue
+                }
+                val bizInfo = base.optString("bizInfo").takeIf { it.isNotBlank() }
+                    ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                items.add(
+                    TaskFlowItem(
+                        id = type,
+                        title = bizInfo?.optString("title")?.takeIf { it.isNotBlank() } ?: type,
+                        status = base.optString("taskStatus"),
+                        type = type,
+                        sceneCode = taskScene,
+                        actionType = base.optString("taskProdPlayType"),
+                        raw = task,
+                        current = rights.optInt("rightsTimes"),
+                        limit = rights.optInt("rightsTimesLimit"),
+                        progress = "rights=${rights.optInt("rightsTimes")}/${rights.optInt("rightsTimesLimit")} " +
+                            "received=${rights.optInt("alreadyReceiveAwardCount")} " +
+                            "task=${base.optInt("taskProgress")}/${base.optInt("taskRequire")}",
+                    ),
                 )
             }
+            return items
         }
 
-        override fun mapPhase(item: TaskFlowItem): TaskFlowPhase = when (item.status) {
-            "FINISHED" -> TaskFlowPhase.REWARD_READY
-            "RECEIVED" -> TaskFlowPhase.TERMINAL
-            "TODO" -> TaskFlowPhase.READY_TO_COMPLETE
-            else -> TaskFlowPhase.UNKNOWN
-        }
+        override fun mapPhase(item: TaskFlowItem): TaskFlowPhase =
+            when (item.status.trim().uppercase()) {
+                "FINISHED", "COMPLETE", "WAIT_RECEIVE", "TO_RECEIVE" -> TaskFlowPhase.REWARD_READY
+                "RECEIVED", "HAS_RECEIVED", "DONE", "COMPLETED" -> TaskFlowPhase.TERMINAL
+                "TODO" -> TaskFlowPhase.READY_TO_COMPLETE
+                else -> TaskFlowPhase.UNKNOWN
+            }
 
         override fun complete(item: TaskFlowItem): TaskFlowActionResult {
             if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) {
@@ -630,17 +721,58 @@ internal object MonopolyPatrolWorkflow {
         override fun receive(item: TaskFlowItem): TaskFlowActionResult =
             actionResult(AntForestPatrolRpcCall.receiveMonopolyTask(item.type, item.sceneCode), "receiveTaskAwardopengreen")
 
+        override fun isPendingActionResolved(
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            response: JSONObject,
+            items: List<TaskFlowItem>,
+            submitted: JSONObject?,
+        ): Boolean? {
+            if (action != TaskFlowAction.RECEIVE) return null
+            val receipt = submitted?.optString("raw")?.takeIf { it.isNotBlank() }
+                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if ((receipt?.optInt("incAwardCount", 0) ?: 0) > 0) return true
+            val refreshed = items.firstOrNull { isSameTask(item, it) } ?: return null
+            val before = item.raw?.optJSONObject("taskRights")?.optInt("alreadyReceiveAwardCount", -1) ?: -1
+            val after = refreshed.raw?.optJSONObject("taskRights")?.optInt("alreadyReceiveAwardCount", -1) ?: -1
+            return if (before >= 0 && after > before) true else null
+        }
+
+        override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
+            val beforeRights = previous.raw?.optJSONObject("taskRights")
+            val afterRights = current.raw?.optJSONObject("taskRights")
+            if (beforeRights != null && afterRights != null) {
+                if (afterRights.optInt("alreadyReceiveAwardCount", -1) >
+                    beforeRights.optInt("alreadyReceiveAwardCount", -1)) return true
+                if (afterRights.optInt("rightsTimes", -1) > beforeRights.optInt("rightsTimes", -1)) return true
+            }
+            val beforeBase = previous.raw?.optJSONObject("taskBaseInfo")
+            val afterBase = current.raw?.optJSONObject("taskBaseInfo")
+            return beforeBase != null && afterBase != null &&
+                afterBase.optInt("taskProgress", -1) > beforeBase.optInt("taskProgress", -1)
+        }
+
         private fun actionResult(raw: String, rpc: String): TaskFlowActionResult {
             val response = parsePatrolResponse(raw)
-            if (response.optBoolean("success")) return TaskFlowActionResult.success(progressChanged = false)
+            if (isPatrolRpcSuccess(response)) {
+                return TaskFlowActionResult.success(progressChanged = false).copy(
+                    rpc = rpc,
+                    raw = response.toString(),
+                )
+            }
             val code = response.optString("resultCode").ifBlank { response.optString("errorCode") }
                 .ifBlank { response.optString("code") }
             val message = response.optString("resultDesc").ifBlank { response.optString("errorMsg") }
                 .ifBlank { response.optString("desc") }
+                .ifBlank { response.optString("memo") }
+            val retriable = response.optBoolean("retriable") || response.optBoolean("retryable") ||
+                response.optBoolean("canRetry")
             val failure = when {
+                code in TASK_TERMINAL_CODES -> TaskRpcFailureType.TERMINAL_DONE
                 code == "400000040" -> TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE
-                response.optBoolean("retriable") || response.optBoolean("canRetry") -> TaskRpcFailureType.RETRYABLE_RPC
-                response.opt("retriable") == false || response.opt("canRetry") == false -> TaskRpcFailureType.NON_RETRYABLE_INVALID
+                retriable -> TaskRpcFailureType.RETRYABLE_RPC
+                response.opt("retriable") == false || response.opt("retryable") == false ||
+                    response.opt("canRetry") == false -> TaskRpcFailureType.NON_RETRYABLE_INVALID
                 else -> TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW
             }
             return TaskFlowActionResult.failure(

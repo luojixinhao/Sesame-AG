@@ -41,14 +41,17 @@ object ReadingDada {
                 ?: bizInfo.getString("targetUrl")
 
             // 解析活动ID
-            val activityId = taskJumpUrl.split("activityId%3D")[1].split("%26")[0]
+            val activityId = extractUrlParam(taskJumpUrl, "activityId")
+            if (activityId.isBlank()) {
+                return AnswerQuestionResult(
+                    status = AnswerQuestionStatus.RPC_FAILED,
+                    message = "答题链接缺少 activityId: $taskJumpUrl",
+                    raw = bizInfo.toString()
+                )
+            }
 
             // 解析外部业务ID
-            val outBizId = if (taskJumpUrl.contains("outBizId%3D")) {
-                taskJumpUrl.split("outBizId%3D")[1].split("%26")[0]
-            } else {
-                ""
-            }
+            val outBizId = extractUrlParam(taskJumpUrl, "outBizId")
 
             // 获取问题
             val questionResponse = ReadingDadaRpcCall.getQuestion(activityId)
@@ -124,6 +127,12 @@ object ReadingDada {
                 raw = bizInfo.toString()
             )
         }
+    }
+
+    private fun extractUrlParam(raw: String, name: String): String {
+        val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        val regex = Regex("""(?:^|[?&])${Regex.escape(name)}=([^&#]+)""")
+        return regex.find(decoded)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 }
 

@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antForestPatrol
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
@@ -405,6 +406,12 @@ internal object LegacyPatrolWorkflow {
                     val usedStep = chance.getInt("usedStep")
                     val chanceFromStepUpperLimit = jo.optInt("chanceFromStepUpperLimit", 5)
                     val chanceStepUnit = jo.optInt("chanceStepUnit", 2000)
+                    MetricStore.putAll(
+                        mapOf(
+                            MetricStore.Keys.PATROL_LEGACY_LEFT_CHANCE to leftChance.toLong(),
+                            MetricStore.Keys.PATROL_LEGACY_LEFT_STEP to leftStep.toLong(),
+                        ),
+                    )
                     val maxExchangeStep = if (chanceFromStepUpperLimit > 0 && chanceStepUnit > 0) {
                         chanceFromStepUpperLimit * chanceStepUnit
                     } else {
@@ -721,6 +728,9 @@ internal object LegacyPatrolWorkflow {
      * @return 如果所有碎片满足合成条件，返回 true；否则返回 false
      */
     private fun canCombinePieces(pieces: JSONArray): Boolean {
+        if (pieces.length() == 0) {
+            return false
+        }
         for (j in 0..<pieces.length()) {
             val pieceObject = pieces.optJSONObject(j)
             if (pieceObject == null || pieceObject.optInt("holdsNum", 0) <= 0) {
@@ -792,6 +802,7 @@ internal object LegacyPatrolWorkflow {
                     resultCode = combineResponse.optString("resultCode")
                     if ("SUCCESS" == resultCode) {
                         Status.setIntFlagToday(StatusFlags.FLAG_ANTFOREST_PATROL_TARGET, 0)
+                        MetricStore.add(MetricStore.Keys.PATROL_ANIMAL_PIECE_TODAY, 1L)
                         Log.forestPatrol("成功合成动物💡[$name]")
                         animalId = id
                         continue

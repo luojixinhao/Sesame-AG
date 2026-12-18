@@ -82,6 +82,9 @@ import io.github.aoguai.sesameag.util.RandomUtil
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.core.guard.ErrorKind
 import io.github.aoguai.sesameag.core.guard.ErrorPolicy
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
 import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.util.TimeCounter
@@ -110,6 +113,20 @@ import kotlin.math.abs
 import kotlin.math.min
 
 private const val SPECIAL_FOOD_USE_FARM_FOOD_RPC = "com.alipay.antfarm.useFarmFood"
+private const val PARADISE_COIN_SINGLE_ITEM_EXCHANGE_LIMIT = 20
+
+internal fun recordFarmFailure() {
+    if (!ApplicationHookConstants.isOffline()) {
+        TaskExecutionReport.current()?.recordException()
+    }
+}
+
+internal fun recordFarmItemOutcome(
+    field: String,
+    outcome: TaskExecutionOutcome = TaskExecutionOutcome.FAILED,
+) {
+    TaskExecutionReport.current()?.recordItemOutcome(ItemKey("AntFarm", field), outcome)
+}
 
 @Suppress("unused", "EnumEntryName", "EnumEntryName", "EnumEntryName", "EnumEntryName")
 class AntFarm : ModelTask() {
@@ -324,6 +341,7 @@ class AntFarm : ModelTask() {
 
     internal var visitAnimal: BooleanModelField? = null
     private var hasFence: Boolean = false       // 是否正在使用篱笆
+    internal fun isFenceActive(): Boolean = hasFence
     private var fenceCountDown: Int = 0
     // 雇佣NPC
     internal var npcAnimalType: ChoiceModelField? = null
@@ -875,9 +893,46 @@ modelFields.addField(
             throw e  // 必须重新抛出以保证取消机制正常工作
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "AntFarm.start.run err:",t)
+            recordFarmFailure()
         } finally {
+            recordFarmDailyToolMetrics()
             Log.farm("执行结束-${getName()}")
         }
+    }
+
+    internal fun recordFarmStatusMetrics() {
+        MetricStore.putAll(
+            linkedMapOf(
+                MetricStore.Keys.ANT_FARM_FEED_STOCK to foodStock.toLong(),
+                MetricStore.Keys.ANT_FARM_FEED_STOCK_LIMIT to foodStockLimit.toLong(),
+                MetricStore.Keys.ANT_FARM_EGG_BALANCE to harvestBenevolenceScore.toLong(),
+            ),
+        )
+    }
+
+    private fun recordFarmDailyToolMetrics() {
+        MetricStore.putAll(
+            linkedMapOf(
+                MetricStore.Keys.ANT_FARM_SPECIAL_FOOD_TODAY to
+                    (Status.getIntFlagToday(StatusFlags.FLAG_FARM_SPECIAL_FOOD_DAILY_COUNT) ?: 0).toLong(),
+                MetricStore.Keys.ANT_FARM_BIG_EATER_TODAY to getBigEaterUsedCount().toLong(),
+            ),
+        )
+    }
+
+    internal fun recordFarmToolMetrics() {
+        fun count(type: ToolType): Long =
+            farmTools.firstOrNull { it.toolType == type }?.toolCount?.toLong() ?: 0L
+
+        MetricStore.putAll(
+            linkedMapOf(
+                MetricStore.Keys.ANT_FARM_TOOL_ACCELERATE to count(ToolType.ACCELERATETOOL),
+                MetricStore.Keys.ANT_FARM_TOOL_BIG_EATER to count(ToolType.BIG_EATER_TOOL),
+                MetricStore.Keys.ANT_FARM_TOOL_NEW_EGG to count(ToolType.NEWEGGTOOL),
+                MetricStore.Keys.ANT_FARM_TOOL_FENCE to count(ToolType.FENCETOOL),
+                MetricStore.Keys.ANT_FARM_TOOL_DOLL to count(ToolType.DOLLTOOL),
+            ),
+        )
     }
 
     internal fun shouldHireAnimalNow(): Boolean {
@@ -1010,13 +1065,24 @@ modelFields.addField(
         }
 
         val remainingDailyQuota = if (dailyLimit > 0) dailyLimit - usedToday else -1
+        var failure: TaskFlowActionResult? = null
         val usedCount = useSpecialFood(
             cuisineList = cuisineList,
             maxUsage = remainingDailyQuota,
-            guardScene = "庄园自动链路"
+            guardScene = "庄园自动链路",
+            onFailure = { if (failure == null) failure = it },
         )
         if (usedCount > 0) {
             specialFoodCuisineSnapshot = null
+        }
+        val failed = failure
+        if (failed != null && failed.failureType !in setOf(
+                TaskRpcFailureType.BUSINESS_LIMIT,
+                TaskRpcFailureType.TERMINAL_DONE,
+            )
+        ) {
+            recordFarmItemOutcome("useSpecialFood", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
         return usedCount
     }
@@ -1472,7 +1538,12 @@ modelFields.addField(
         try {
             syncOrnamentCoinForMall()
 
-            var snapshot = queryOrnamentMallSnapshot() ?: return
+            var snapshot = queryOrnamentMallSnapshot() ?: run {
+                Log.error(TAG, "装扮商城💸[获取列表失败，无法处理兑换]")
+                recordFarmItemOutcome("queryOrnamentMall", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
             val configLevelIdx = normalizeOrnamentLevelIndex(autoExchangeOrnamentLevel?.value)
             val configLevelStr = OrnamentLevel.levels[configLevelIdx]
             val isQueryOnly = configLevelIdx == OrnamentLevel.NONE
@@ -1554,6 +1625,12 @@ modelFields.addField(
             }
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "handleOrnamentMall err:", t)
+            if (t !is CancellationException && t !is InterruptedException) {
+                recordFarmItemOutcome("queryOrnamentMall", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+            } else {
+                throw t
+            }
         }
     }
 
@@ -1611,14 +1688,21 @@ modelFields.addField(
             val hasMore = if (jo.has("hasMore")) jo.optBoolean("hasMore", false) else itemInfoVOList.length() >= pageSize
             if (!hasMore) break
             val nextStartIndex = if (jo.has("nextStartIndex")) jo.optInt("nextStartIndex", -1) else startIndex + itemInfoVOList.length()
-            if (itemInfoVOList.length() == 0 || newItemCount == 0 || nextStartIndex <= startIndex) {
+            // 页内全是已见 spuId 只是服务端分页重叠，只要游标前进就继续；
+            // 只有真正没有前进时才视为列表异常。
+            if (itemInfoVOList.length() == 0 || nextStartIndex <= startIndex) {
                 Log.farm("装扮商城💸[列表分页未前进: startIndex=$startIndex count=${itemInfoVOList.length()} hasMore=$hasMore nextStartIndex=$nextStartIndex]")
                 return null
+            }
+            if (newItemCount == 0) {
+                Log.farm("装扮商城💸[分页重叠: startIndex=$startIndex 全为已见项，继续翻到 nextStartIndex=$nextStartIndex]")
             }
             startIndex = nextStartIndex
         }
 
-        return OrnamentMallSnapshot(balance, items)
+        return OrnamentMallSnapshot(balance, items).also { snapshot ->
+            MetricStore.put(MetricStore.Keys.ANT_FARM_ORNAMENT_COIN, snapshot.balance.toLong())
+        }
     }
 
     private fun parseOrnamentMallItem(itemJo: JSONObject): OrnamentMallItem? {
@@ -2066,17 +2150,19 @@ modelFields.addField(
 
             if (!ResChecker.checkRes(TAG, jo)) {
                 Log.error(TAG, "小鸡乐园币💸[未获取到可兑换权益]")
+                recordFarmItemOutcome("paradiseCoinExchangeBenefit", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
                 return
             }
-            val mallItemSimpleList = jo.getJSONArray("mallItemSimpleList")
+            val mallItemSimpleList = jo.optJSONArray("mallItemSimpleList") ?: return
             for (i in 0..<mallItemSimpleList.length()) {
-                val mallItemInfo = mallItemSimpleList.getJSONObject(i)
+                val mallItemInfo = mallItemSimpleList.optJSONObject(i) ?: continue
                 if (mallItemInfo.optString("spuId") !in selectedIds) continue
                 val oderInfo: String?
-                val spuName = mallItemInfo.getString("spuName")
-                val minPrice = mallItemInfo.getInt("minPrice")
-                val controlTag = mallItemInfo.getString("controlTag")
-                val spuId = mallItemInfo.getString("spuId")
+                val spuName = mallItemInfo.optString("spuName").ifBlank { mallItemInfo.optString("spuId") }
+                val minPrice = mallItemInfo.optInt("minPrice", 0)
+                val controlTag = mallItemInfo.optString("controlTag")
+                val spuId = mallItemInfo.optString("spuId")
                 val itemStatusList = mallItemInfo.optJSONArray("itemStatusList")
                 val exchangeItem = buildParadiseCoinExchangeItem(spuId, spuName, minPrice, mallItemInfo.optInt("moneyPrice"), mallItemInfo.optString("outSpuId"), controlTag, itemStatusList)
                 oderInfo = exchangeItem.displayName()
@@ -2093,7 +2179,11 @@ modelFields.addField(
                         ToolType.entries.any { farmToolReplenishNeed(it) == need }
                 }
                 var exchangedCount = 0
-                while (!ApplicationHookConstants.isOffline() && Status.canParadiseCoinExchangeBenefitToday(spuId)) {
+                // 单商品单轮兑换硬上限：服务端未及时回写限量状态时不能无限循环占住庄园队列。
+                while (exchangedCount < PARADISE_COIN_SINGLE_ITEM_EXCHANGE_LIMIT &&
+                    !ApplicationHookConstants.isOffline() &&
+                    Status.canParadiseCoinExchangeBenefitToday(spuId)
+                ) {
                     if (stockLimit > 0 && needs.isNotEmpty()) {
                         val tools = if (needs.any { it != ExchangeEffectNeed.FARM_FEED }) {
                             listFarmTool() ?: return
@@ -2122,6 +2212,11 @@ modelFields.addField(
                     exchangedCount += 1
                     Log.farm("乐园币兑换💸#花费[" + minPrice + "乐园币]" + "#第" + exchangedCount + "次兑换" + "[" + spuName + "]")
                 }
+                if (exchangedCount >= PARADISE_COIN_SINGLE_ITEM_EXCHANGE_LIMIT &&
+                    Status.canParadiseCoinExchangeBenefitToday(spuId)
+                ) {
+                    Log.farm("乐园币兑换💸[$spuName]达到单轮兑换上限$PARADISE_COIN_SINGLE_ITEM_EXCHANGE_LIMIT，留待下一轮")
+                }
             }
             IdMapManager.getInstance(ParadiseCoinBenefitIdMap::class.java)
                 .save(UserMap.currentUid)
@@ -2131,6 +2226,12 @@ modelFields.addField(
             throw e
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "paradiseCoinExchangeBenefit err:",t)
+            if (t !is InterruptedException) {
+                recordFarmItemOutcome("paradiseCoinExchangeBenefit", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+            } else {
+                throw t
+            }
         }
     }
 
@@ -2316,10 +2417,16 @@ modelFields.addField(
                 ) {
                     acceptGift()
                 }
+                recordFarmStatusMetrics()
                 return jo
+            } else {
+                Log.error(TAG, "进入庄园失败: $jo")
+                recordFarmFailure()
             }
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(e)
+            recordFarmFailure()
         }
         return null
     }
@@ -2329,7 +2436,13 @@ modelFields.addField(
      */
     internal suspend fun handleAutoFeedAnimal(isChildTask: Boolean = false, sleepPreparation: Boolean = false) {
         if (!ownerFarmId.isNullOrBlank()) {
-            syncAnimalStatus(ownerFarmId)
+            var statusFailure: TaskFlowActionResult? = null
+            syncAnimalStatus(ownerFarmId) { statusFailure = it }
+            if (statusFailure != null) {
+                Log.error(TAG, "喂食前庄园状态同步失败: $statusFailure")
+                recordFarmFailure()
+                return
+            }
         }
 
         if (!ensureOwnerAnimalAtHome("喂食")) {
@@ -2363,9 +2476,13 @@ modelFields.addField(
                     }
                 }
                 Log.farm("小鸡在挨饿, 尝试为你自动喂食")
-                if (feedAnimal(ownerFarmId)) {
-                    // 刷新状态
-                    syncAnimalStatus(ownerFarmId)
+                when (feedAnimal(ownerFarmId)) {
+                    FeedAnimalResult.SUCCESS -> syncAnimalStatus(ownerFarmId)
+                    FeedAnimalResult.SKIPPED -> recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.SKIPPED)
+                    FeedAnimalResult.FAILED -> {
+                        recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.FAILED)
+                        recordFarmFailure()
+                    }
                 }
             }
         }
@@ -2408,7 +2525,8 @@ modelFields.addField(
 
                         FarmToolUseResult.SKIPPED -> Unit
                         FarmToolUseResult.FAILED -> {
-                            Log.farm("⚠️使用道具🎭[加饭卡]失败，可能卡片不足或状态异常~")
+                            Log.error(TAG, "⚠️使用道具🎭[加饭卡]失败，可能卡片不足或状态异常~")
+                            recordFarmItemOutcome("useBigEaterTool", TaskExecutionOutcome.FAILED)
                         }
                     }
                 }
@@ -2455,7 +2573,7 @@ modelFields.addField(
                         Log.farm(UserMap.getCurrentMaskName() + "小鸡的蹲点投喂时间[" + TimeUtil.getCommonDate(nextFeedTime)+"]")
                     } else if (feedAnimal?.value == true && AnimalFeedStatus.HUNGRY.name == ownerAnimal.animalFeedStatus) {
                         Log.farm("蹲点投喂🥣[倒计时为0，开始投喂]")
-                        if (feedAnimal(ownerFarmId)) {
+                        if (feedAnimal(ownerFarmId) == FeedAnimalResult.SUCCESS) {
                             // 刷新状态
                             syncAnimalStatus(ownerFarmId)
                         }
@@ -2700,7 +2818,7 @@ modelFields.addField(
                         if (ApplicationHookConstants.isOffline() || !AccountSessionCoordinator.isCurrentSession(owner, epoch)) return
                         syncAnimalStatus(ownerFarmId)
                         if (feedAnimal?.value == true && AnimalFeedStatus.HUNGRY.name == ownerAnimal.animalFeedStatus &&
-                            foodStock >= 180 && feedAnimal(ownerFarmId)) {
+                            foodStock >= 180 && feedAnimal(ownerFarmId) == FeedAnimalResult.SUCCESS) {
                             syncAnimalStatus(ownerFarmId)
                         }
                     } catch (e: CancellationException) {
@@ -2756,7 +2874,9 @@ modelFields.addField(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "animalSleepNow err:",t)
+            recordFarmFailure()
         }
     }
 
@@ -2765,20 +2885,28 @@ modelFields.addField(
         try {
             var s = AntFarmRpcCall.queryLoveCabin(UserMap.currentUid)
             var jo = JSONObject(s)
-            if (ResChecker.checkRes(TAG, jo)) {
-                val sleepNotifyInfo = jo.getJSONObject("sleepNotifyInfo")
-                if (!sleepNotifyInfo.optBoolean("canSleep", true)) {
-                    s = AntFarmRpcCall.wakeUp()
-                    jo = JSONObject(s)
-                    if (ResChecker.checkRes(TAG, jo)) {
-                        Log.farm("小鸡起床 🛏")
-                    }
+            if (!ResChecker.checkRes(TAG, jo)) {
+                Log.error(TAG, "起床前查询小鸡状态失败: $jo")
+                recordFarmFailure()
+                return
+            }
+            val sleepNotifyInfo = jo.getJSONObject("sleepNotifyInfo")
+            if (!sleepNotifyInfo.optBoolean("canSleep", true)) {
+                s = AntFarmRpcCall.wakeUp()
+                jo = JSONObject(s)
+                if (ResChecker.checkRes(TAG, jo)) {
+                    Log.farm("小鸡起床 🛏")
                 } else {
-                    Log.farm("小鸡无需起床 🛏")
+                    Log.error(TAG, "小鸡起床失败: $jo")
+                    recordFarmFailure()
                 }
+            } else {
+                Log.farm("小鸡无需起床 🛏")
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "animalWakeUpNow err:",t)
+            recordFarmFailure()
         }
     }
 
@@ -2805,7 +2933,8 @@ modelFields.addField(
         try {
             val jo = JSONObject(AntFarmRpcCall.syncAnimalStatus(farmId, "SYNC_RESUME", "QUERY_ALL"))
             if (!ResChecker.checkRes(TAG, jo)) {
-                onFailure?.invoke(farmResourceFailure("syncAnimalStatus", jo))
+                val failure = farmResourceFailure("syncAnimalStatus", jo)
+                if (onFailure != null) onFailure(failure) else recordFarmFailure()
                 return null
             }
             parseSyncAnimalStatusResponse(jo)
@@ -2813,8 +2942,12 @@ modelFields.addField(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-                rpc = "syncAnimalStatus", message = t.message.orEmpty(), raw = t.toString()))
+            if (onFailure != null) {
+                onFailure(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                    rpc = "syncAnimalStatus", message = t.message.orEmpty(), raw = t.toString()))
+            } else {
+                recordFarmFailure()
+            }
             Log.printStackTrace(TAG, "syncAnimalStatus err:", t)
         }
         return null
@@ -2862,8 +2995,17 @@ modelFields.addField(
                     val jo = JSONObject(s)
                     val memo = jo.getString("memo")
                     if (ResChecker.checkRes(TAG, jo)) {
-                        val rewardCount = benevolenceScore - jo.getDouble("farmProduct")
-                        benevolenceScore -= rewardCount
+                        // 以服务端返回的产物进度为准，避免本地自减造成后续轮次重复扣减。
+                        val farmProduct = if (jo.has("farmProduct")) {
+                            jo.getDouble("farmProduct")
+                        } else {
+                            benevolenceScore
+                        }
+                        val rewardCount = (benevolenceScore - farmProduct).coerceAtLeast(0.0)
+                        benevolenceScore = farmProduct
+                        if (rewardCount > 0) {
+                            MetricStore.add(MetricStore.Keys.ANT_FARM_REWARD_FRIEND_TODAY, rewardCount.toLong())
+                        }
                         Log.farm(
                             String.format(
                                 Locale.CHINA,
@@ -2873,14 +3015,25 @@ modelFields.addField(
                             )
                         )
                     } else {
-                        Log.farm(memo)
-                        Log.farm(s)
+                        val classification = classifyFarmRpcFailure(jo)
+                        Log.error(TAG, "打赏好友失败[${UserMap.getMaskName(rewardFriend.friendId)}]: $jo")
+                        recordFarmItemOutcome("rewardFriend", TaskExecutionOutcome.FAILED)
+                        if (classification !in setOf(
+                                TaskRpcFailureType.BUSINESS_LIMIT,
+                                TaskRpcFailureType.TERMINAL_DONE,
+                            )
+                        ) {
+                            recordFarmFailure()
+                        }
                     }
                 }
                 rewardList = null
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG,"rewardFriend err:", t)
+            recordFarmItemOutcome("rewardFriend", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -2908,10 +3061,12 @@ modelFields.addField(
         }
     }
 
-    internal fun sendBackAnimal(sleepPreparation: Boolean = false) {
+    internal fun sendBackAnimal(sleepPreparation: Boolean = false): Boolean {
         if (animals == null) {
-            return
+            return false
         }
+        var sentCount = 0
+        var recordedFailure = false
         try {
             for (animal in animals?.toList().orEmpty().shuffled()) {
                 if (sleepPreparation && (animal.masterFarmId == ownerFarmId || animal.subAnimalType == "NPC")) {
@@ -2942,15 +3097,35 @@ modelFields.addField(
                     val jo = JSONObject(s)
                     val memo = jo.getString("memo")
                     if (ResChecker.checkRes(TAG, jo)) {
+                        sentCount++
                         Log.farm("${UserMap.getCurrentMaskName()} 驱赶小鸡🧶[$user]")
                     } else {
                         Log.farm(memo)
-                        Log.farm(s)
+                        Log.error(TAG, "驱赶小鸡失败[$user]: $jo")
+                        if (classifyFarmRpcFailure(jo) !in setOf(
+                                TaskRpcFailureType.BUSINESS_LIMIT,
+                                TaskRpcFailureType.TERMINAL_DONE,
+                            )
+                        ) {
+                            recordedFailure = true
+                            recordFarmItemOutcome("sendBackAnimal", TaskExecutionOutcome.FAILED)
+                        }
                     }
                 }
             }
+            if (sentCount > 0) {
+                MetricStore.add(MetricStore.Keys.ANT_FARM_SEND_BACK_TODAY, sentCount.toLong())
+            }
+            if (!recordedFailure) {
+                recordFarmItemOutcome("sendBackAnimal", TaskExecutionOutcome.SUCCESS)
+            }
+            return !recordedFailure
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "sendBackAnimal err:",t)
+            recordFarmItemOutcome("sendBackAnimal", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
+            return false
         }
     }
 
@@ -3038,9 +3213,12 @@ modelFields.addField(
                 }
             } else {
                 Log.error(TAG, "道具任务查询失败 msg=$memo raw=$s")
+                recordFarmFailure()
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "receiveToolTaskReward err:",t)
+            recordFarmFailure()
         }
     }
 
@@ -3052,11 +3230,28 @@ modelFields.addField(
             if (ResChecker.checkRes(TAG, jo)) {
                 val harvest = jo.getDouble("harvestBenevolenceScore")
                 harvestBenevolenceScore = jo.getDouble("finalBenevolenceScore")
+                // 收取成功后待收进度应归零，避免后续按旧进度重复收取。
+                benevolenceScore = 0.0
+                if (harvest > 0) {
+                    MetricStore.add(MetricStore.Keys.ANT_FARM_EGG_HARVESTED_TODAY, harvest.toLong())
+                }
+                MetricStore.put(MetricStore.Keys.ANT_FARM_EGG_BALANCE, harvestBenevolenceScore.toLong())
+                recordFarmItemOutcome("harvestProduce", TaskExecutionOutcome.SUCCESS)
                 Log.farm("收取鸡蛋🥚[" + harvest + "颗]#剩余" + harvestBenevolenceScore + "颗")
             } else {
                 onFailure?.invoke(farmResourceFailure("harvestProduce", jo))
                 Log.farm(memo)
                 Log.farm(s)
+                if (classifyFarmRpcFailure(jo) in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    recordFarmItemOutcome("harvestProduce", TaskExecutionOutcome.SKIPPED)
+                } else {
+                    recordFarmItemOutcome("harvestProduce", TaskExecutionOutcome.FAILED)
+                    recordFarmFailure()
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -3064,6 +3259,7 @@ modelFields.addField(
             onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 rpc = "harvestProduce", message = t.message.orEmpty(), raw = t.toString()))
             Log.printStackTrace(TAG, "harvestProduce err:",t)
+            recordFarmFailure()
         }
     }
 
@@ -3186,7 +3382,17 @@ modelFields.addField(
             if (harvestBenevolenceScore < amount) {
                 val resource = replenishEggsForDonation(amount)
                 if (resource.failure != null || resource.availableEggs < amount) {
-                    resource.failure?.let { Log.error(TAG, "公益补蛋停止: $it") }
+                    resource.failure?.let {
+                        Log.error(TAG, "公益补蛋停止: $it")
+                        if (it.failureType !in setOf(
+                                TaskRpcFailureType.BUSINESS_LIMIT,
+                                TaskRpcFailureType.TERMINAL_DONE,
+                            )
+                        ) {
+                            recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
+                            recordFarmFailure()
+                        }
+                    }
                     Log.farm("可用爱心蛋不足，跳过普通每日捐蛋：当前${harvestBenevolenceScore}颗，需要${amount}颗")
                     return false
                 }
@@ -3200,14 +3406,25 @@ modelFields.addField(
             val jo = JSONObject(s)
             if (!ResChecker.checkRes(TAG, jo)) {
                 val classification = classifyFarmRpcFailure(jo)
-                Log.farm(
+                Log.error(
+                    TAG,
                     "查询公益捐蛋项目失败: ${formatFarmHighRiskFailure("listActivityInfo", jo, classification)}"
                 )
+                recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
+                if (classification !in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    recordFarmFailure()
+                }
                 return false
             }
 
             val activityInfos = jo.optJSONArray("activityInfos") ?: run {
-                Log.farm("查询公益捐蛋项目失败：activityInfos 为空")
+                Log.error(TAG, "查询公益捐蛋项目失败：activityInfos 为空")
+                recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
                 return false
             }
             val mode = donationMode?.value ?: DonationMode.ONE_AVAILABLE_PROJECT
@@ -3286,6 +3503,7 @@ modelFields.addField(
                         val projectActivity = project.optJSONObject("activityInfo")
                         if (project.optString("resultCode") != "100" || projectActivity == null) {
                             donationFailed = true
+                            recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
                             Log.error(TAG, "公益捐蛋标的查询失败 projectId=$projectId raw=$project")
                             io.github.aoguai.sesameag.task.TaskExecutionReport.current()?.recordException()
                             break
@@ -3303,11 +3521,23 @@ modelFields.addField(
                 val result = performDonationDetailed(activityId, activityName, amount, donationTarget = donationTarget)
                 if (!result.success) {
                     donationFailed = true
+                    recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
+                    if (result.classification !in setOf(
+                            TaskRpcFailureType.BUSINESS_LIMIT,
+                            TaskRpcFailureType.TERMINAL_DONE,
+                        )
+                    ) {
+                        recordFarmFailure()
+                    }
                     break
                 }
                 hasDonationSuccess = true
                 donatedActivityIds.add(activityId)
                 Status.updateDailyDonationTotal(uid, result.actualAmount, incremental = true)
+                MetricStore.put(
+                    MetricStore.Keys.ANT_FARM_DONATION_TODAY,
+                    Status.getDailyDonationTotal(uid).toLong(),
+                )
                 refreshDonationState(activityId)
 
                 if (mode == DonationMode.ONE_AVAILABLE_PROJECT) {
@@ -3341,7 +3571,10 @@ modelFields.addField(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "donation err:", t)
+            recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
         return false
     }
@@ -3490,15 +3723,15 @@ modelFields.addField(
         val localRemaining = (harvestBenevolenceScore - actualAmount).coerceAtLeast(0.0)
         if (donationDetails == null || !donationDetails.has("harvestBenevolenceScore")) {
             harvestBenevolenceScore = localRemaining
-            return
-        }
-
-        val responseRemaining = donationDetails.optDouble("harvestBenevolenceScore", Double.NaN)
-        harvestBenevolenceScore = if (!responseRemaining.isNaN() && responseRemaining >= 0.0) {
-            responseRemaining
         } else {
-            localRemaining
+            val responseRemaining = donationDetails.optDouble("harvestBenevolenceScore", Double.NaN)
+            harvestBenevolenceScore = if (!responseRemaining.isNaN() && responseRemaining >= 0.0) {
+                responseRemaining
+            } else {
+                localRemaining
+            }
         }
+        MetricStore.put(MetricStore.Keys.ANT_FARM_EGG_BALANCE, harvestBenevolenceScore.toLong())
     }
 
     internal fun AntFarm.performDonation(
@@ -3533,7 +3766,11 @@ modelFields.addField(
 
             // 获取题目信息
             val jo = JSONObject(DadaDailyRpcCall.home(activityId))
-            if (!ResChecker.checkRes(TAG, "获取答题题目失败:", jo)) return
+            if (!ResChecker.checkRes(TAG, "获取答题题目失败:", jo)) {
+                Log.error(TAG, "获取答题题目失败: $jo")
+                recordFarmFailure()
+                return
+            }
 
             val question = jo.getJSONObject("question")
             val questionId = question.getLong("questionId")
@@ -3585,26 +3822,33 @@ modelFields.addField(
 
             // 提交答案
             val joDailySubmit = JSONObject(DadaDailyRpcCall.submit(activityId, answer, questionId))
-            Status.setFlagToday(StatusFlags.FLAG_FARM_QUESTION_ANSWERED)
-            if (ResChecker.checkRes(TAG, "提交答题答案失败:", joDailySubmit)) {
-                val extInfo = joDailySubmit.getJSONObject("extInfo")
-                val correct = joDailySubmit.getBoolean("correct")
-                if (correct) {
-                    AnswerAI.rememberAnswer(title, answerList, answer, LogChannel.FARM.loggerName)
-                } else {
-                    AnswerAI.removeCachedAnswer(title, LogChannel.FARM.loggerName)
-                    if (farmAnswerCache.remove(cacheKey) != null) {
-                        putFarmAnswerCache(farmAnswerCache)
-                    }
-                }
-                Log.farm("饲料任务答题：" + (if (correct) "正确" else "错误") + "领取饲料［" + extInfo.getString("award") + "g］")
-                joDailySubmit.optJSONArray("operationConfigList")?.let {
-                    updateTomorrowAnswerCache(it, tomorrow)
-                }
-                Status.setFlagToday(StatusFlags.FLAG_FARM_QUESTION_CACHE)
+            if (!ResChecker.checkRes(TAG, "提交答题答案失败:", joDailySubmit)) {
+                Log.error(TAG, "提交答题答案失败: $joDailySubmit")
+                recordFarmItemOutcome("doFarmTask", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
             }
+            val extInfo = joDailySubmit.getJSONObject("extInfo")
+            val correct = joDailySubmit.getBoolean("correct")
+            Status.setFlagToday(StatusFlags.FLAG_FARM_QUESTION_ANSWERED)
+            if (correct) {
+                AnswerAI.rememberAnswer(title, answerList, answer, LogChannel.FARM.loggerName)
+            } else {
+                AnswerAI.removeCachedAnswer(title, LogChannel.FARM.loggerName)
+                if (farmAnswerCache.remove(cacheKey) != null) {
+                    putFarmAnswerCache(farmAnswerCache)
+                }
+            }
+            Log.farm("饲料任务答题：" + (if (correct) "正确" else "错误") + "领取饲料［" + extInfo.getString("award") + "g］")
+            joDailySubmit.optJSONArray("operationConfigList")?.let {
+                updateTomorrowAnswerCache(it, tomorrow)
+            }
+            Status.setFlagToday(StatusFlags.FLAG_FARM_QUESTION_CACHE)
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(TAG, "答题出错", e)
+            recordFarmItemOutcome("doFarmTask", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -5334,18 +5578,18 @@ modelFields.addField(
      * 喂鸡
      *
      * @param farmId 庄园ID
-     * @return true: 喂鸡成功，false: 喂鸡失败
+     * @return 是否真正完成投喂；未确认的 ACK 返回 SKIPPED，保留下一轮重试
      */
-    private fun feedAnimal(farmId: String?): Boolean {
+    private fun feedAnimal(farmId: String?): FeedAnimalResult {
         try {
             if (!ensureOwnerAnimalAtHome("投喂小鸡")) {
-                return false
+                return FeedAnimalResult.SKIPPED
             }
 
             // 检查小鸡是否在睡觉，如果在睡觉则直接返回
             if (AnimalFeedStatus.SLEEPY.name == ownerAnimal.animalFeedStatus) {
                 Log.farm("投喂小鸡🥣[小鸡正在睡觉中，跳过投喂]")
-                return false
+                return FeedAnimalResult.SKIPPED
             }
 
 
@@ -5353,18 +5597,36 @@ modelFields.addField(
             // EATING: 小鸡正在进食状态，此时不能重复投喂，会返回"不要着急，还没吃完呢"错误
             if (AnimalFeedStatus.EATING.name == ownerAnimal.animalFeedStatus) {
                 Log.farm("投喂小鸡🥣[小鸡正在吃饭中，跳过投喂]")
-                return false
+                return FeedAnimalResult.SKIPPED
             }
 
             if (foodStock < 180) {
                 Log.farm("喂鸡饲料不足，停止本次投喂尝试")
-                return false // 明确返回 false
+                return FeedAnimalResult.SKIPPED
             } else {
+                val stockBefore = foodStock
                 val jo = JSONObject(AntFarmRpcCall.feedAnimal(farmId))
                 if (ResChecker.checkRes(TAG, jo)) {
-                    // 安全获取foodStock字段，如果不存在则显示未知
-                    val remainingFood = jo.optInt("foodStock", 0).coerceAtLeast(0)
-                    Log.farm("${UserMap.getCurrentMaskName()}投喂小鸡🥣[180g]#剩余饲料${remainingFood}g")
+                    // ACK 之后必须确认饲料确实减少或小鸡已进入进食状态，不能只看回包成功。
+                    val remainingFood = jo.optInt("foodStock", -1)
+                    var confirmed = false
+                    if (remainingFood >= 0) {
+                        foodStock = remainingFood
+                        MetricStore.put(MetricStore.Keys.ANT_FARM_FEED_STOCK, remainingFood.toLong())
+                        confirmed = remainingFood < stockBefore
+                    }
+                    if (!confirmed) {
+                        syncAnimalStatus(ownerFarmId)
+                        confirmed = AnimalFeedStatus.EATING.name == ownerAnimal.animalFeedStatus ||
+                            foodStock < stockBefore
+                    }
+                    if (!confirmed) {
+                        Log.farm("投喂小鸡🥣[ACK 但未确认进食/饲料减少，保留下一轮重试]")
+                        recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.SKIPPED)
+                        return FeedAnimalResult.SKIPPED
+                    }
+                    MetricStore.add(MetricStore.Keys.ANT_FARM_FEED_TODAY, 1)
+                    Log.farm("${UserMap.getCurrentMaskName()}投喂小鸡🥣[180g]#剩余饲料${foodStock}g")
 
                     val timeSendBackValue = timeSendBack?.value ?: 0
                     var timeSendBackAnimal = 0
@@ -5383,7 +5645,7 @@ modelFields.addField(
                             Log.printStackTrace(TAG, "创建蹲点赶鸡失败: ${e.message}", e)
                         }
                     }
-                    return true
+                    return FeedAnimalResult.SUCCESS
                 } else {
                     val classification = classifyFarmRpcFailure(jo)
                     val detail = formatFarmHighRiskFailure("feedAnimal", jo, classification)
@@ -5391,15 +5653,23 @@ modelFields.addField(
                         classification == TaskRpcFailureType.BUSINESS_LIMIT
                     ) {
                         Log.farm("投喂小鸡🥣[$detail]")
+                        recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.SKIPPED)
+                        return FeedAnimalResult.SKIPPED
                     } else {
-                        Log.farm("投喂小鸡失败: $detail")
+                        Log.error(TAG, "投喂小鸡失败: $detail")
+                        recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.FAILED)
+                        recordFarmFailure()
+                        return FeedAnimalResult.FAILED
                     }
                 }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "feedAnimal err:", t)
+            recordFarmItemOutcome("feedAnimal", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
-        return false
+        return FeedAnimalResult.FAILED
     }
 
     /**
@@ -5421,12 +5691,16 @@ modelFields.addField(
                     tempList.add(tool)
                 }
                 farmTools = tempList.toTypedArray()
+                recordFarmToolMetrics()
                 return tempList
             }
+            Log.error(TAG, "道具库存查询失败: $jo")
             onFailure?.invoke(farmResourceFailure("listFarmTool", jo))
+            if (onFailure == null) recordFarmFailure()
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (onFailure == null) recordFarmFailure()
             onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 rpc = "listFarmTool", message = t.message.orEmpty(), raw = t.toString()))
             Log.printStackTrace(TAG, "listFarmTool err:", t)
@@ -5447,7 +5721,12 @@ modelFields.addField(
             val attempted = mutableSetOf<String>()
             while (!ApplicationHookConstants.isOffline()) {
                 if (!AccountSessionCoordinator.isCurrentSession(owner, epoch)) throw CancellationException("公仔补签期间账号变化")
-                if (!ResChecker.checkRes(TAG, "查询可补签公仔失败:", candidates)) return
+                if (!ResChecker.checkRes(TAG, "查询可补签公仔失败:", candidates)) {
+                    Log.error(TAG, "查询可补签公仔失败: $candidates")
+                    recordFarmItemOutcome("useDollTool", TaskExecutionOutcome.FAILED)
+                    recordFarmFailure()
+                    return
+                }
                 if (candidates.getInt("dollToolNum") <= 0) return
                 val list = candidates.getJSONArray("antfarmAchievementsInfoV2")
                 val monthly = (0 until list.length()).map { list.getJSONObject(it) }.filter { item ->
@@ -5508,6 +5787,7 @@ modelFields.addField(
                         TaskBlacklist.addToBlacklist(farmTaskBlacklistModule, "doll:$dollId", "数字公仔补签")
                     }
                 }
+                recordFarmItemOutcome("useDollTool", TaskExecutionOutcome.FAILED)
                 TaskExecutionReport.current()?.recordException()
             }
             Log.printStackTrace(TAG, "数字公仔补签失败", t)
@@ -5597,7 +5877,13 @@ modelFields.addField(
         USER_LIMIT
     }
 
-    private enum class FarmToolUseResult {
+    internal enum class FarmToolUseResult {
+        SUCCESS,
+        SKIPPED,
+        FAILED
+    }
+
+    internal enum class FeedAnimalResult {
         SUCCESS,
         SKIPPED,
         FAILED
@@ -5716,13 +6002,13 @@ modelFields.addField(
             6：00起床，再获取startEatTime则为6：00
             因此剩余饲料量应该使用countdown来进行计算，这是准确的。
          */
-        for (animal in animals!!) {
-            totalFoodHaveEatten += animal.foodHaveStolen!!
-            totalFoodHaveEatten += animal.foodHaveEatten!!
-            totalConsumeSpeed += animal.consumeSpeed!!
+        for (animal in animals.orEmpty()) {
+            totalFoodHaveEatten += animal.foodHaveStolen ?: 0.0
+            totalFoodHaveEatten += animal.foodHaveEatten ?: 0.0
+            totalConsumeSpeed += animal.consumeSpeed ?: 0.0
         }
-        // 自己的小鸡每小时消耗的饲料g数
-        val  foodConsumePerHour = ownerAnimal.consumeSpeed!! * 60 * 60
+        // 自己的小鸡每小时消耗的饲料g数；字段缺失时无法计算，留给下一轮。
+        val foodConsumePerHour = (ownerAnimal.consumeSpeed ?: 0.0) * 60 * 60
         Log.farm("加速卡内部计算⏩[totalConsumeSpeed=$totalConsumeSpeed, totalFoodHaveEatten=$totalFoodHaveEatten, limit=$foodInTroughLimitCurrent]"
         )
         if (totalConsumeSpeed <= 0) return false
@@ -5806,7 +6092,7 @@ modelFields.addField(
                         // 以服务端饥饿状态为准，尚在进食时沿用原有倒计时调度。
                         if (syncAnimalStatus(ownerFarmId) == null || ApplicationHookConstants.isOffline()) break
                     if (AnimalFeedStatus.HUNGRY.name == ownerAnimal.animalFeedStatus) {
-                        if (feedAnimal?.value == true && feedAnimal(ownerFarmId)) {
+                        if (feedAnimal?.value == true && feedAnimal(ownerFarmId) == FeedAnimalResult.SUCCESS) {
                             syncAnimalStatus(ownerFarmId)
                             remainingFood = (countdown?.toDouble() ?: 0.0) * totalConsumeSpeed
                             Log.farm("加速卡后投喂小鸡成功！")
@@ -5896,7 +6182,7 @@ modelFields.addField(
         return useFarmToolDetailed(targetFarmId, toolType) == FarmToolUseResult.SUCCESS
     }
 
-    private fun useFarmToolDetailed(targetFarmId: String?, toolType: ToolType, onFailure: ((TaskFlowActionResult) -> Unit)? = null): FarmToolUseResult {
+    internal fun useFarmToolDetailed(targetFarmId: String?, toolType: ToolType, onFailure: ((TaskFlowActionResult) -> Unit)? = null): FarmToolUseResult {
         try {
             if (ApplicationHookConstants.isOffline()) return FarmToolUseResult.SKIPPED
             if (invalidToolTypesThisRound.contains(toolType)) {
@@ -5963,6 +6249,7 @@ modelFields.addField(
                     FarmToolUseResult.SUCCESS
                 } else {
                     onFailure?.invoke(farmResourceFailure("useFarmTool", jo))
+                    if (onFailure == null) recordFarmFailure()
                     FarmToolUseResult.FAILED
                 }
             }
@@ -6010,11 +6297,15 @@ modelFields.addField(
                 } else {
                     Log.error(TAG, "使用道具失败 type=$toolType code=$resultCode msg=$memo raw=$s")
                 }
+                if (onFailure == null && resultCode !in farmToolBusinessLimitCodes) {
+                    recordFarmFailure()
+                }
                 return FarmToolUseResult.FAILED
             }
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            if (onFailure == null) recordFarmFailure()
             onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 rpc = "useFarmTool", message = t.message.orEmpty(), raw = t.toString()))
             Log.printStackTrace(TAG, "useFarmTool err:",t)
@@ -6141,6 +6432,7 @@ modelFields.addField(
                                 if (ResChecker.checkRes(TAG, feedFriendAnimaljo)) {
                                     foodStock = feedFriendAnimaljo.getInt("foodStock")
                                     lastInsufficientFriendFeedStock = null
+                                    MetricStore.add(MetricStore.Keys.ANT_FARM_FEED_FRIEND_TODAY, 1)
                                     Log.farm("帮喂好友🥣[" + user + "]的小鸡[180g]#剩余" + foodStock + "g")
                                     Status.feedFriendToday(userId)
                                 } else {
@@ -6153,6 +6445,7 @@ modelFields.addField(
                                         TAG,
                                         "😞喂[$user]的鸡失败$feedFriendAnimaljo"
                                     )
+                                    recordFarmItemOutcome("feedFriendAnimalList", TaskExecutionOutcome.FAILED)
                                     continue
                                 }
                             }
@@ -6166,7 +6459,10 @@ modelFields.addField(
              Log.farm("feedFriend 协程被取消")
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "feedFriendAnimal err:", t)
+            recordFarmItemOutcome("feedFriendAnimalList", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         } finally {
             flushInvalidFriendSelections(pendingInvalidUserIds, "帮好友喂鸡")
         }
@@ -6230,7 +6526,8 @@ modelFields.addField(
                         jo = jo.getJSONObject("farmVO").getJSONObject("subFarmVO")
                         val friendFarmId = jo.getString("farmId")
                         val jaAnimals = jo.getJSONArray("animals")
-                        var notified = notifyFriend?.value == true
+                        // 这里表示“该好友是否已经通知过”；每只鸡都应有机会尝试。
+                        var notified = false
                         for (j in 0..<jaAnimals.length()) {
                             jo = jaAnimals.getJSONObject(j)
                             val animalId = jo.getString("animalId")
@@ -6243,14 +6540,17 @@ modelFields.addField(
                             }
                         }
                     } else {
-                        Log.farm(memo)
-                        Log.farm(friendFarmJo.toString())
+                        Log.error(TAG, "通知好友失败：进入好友庄园失败: $memo")
+                        Log.error(TAG, friendFarmJo.toString())
                     }
                 }
             }
             Log.farm("饲料剩余[" + foodStock + "g]")
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "notifyFriend err:",t)
+            recordFarmItemOutcome("notifyFriend", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -6267,16 +6567,21 @@ modelFields.addField(
             ) {
                 val jo = JSONObject(AntFarmRpcCall.notifyFriend(animalId, friendFarmId))
                 if (ResChecker.checkRes(TAG, jo)) {
-                    val rewardCount = jo.getDouble("rewardCount")
-                    if (jo.getBoolean("refreshFoodStock")) foodStock =
-                        jo.getDouble("finalFoodStock").toInt()
+                    val rewardCount = jo.optDouble("rewardCount", 0.0)
+                    if (jo.optBoolean("refreshFoodStock")) foodStock =
+                        jo.optDouble("finalFoodStock", foodStock.toDouble()).toInt()
                     else add2FoodStock(rewardCount.toInt())
                     Log.farm("通知好友📧[" + user + "]被偷吃#奖励" + rewardCount + "g")
                     return true
+                } else {
+                    Log.error(TAG, "通知好友失败[${user}] animalId=$animalId: $jo")
+                    recordFarmItemOutcome("notifyFriend", TaskExecutionOutcome.FAILED)
                 }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "notifyFriend err:", t)
+            recordFarmItemOutcome("notifyFriend", TaskExecutionOutcome.FAILED)
         }
         return false
     }
@@ -6366,22 +6671,27 @@ modelFields.addField(
             val farmProduce = subFarmVO.getJSONObject("farmProduce") //产物 -🥚
             benevolenceScore = farmProduce.getDouble("benevolenceScore") //慈善评分
 
+            // rewardList 必须随服务端快照无条件更新：为空时清掉上一轮，否则会重复打赏同一批好友。
             if (subFarmVO.has("rewardList")) {
                 val jaRewardList = subFarmVO.getJSONArray("rewardList")
-                if (jaRewardList.length() > 0) {
-                    val tempList = mutableListOf<RewardFriend>()
-                    for (i in 0..<jaRewardList.length()) {
-                        val joRewardList = jaRewardList.getJSONObject(i)
-                        val reward = RewardFriend()
-                        reward.consistencyKey = joRewardList.getString("consistencyKey")
-                        reward.friendId = joRewardList.getString("friendId")
-                        reward.time = joRewardList.getString("time")
-                        tempList.add(reward)
-                    }
-                    rewardList = tempList.toTypedArray()
+                val tempList = mutableListOf<RewardFriend>()
+                for (i in 0..<jaRewardList.length()) {
+                    val joRewardList = jaRewardList.getJSONObject(i)
+                    val reward = RewardFriend()
+                    reward.consistencyKey = joRewardList.getString("consistencyKey")
+                    reward.friendId = joRewardList.getString("friendId")
+                    reward.time = joRewardList.getString("time")
+                    tempList.add(reward)
                 }
+                rewardList = tempList.toTypedArray().takeIf { it.isNotEmpty() }
+            } else {
+                rewardList = null
             }
 
+            // 每轮先按“无篱笆”复位：buffInfoVO 存在但描述的是加速等其它 buff 时，
+            // 不能沿用上一轮的真值，否则篱笆卡会被永久跳过。
+            hasFence = false
+            fenceCountDown = 0
             if (jo.has("buffInfoVO")) {
                 val buffInfo = jo.getJSONObject("buffInfoVO")
                 val buffType = buffInfo.optString("buffType")
@@ -6392,9 +6702,6 @@ modelFields.addField(
                         Log.farm("🛡️ 篱笆生效中，剩余时间: ${fenceCountDown / 3600}小时${(fenceCountDown % 3600) / 60}分")
                     }
                 }
-            } else {
-                hasFence = false
-                fenceCountDown = 0
             }
 
             val jaAnimals = subFarmVO.getJSONArray("animals") //小鸡们
@@ -6412,6 +6719,7 @@ modelFields.addField(
             animals = animalList.toTypedArray()
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "parseSyncAnimalStatusResponse err:",t)
+            if (t !is CancellationException && t !is InterruptedException) recordFarmFailure() else throw t
         }
     }
 
@@ -6644,7 +6952,17 @@ modelFields.addField(
             if (failure != null || count <= 0) break
         }
         if (progressed && failure == null && !ApplicationHookConstants.isOffline()) syncAnimalStatus(ownerFarmId, report)
-        failure?.let { Log.error(TAG, "厨房停止: $it") }
+        failure?.let {
+            Log.error(TAG, "厨房停止: $it")
+            if (it.failureType !in setOf(
+                    TaskRpcFailureType.BUSINESS_LIMIT,
+                    TaskRpcFailureType.TERMINAL_DONE,
+                )
+            ) {
+                recordFarmItemOutcome("kitchen", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+            }
+        }
         return FarmResourceResult(harvestBenevolenceScore.toInt().coerceAtLeast(0), progressed, failure)
     }
 
@@ -7195,8 +7513,9 @@ modelFields.addField(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-                rpc = "useFarmFood", message = t.message.orEmpty(), raw = t.toString()))
+            val failure = TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                rpc = "useFarmFood", message = t.message.orEmpty(), raw = t.toString())
+            if (onFailure != null) onFailure(failure) else recordFarmFailure()
             Log.printStackTrace(TAG, "useSpecialFood 批量模式 err:", t)
         }
         if (usedCount > 0) Log.farm("${usageLabel}今日已累计使用${Status.getIntFlagToday(usageCountFlag) ?: 0}个")
@@ -7458,16 +7777,26 @@ modelFields.addField(
             if (staleStock) {
                 Log.farm("美食库存疑似已变化，放弃当前库存计划，避免重复请求")
             }
-            onFailure?.invoke(farmResourceFailure("useFarmFood", joRes))
+            val failure = farmResourceFailure("useFarmFood", joRes)
+            if (onFailure != null) {
+                onFailure(failure)
+            } else if (failure.failureType !in setOf(
+                    TaskRpcFailureType.BUSINESS_LIMIT,
+                    TaskRpcFailureType.TERMINAL_DONE,
+                )
+            ) {
+                recordFarmFailure()
+            }
             return SpecialFoodBatchResult(success = false)
         }
 
         val foodEffect = joRes.optJSONObject("foodEffect")
         val deltaProduce = foodEffect?.optDouble("deltaProduce", 0.0) ?: 0.0
         val targetProduce = foodEffect?.optDouble("targetProduce", Double.NaN) ?: Double.NaN
-        if (remainingTarget != null && deltaProduce <= SPECIAL_FOOD_PRODUCE_EPS)
-            onFailure?.invoke(TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-                rpc = "useFarmFood", message = "补蛋收益未确认", raw = res))
+        if (remainingTarget != null && deltaProduce <= SPECIAL_FOOD_PRODUCE_EPS) {
+            // 服务端已受理用菜，但该阶段没有可加速的收益：属于业务限制，不判失败。
+            Log.farm("美食使用[$usedNames]#已受理但未产生可确认的补蛋收益")
+        }
         if (!targetProduce.isNaN()) {
             benevolenceScore = targetProduce
         }
@@ -7748,11 +8077,12 @@ modelFields.addField(
                 if (userId.isBlank() || userId == currentUid || count <= 0) continue
                 // 限制最大访问次数
                 val visitCount = min(count, 3)
-                // 如果今天还可以访问
-                if (Status.canVisitFriendToday(userId, visitCount)) {
-                    val remaining = visitFriend(userId, visitCount, pendingInvalidUserIds)
-                    if (remaining > 0) {
-                        Status.visitFriendToday(userId, remaining)
+                val alreadyVisited = Status.getVisitFriendCountToday(userId)
+                val remainingToVisit = (visitCount - alreadyVisited).coerceAtLeast(0)
+                if (remainingToVisit > 0) {
+                    val visited = visitFriend(userId, remainingToVisit, pendingInvalidUserIds)
+                    if (visited > 0) {
+                        Status.visitFriendToday(userId, (alreadyVisited + visited).coerceAtMost(visitCount))
                     }
                 }
             }
@@ -7761,7 +8091,10 @@ modelFields.addField(
              Log.farm("visit 协程被取消")
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "visit err:",t)
+            recordFarmItemOutcome("visitFriendList", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         } finally {
             flushInvalidFriendSelections(pendingInvalidUserIds, "送麦子")
         }
@@ -7814,17 +8147,18 @@ modelFields.addField(
         try {
             var jo = enterFriendFarmIfAvailable(userId, "送麦子", pendingInvalidUserIds)
             if (jo != null) {
-                val farmVO = jo.getJSONObject("farmVO")
-                foodStock = farmVO.getInt("foodStock")
-                val subFarmVO = farmVO.getJSONObject("subFarmVO")
-                if (subFarmVO.optBoolean("visitedToday", true)) return 3
+                // 这里是好友庄园，farmVO.foodStock 是对方食槽存量，不能写进本账号的全局库存。
+                val subFarmVO = jo.getJSONObject("farmVO").getJSONObject("subFarmVO")
+                if (subFarmVO.optBoolean("visitedToday", false)) return 3
                 val farmId = subFarmVO.getString("farmId")
                 for (i in 0..<count) {
                     if (foodStock < 10) break
                     jo = JSONObject(AntFarmRpcCall.visitFriend(farmId))
                     if (ResChecker.checkRes(TAG, jo)) {
-                        foodStock = jo.getInt("foodStock")
-                        Log.farm("赠送麦子🌾[" + UserMap.getMaskName(userId) + "]#" + jo.getInt("giveFoodNum") + "g")
+                        foodStock = jo.optInt("foodStock", foodStock)
+                        MetricStore.put(MetricStore.Keys.ANT_FARM_FEED_STOCK, foodStock.toLong())
+                        MetricStore.add(MetricStore.Keys.ANT_FARM_VISIT_TODAY, 1)
+                        Log.farm("赠送麦子🌾[" + UserMap.getMaskName(userId) + "]#" + jo.optInt("giveFoodNum", 0) + "g")
                         visitedTimes++
                         if (jo.optBoolean("isReachLimit")) {
                             Log.farm("今日给[" + UserMap.getMaskName(userId) + "]送麦子已达上限"
@@ -7832,6 +8166,11 @@ modelFields.addField(
                             visitedTimes = 3
                             break
                         }
+                    } else {
+                        Log.error(TAG, "赠送麦子失败 user=$userId: $jo")
+                        recordFarmItemOutcome("visitFriendList", TaskExecutionOutcome.FAILED)
+                        recordFarmFailure()
+                        break
                     }
                 }
             }
@@ -7840,7 +8179,10 @@ modelFields.addField(
              Log.farm("visitFriend 协程被取消")
             throw e
         } catch (t: Throwable) {
+            if (t is InterruptedException) throw t
             Log.printStackTrace(TAG, "visitFriend err:",t)
+            recordFarmItemOutcome("visitFriendList", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
         return visitedTimes
     }
@@ -7874,8 +8216,10 @@ modelFields.addField(
     }
 
     private fun shouldAcceptGift(subFarmVO: JSONObject): Boolean {
-        if (subFarmVO.has("giftRecord")) {
-            return true
+        // 只有 giftRecord 确实带内容才算可领取；空对象/空数组会触发每天多次无效领取。
+        when (val giftRecord = subFarmVO.opt("giftRecord")) {
+            is JSONObject -> if (giftRecord.length() > 0) return true
+            is JSONArray -> if (giftRecord.length() > 0) return true
         }
         val giveFoodInfo = subFarmVO.optJSONObject("giveFoodInfo")
         if (giveFoodInfo == null) {
@@ -7896,11 +8240,25 @@ modelFields.addField(
         try {
             val jo = JSONObject(AntFarmRpcCall.acceptGift())
             if (ResChecker.checkRes(TAG, jo)) {
-                val receiveFoodNum = jo.getInt("receiveFoodNum")
+                val receiveFoodNum = jo.optInt("receiveFoodNum", 0)
                 Log.farm("收取麦子🌾[" + receiveFoodNum + "g]")
+            } else {
+                val classification = classifyFarmRpcFailure(jo)
+                Log.error(TAG, "收取麦子失败: $jo")
+                recordFarmItemOutcome("acceptGift", TaskExecutionOutcome.FAILED)
+                if (classification !in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    recordFarmFailure()
+                }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "acceptGift err:",t)
+            recordFarmItemOutcome("acceptGift", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -7910,54 +8268,73 @@ modelFields.addField(
      * @param queryDayStr 日期，格式：yyyy-MM-dd
      */
     private fun diaryTietze(@Suppress("SameParameterValue") queryDayStr: String?) {
-        val diaryDateStr: String?
+        if (Status.hasFlagToday(StatusFlags.FLAG_FARM_DIARY_TIETIE_DONE)) {
+            Log.farm("小鸡日记贴贴今日已完成")
+            return
+        }
         try {
             var jo = JSONObject(AntFarmRpcCall.queryChickenDiary(queryDayStr))
-            if (ResChecker.checkRes(TAG, jo)) {
-                val data = jo.getJSONObject("data")
-                val chickenDiary = data.getJSONObject("chickenDiary")
-                diaryDateStr = chickenDiary.getString("diaryDateStr")
-                if (data.has("hasTietie")) {
-                    if (!data.optBoolean("hasTietie", true)) {
-                        jo = JSONObject(AntFarmRpcCall.diaryTietie(diaryDateStr, "NEW"))
-                        if (ResChecker.checkRes(TAG, jo)) {
-                            val prizeType = jo.getString("prizeType")
-                            val prizeNum = jo.optInt("prizeNum", 0)
-                            Log.farm("[$diaryDateStr]贴贴小鸡💞[$prizeType*$prizeNum]")
-                        } else {
-                            Log.farm("贴贴小鸡失败:")
-                            Log.farm("[${jo.getString("memo")}]: $jo")
-                        }
-                        if (!chickenDiary.has("statisticsList")) return
-                        val statisticsList = chickenDiary.getJSONArray("statisticsList")
-                        if (statisticsList.length() > 0) {
-                            for (i in 0..<statisticsList.length()) {
-                                val tietieStatus = statisticsList.getJSONObject(i)
-                                val tietieRoleId = tietieStatus.getString("tietieRoleId")
-                                jo = JSONObject(
-                                    AntFarmRpcCall.diaryTietie(
-                                        diaryDateStr,
-                                        tietieRoleId
-                                    )
-                                )
-                                if (ResChecker.checkRes(TAG, jo)) {
-                                    val prizeType = jo.getString("prizeType")
-                                    val prizeNum = jo.optInt("prizeNum", 0)
-                                    Log.farm("[$diaryDateStr]贴贴小鸡💞[$prizeType*$prizeNum]")
-                                } else {
-                                    Log.farm("贴贴小鸡失败:")
-                                    Log.farm("[${jo.getString("memo")}]: $jo")
-                                }
-                            }
-                        }
-                    }
+            if (!ResChecker.checkRes(TAG, jo)) {
+                Log.error(TAG, "贴贴小鸡-获取小鸡日记详情失败: $jo")
+                recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            val data = jo.getJSONObject("data")
+            val chickenDiary = data.getJSONObject("chickenDiary")
+            val diaryDateStr = chickenDiary.getString("diaryDateStr")
+            if (!data.has("hasTietie")) {
+                Log.farm("小鸡日记未返回 hasTietie，暂不确认今日贴贴状态")
+                recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.SKIPPED)
+                return
+            }
+            if (data.optBoolean("hasTietie", false)) {
+                Status.setFlagToday(StatusFlags.FLAG_FARM_DIARY_TIETIE_DONE)
+                recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.SUCCESS)
+                return
+            }
+            var allConfirmed = true
+            fun submitTietie(roleId: String, label: String) {
+                jo = JSONObject(AntFarmRpcCall.diaryTietie(diaryDateStr, roleId))
+                if (ResChecker.checkRes(TAG, jo)) {
+                    val prizeType = jo.optString("prizeType")
+                    val prizeNum = jo.optInt("prizeNum", 0)
+                    Log.farm("[$diaryDateStr]贴贴小鸡💞[$prizeType*$prizeNum]")
+                    return
                 }
+                // 今日已贴过/次数已达等业务终态不是失败，不能把整项判红。
+                if (classifyFarmRpcFailure(jo) in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    Log.farm("[$diaryDateStr]贴贴小鸡[$label]已是终态或达到今日上限")
+                } else {
+                    allConfirmed = false
+                    Log.error(TAG, "贴贴小鸡失败[$label]: $jo")
+                }
+            }
+            submitTietie("NEW", "NEW")
+            val statisticsList = chickenDiary.optJSONArray("statisticsList")
+            if (statisticsList != null) {
+                for (i in 0..<statisticsList.length()) {
+                    val tietieStatus = statisticsList.getJSONObject(i)
+                    val tietieRoleId = tietieStatus.getString("tietieRoleId")
+                    submitTietie(tietieRoleId, "role=$tietieRoleId")
+                }
+            }
+            if (allConfirmed) {
+                Status.setFlagToday(StatusFlags.FLAG_FARM_DIARY_TIETIE_DONE)
+                recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.SUCCESS)
             } else {
-                Log.farm("贴贴小鸡-获取小鸡日记详情 err:")
-                Log.farm("[${jo.getString("resultDesc")}]: $jo")
+                recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "queryChickenDiary err:",t)
+            recordFarmItemOutcome("diaryTietze", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -7976,17 +8353,22 @@ modelFields.addField(
                 // 点赞小鸡日记
                 if (!chickenDiary.optBoolean("collectStatus", true)) {
                     val diaryId = chickenDiary.getString("diaryId")
-                    jo = JSONObject(AntFarmRpcCall.collectChickenDiary(diaryId))
-                    if (jo.optBoolean("success", true)) {
+                    val collectRes = JSONObject(AntFarmRpcCall.collectChickenDiary(diaryId))
+                    if (ResChecker.checkRes(TAG, collectRes) || collectRes.optBoolean("success", false)) {
                         Log.farm("[$diaryDateStr]点赞小鸡日记💞成功")
+                    } else {
+                        Log.error(TAG, "[$diaryDateStr]点赞小鸡日记失败: $collectRes")
+                        recordFarmFailure()
                     }
                 }
             } else {
-                Log.farm("日记点赞-获取小鸡日记详情 err:")
-                Log.farm("[${jo.getString("resultDesc")}]: $jo")
+                Log.error(TAG, "日记点赞-获取小鸡日记详情失败: $jo")
+                recordFarmFailure()
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "queryChickenDiary err:",t)
+            recordFarmFailure()
         }
         return diaryDateStr
     }
@@ -8075,6 +8457,7 @@ modelFields.addField(
             throw e
         } catch (e: Exception) {
             Log.printStackTrace(TAG, "doChickenDiary err:",e)
+            if (e !is InterruptedException) recordFarmFailure() else throw e
         }
     }
 
@@ -8082,47 +8465,78 @@ modelFields.addField(
         try {
             val response = AntFarmRpcCall.visitAnimal()
             if (response.isNullOrEmpty()) {
-                Log.farm("visitAnimal: 收到空响应")
+                Log.error(TAG, "visitAnimal: 收到空响应")
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
                 return
             }
             var jo = JSONObject(response)
-            if (ResChecker.checkRes(TAG, jo)) {
-                if (!jo.has("talkConfigs")) return
-                val talkConfigs = jo.getJSONArray("talkConfigs")
-                val talkNodes = jo.getJSONArray("talkNodes")
-                val data = talkConfigs.getJSONObject(0)
-                val farmId = data.getString("farmId")
+            if (!ResChecker.checkRes(TAG, jo)) {
+                Log.error(TAG, "visitAnimal 查询失败: $jo")
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            val talkConfigs = jo.optJSONArray("talkConfigs")
+            if (talkConfigs == null || talkConfigs.length() == 0) {
+                Log.farm("visitAnimal: 当前没有可处理的到访小鸡")
+                return
+            }
+            val talkNodes = jo.optJSONArray("talkNodes") ?: return
+            val data = talkConfigs.optJSONObject(0) ?: return
+            val farmId = data.optString("farmId")
+            if (farmId.isBlank()) return
 
-                val response2 = AntFarmRpcCall.feedFriendAnimalVisit(farmId)
-                if (response2.isNullOrEmpty()) {
-                    Log.farm("feedFriendAnimalVisit: 收到空响应")
-                    return
+            val response2 = AntFarmRpcCall.feedFriendAnimalVisit(farmId)
+            if (response2.isNullOrEmpty()) {
+                Log.error(TAG, "feedFriendAnimalVisit: 收到空响应")
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            jo = JSONObject(response2)
+            if (!ResChecker.checkRes(TAG, jo)) {
+                Log.error(TAG, "到访小鸡喂食失败: $jo")
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            var allPrizesConfirmed = true
+            for (i in 0..<talkNodes.length()) {
+                val node = talkNodes.optJSONObject(i) ?: continue
+                if ("FEED" != node.optString("type")) continue
+                val consistencyKey = node.optString("consistencyKey")
+                val response3 = AntFarmRpcCall.visitAnimalSendPrize(consistencyKey)
+                if (response3.isNullOrEmpty()) {
+                    allPrizesConfirmed = false
+                    continue
                 }
-                jo = JSONObject(response2)
-                if (ResChecker.checkRes(TAG, jo)) {
-                    for (i in 0..<talkNodes.length()) {
-                        jo = talkNodes.getJSONObject(i)
-                        if ("FEED" != jo.getString("type")) continue
-                        val consistencyKey = jo.getString("consistencyKey")
-
-                        val response3 = AntFarmRpcCall.visitAnimalSendPrize(consistencyKey)
-                        if (response3.isNullOrEmpty()) continue // 静默跳过，继续处理下一个
-                        jo = JSONObject(response3)
-                        if (ResChecker.checkRes(TAG, jo)) {
-                            val prizeName = jo.getString("prizeName")
-                            Log.farm("小鸡到访💞[$prizeName]")
-                        } else {
-                            Log.farm("[${jo.getString("memo")}]: $jo")
-                        }
-                    }
+                val prizeJo = JSONObject(response3)
+                if (ResChecker.checkRes(TAG, prizeJo)) {
+                    val prizeName = prizeJo.optString("prizeName")
+                    Log.farm("小鸡到访💞[$prizeName]")
+                } else if (classifyFarmRpcFailure(prizeJo) in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    Log.farm("到访小鸡送礼已是终态/达到上限: $prizeJo")
                 } else {
-                    Log.farm("[${jo.getString("memo")}]: $jo")
+                    allPrizesConfirmed = false
+                    Log.error(TAG, "到访小鸡送礼失败: $prizeJo")
                 }
+            }
+            if (!allPrizesConfirmed) {
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
             } else {
-                Log.farm("[${jo.getString("resultDesc")}]: $jo")
+                recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.SUCCESS)
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "visitAnimal err:",t)
+            recordFarmItemOutcome("visitAnimal", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -8298,19 +8712,18 @@ modelFields.addField(
             syncFailure?.let { Log.error(TAG, "雇佣后状态查询失败:$it") }
         }
 
-        if (!ApplicationHookConstants.isOffline() && !Thread.currentThread().isInterrupted &&
-            AccountSessionCoordinator.isCurrentSession(identity.userId, identity.sessionEpoch)
-        ) {
-            AccountSessionCoordinator.withCurrentSession(identity) {
-                TaskBlacklist.addToBlacklist(farmTaskBlacklistModule, key, "雇佣小鸡")
-            }
-            TaskExecutionReport.current()?.recordException()
+        // 服务端已受理但入场状态还没回查到（BEHIRING）属正常中间态：
+        // 保留下一轮确认，不拉黑好友、也不要把整轮判成失败。
+        if (submitted.success) {
+            return TaskFlowActionResult.defer(
+                DeferredReason.STATE_CONFIRMATION,
+                message = "雇佣已受理，等待入场确认",
+                rpc = "hireAnimal",
+                raw = submitted.raw,
+                detail = detail,
+            )
         }
-        return if (submitted.success) TaskFlowActionResult.failure(
-            TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-            message = "雇佣后本轮未确认入场", rpc = "hireAnimal", raw = submitted.raw, detail = detail,
-            stopCurrentRound = true,
-        ) else submitted
+        return submitted
     }
 
     private data class NpcAnimalSnapshot(
@@ -8771,32 +9184,51 @@ modelFields.addField(
         override fun logError(message: String) = Log.error(TAG, message)
     }
     // 小鸡换装
+    private fun equippedOrnamentSignature(ornaments: JSONArray?): String? {
+        if (ornaments == null || ornaments.length() == 0) return null
+        var coatId = ""
+        var capId = ""
+        for (i in 0 until ornaments.length()) {
+            val item = ornaments.optJSONObject(i) ?: continue
+            val subType = item.optString("subType").lowercase(Locale.ROOT)
+            val id = item.optString("id").ifBlank { item.optString("ornamentId") }
+            when (subType) {
+                "coat" -> coatId = id
+                "cap" -> capId = id
+            }
+        }
+        return if (coatId.isNotBlank() && capId.isNotBlank()) "$coatId,$capId" else null
+    }
+
     private fun listOrnaments() {
+        if (ApplicationHookConstants.isOffline() || Status.hasFlagToday(StatusFlags.FLAG_FARM_ORNAMENT_DRESSED)) {
+            return
+        }
         try {
-            val s = AntFarmRpcCall.queryLoveCabin(UserMap.currentUid)
-            val jsonObject = JSONObject(s)
-            if (ResChecker.checkRes(TAG, jsonObject)) {
-                val ownAnimal = jsonObject.getJSONObject("ownAnimal")
-                val currentOrnaments = ownAnimal.optJSONArray("ornaments")
-                if (currentOrnaments != null && currentOrnaments.length() > 0) {
-                    Log.farm("庄园小鸡💞[当前已穿戴装扮]")
-                    Status.setOrnamentToday()
-                    return
-                }
-                if (!Status.canOrnamentToday()) {
-                    Log.farm("庄园小鸡💞[今日换装标记已存在但当前未穿戴，重新选择装扮]")
-                }
-                val animalId = ownAnimal.getString("animalId")
-                val farmId = ownAnimal.getString("farmId")
-                val listResult = AntFarmRpcCall.listOrnaments()
-                val jolistOrnaments = JSONObject(listResult)
-                if (!ResChecker.checkRes(TAG, jolistOrnaments)) {
-                    Log.error(TAG, "庄园小鸡装扮列表查询失败: $jolistOrnaments")
-                    return
-                }
-                val achievementOrnaments = jolistOrnaments.optJSONArray("achievementOrnaments") ?: return
-                val random = Random()
-                val possibleOrnaments = mutableListOf<Pair<String, String>>()
+            val jsonObject = JSONObject(AntFarmRpcCall.queryLoveCabin(UserMap.currentUid))
+            if (!ResChecker.checkRes(TAG, jsonObject)) {
+                Log.error(TAG, "庄园小鸡当前状态查询失败: $jsonObject")
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            val ownAnimal = jsonObject.getJSONObject("ownAnimal")
+            val currentOrnaments = ownAnimal.optJSONArray("ornaments")
+            if (currentOrnaments != null && currentOrnaments.length() > 0) {
+                Log.farm("庄园小鸡💞[当前已穿戴装扮，重新随机选择一套]")
+            }
+            val animalId = ownAnimal.getString("animalId")
+            val farmId = ownAnimal.getString("farmId")
+            val jolistOrnaments = JSONObject(AntFarmRpcCall.listOrnaments())
+            if (!ResChecker.checkRes(TAG, jolistOrnaments)) {
+                Log.error(TAG, "庄园小鸡装扮列表查询失败: $jolistOrnaments")
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            val possibleOrnaments = mutableListOf<Pair<String, String>>()
+            val achievementOrnaments = jolistOrnaments.optJSONArray("achievementOrnaments")
+            if (achievementOrnaments != null) {
                 for (i in 0..<achievementOrnaments.length()) {
                     val ornament = achievementOrnaments.getJSONObject(i)
                     if (!ornament.optBoolean("acquired", false)) {
@@ -8807,7 +9239,7 @@ modelFields.addField(
                     var capId = ""
                     for (setIndex in 0 until sets.length()) {
                         val set = sets.optJSONObject(setIndex) ?: continue
-                        when (set.optString("subType")) {
+                        when (set.optString("subType").lowercase(Locale.ROOT)) {
                             "coat" -> coatId = set.optString("id")
                             "cap" -> capId = set.optString("id")
                         }
@@ -8816,29 +9248,42 @@ modelFields.addField(
                         possibleOrnaments.add("$coatId,$capId" to ornament.optString("name"))
                     }
                 }
-                if (possibleOrnaments.isNotEmpty()) {
-                    val selectedOrnament = possibleOrnaments[random.nextInt(possibleOrnaments.size)]
-                    val ornamentsToSave = selectedOrnament.first
-                    val saveResult = AntFarmRpcCall.saveOrnaments(animalId, farmId, ornamentsToSave)
-                    val saveResultJson = JSONObject(saveResult)
-                    if (saveResultJson.optBoolean("success")) {
-                        val refreshed = JSONObject(AntFarmRpcCall.queryLoveCabin(UserMap.currentUid))
-                        val refreshedOrnaments = refreshed.optJSONObject("ownAnimal")?.optJSONArray("ornaments")
-                        if (ResChecker.checkRes(TAG, refreshed) && refreshedOrnaments != null && refreshedOrnaments.length() > 0) {
-                            Log.farm("庄园小鸡💞[换装:${selectedOrnament.second}]")
-                            Status.setOrnamentToday()
-                        } else {
-                            Log.error(TAG, "庄园小鸡换装ACK成功但穿戴状态未确认: $refreshed")
-                        }
-                    } else {
-                        Log.farm("保存时装失败，错误码： $saveResultJson")
-                    }
-                } else {
-                    Log.farm("庄园小鸡💞[暂无已拥有的完整帽子/外套套装]")
-                }
+            }
+            if (possibleOrnaments.isEmpty()) {
+                Log.farm("庄园小鸡💞[暂无已拥有的完整帽子/外套套装]")
+                Status.setFlagToday(StatusFlags.FLAG_FARM_ORNAMENT_DRESSED)
+                Status.setOrnamentToday()
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.SUCCESS)
+                return
+            }
+            val currentSignature = equippedOrnamentSignature(currentOrnaments)
+            val candidates = possibleOrnaments.filter { it.first != currentSignature }.ifEmpty { possibleOrnaments }
+            val selectedOrnament = candidates[Random().nextInt(candidates.size)]
+            val saveResultJson = JSONObject(AntFarmRpcCall.saveOrnaments(animalId, farmId, selectedOrnament.first))
+            if (!saveResultJson.optBoolean("success")) {
+                Log.error(TAG, "保存时装失败: $saveResultJson")
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+                return
+            }
+            val refreshed = JSONObject(AntFarmRpcCall.queryLoveCabin(UserMap.currentUid))
+            val refreshedOrnaments = refreshed.optJSONObject("ownAnimal")?.optJSONArray("ornaments")
+            val refreshedSignature = equippedOrnamentSignature(refreshedOrnaments)
+            if (ResChecker.checkRes(TAG, refreshed) && refreshedSignature == selectedOrnament.first) {
+                Log.farm("庄园小鸡💞[换装:${selectedOrnament.second}]")
+                Status.setFlagToday(StatusFlags.FLAG_FARM_ORNAMENT_DRESSED)
+                Status.setOrnamentToday()
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.SUCCESS)
+            } else {
+                Log.error(TAG, "庄园小鸡换装ACK成功但穿戴状态未确认: $refreshed")
+                recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "listOrnaments err: " + t.message,t)
+            recordFarmItemOutcome("listOrnaments", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -8902,9 +9347,22 @@ modelFields.addField(
                         userIdList.removeAt(randomIndex)
                     }
                 }
+            } else {
+                Log.error(TAG, "一起拿小鸡饲料查询未返回成功: $jo")
+                recordFarmItemOutcome("getFeed", TaskExecutionOutcome.FAILED)
+                if (classifyFarmRpcFailure(jo) !in setOf(
+                        TaskRpcFailureType.BUSINESS_LIMIT,
+                        TaskRpcFailureType.TERMINAL_DONE,
+                    )
+                ) {
+                    recordFarmFailure()
+                }
             }
-        } catch (e: JSONException) {
-            Log.printStackTrace(TAG, "letsGetChickenFeedTogether err:",e)
+        } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            Log.printStackTrace(TAG, "letsGetChickenFeedTogether err:",t)
+            recordFarmItemOutcome("getFeed", TaskExecutionOutcome.FAILED)
+            recordFarmFailure()
         }
     }
 
@@ -9203,6 +9661,11 @@ modelFields.addField(
         }
     }
 
+    override fun destroy() {
+        if (instance === this) instance = null
+        super.destroy()
+    }
+
     companion object {
         internal val TAG: String = AntFarm::class.java.getSimpleName()
         private val objectMapper = ObjectMapper()
@@ -9236,88 +9699,119 @@ modelFields.addField(
     /**
      * 手动触发遣返小鸡
      */
-    fun manualSendBackAnimal() {
-        try {
+    fun manualSendBackAnimal(): Boolean {
+        return try {
             Log.farm("🚀 开始执行手动遣返小鸡任务...")
             // 必须先进入农场获取最新 animal 数据
             if (enterFarm() != null) {
-                sendBackAnimal()
-                Log.farm("✅ 手动遣返指令执行完毕")
+                val success = sendBackAnimal()
+                if (success) {
+                    Log.farm("✅ 手动遣返指令执行完毕")
+                } else {
+                    Log.farm("❌ 手动遣返未成功")
+                }
+                success
             } else {
                 Log.farm("❌ 进入农场失败，无法执行遣返")
+                false
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.printStackTrace(TAG, "manualSendBackAnimal 异常:", t)
+            false
         }
     }
     /**
      * 手动执行庄园游戏改分逻辑（供 ManualTask 调用）
      */
-    suspend fun manualFarmGameLogic() {
-        try {
+    suspend fun manualFarmGameLogic(): Boolean {
+        return try {
             Log.farm("开始执行手动游戏改分任务...")
-            if (enterFarm() != null) {
-                // 同步最新状态后执行原有逻辑
-                syncAnimalStatus(ownerFarmId)
-                FarmGame.playAllFarmGames(allowSnackExchange = snackExchangeTiming?.value == 0)
-                Log.farm("手动游戏改分任务处理完毕")
+            if (enterFarm() == null) {
+                Log.farm("❌ 进入农场失败，无法执行游戏改分")
+                return false
             }
+            // 同步最新状态后执行原有逻辑
+            syncAnimalStatus(ownerFarmId)
+            FarmGame.playAllFarmGames(allowSnackExchange = snackExchangeTiming?.value == 0)
+            val completed = Status.hasFlagToday(StatusFlags.FLAG_FARM_GAME_FINISHED)
+            if (completed) {
+                Log.farm("手动游戏改分任务处理完毕")
+            } else {
+                Log.farm("⚠️ 手动游戏改分未全部确认")
+            }
+            completed
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.printStackTrace(TAG, "manualFarmGameLogic err:", t)
+            false
         }
     }
     /**
      * 手动执行庄园抽抽乐逻辑（供 ManualTask 调用）
      */
-    fun manualChouChouLeLogic() {
-        try {
+    fun manualChouChouLeLogic(): Boolean {
+        return try {
             Log.farm("🚀 开始执行手动抽抽乐任务...")
-            if (enterFarm() != null) {
-                ChouChouLe().chouchoule()
-                Log.farm("✅ 手动抽抽乐任务处理完毕")
+            if (enterFarm() == null) {
+                Log.farm("❌ 进入农场失败，无法执行抽抽乐")
+                return false
             }
+            val completed = ChouChouLe().chouchoule()
+            if (completed) {
+                Log.farm("✅ 手动抽抽乐任务处理完毕")
+            } else {
+                Log.farm("⚠️ 手动抽抽乐未全部完成")
+            }
+            completed
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.printStackTrace(TAG, "manualChouChouLeLogic 异常:", t)
+            false
         }
     }
 
-    fun manualUseSpecialFood(count: Int) {
-        try {
+    fun manualUseSpecialFood(count: Int): Boolean {
+        return try {
             if (count <= 0) {
                 Log.farm("⚠️ 手动使用特殊美食已拦截：必须指定大于0的使用次数")
-                return
+                return false
             }
 
             Log.farm("🚀 开始执行手动使用特殊美食任务，目标数量: $count")
             val jo = enterFarm()
-            if (jo != null) {
-                val cuisineList = jo.optJSONArray("cuisineList")
-                if (cuisineList == null) {
-                    Log.farm("❌ 手动使用特殊美食失败：cuisineList 为空")
-                    return
-                }
-                AntFarmRpcCall.queryLoveCabin(UserMap.currentUid)
-                syncAnimalStatus(ownerFarmId)
-
-                if (AnimalFeedStatus.SLEEPY.name == ownerAnimal.animalFeedStatus) {
-                    Log.farm("❌ 小鸡正在睡觉，无法使用美食")
-                } else {
-                    val usedCount = useSpecialFood(
-                        cuisineList = cuisineList,
-                        maxUsage = count,
-                        guardScene = "手动使用特殊美食"
-                    )
-                    if (usedCount > 0) {
-                        Log.farm("✅ 手动使用特殊美食任务处理完毕，实际使用${usedCount}个")
-                    } else {
-                        Log.farm("⚠️ 手动使用特殊美食未消耗库存")
-                    }
-                }
-            } else {
+            if (jo == null) {
                 Log.farm("❌ 进入庄园失败，无法执行任务")
+                return false
+            }
+            val cuisineList = jo.optJSONArray("cuisineList")
+            if (cuisineList == null) {
+                Log.farm("❌ 手动使用特殊美食失败：cuisineList 为空")
+                return false
+            }
+            AntFarmRpcCall.queryLoveCabin(UserMap.currentUid)
+            syncAnimalStatus(ownerFarmId)
+
+            if (AnimalFeedStatus.SLEEPY.name == ownerAnimal.animalFeedStatus) {
+                Log.farm("❌ 小鸡正在睡觉，无法使用美食")
+                return false
+            }
+            val usedCount = useSpecialFood(
+                cuisineList = cuisineList,
+                maxUsage = count,
+                guardScene = "手动使用特殊美食"
+            )
+            if (usedCount > 0) {
+                Log.farm("✅ 手动使用特殊美食任务处理完毕，实际使用${usedCount}个")
+                true
+            } else {
+                Log.farm("⚠️ 手动使用特殊美食未消耗库存")
+                false
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.printStackTrace(TAG, "manualUseSpecialFood 异常:", t)
+            false
         }
     }
 
@@ -9326,66 +9820,77 @@ modelFields.addField(
      * @param toolType 道具类型（ToolType 枚举名，如 BIG_EATER_TOOL、NEWEGGTOOL、FENCETOOL 等）
      * @param toolCount 使用数量（仅 NEWEGGTOOL 有效）
      */
-    fun manualUseFarmTool(toolType: String, toolCount: Int) {
-        try {
-            if (enterFarm() != null) {
-                syncAnimalStatus(ownerFarmId)
-                Log.farm("开始执行手动使用道具: $toolType, 计划数量: $toolCount")
-                val farmTools = listFarmTool()
-                if (farmTools == null || farmTools.isEmpty()) {
-                    Log.farm("❌ 获取道具列表失败或道具库为空")
-                    return
-                }
+    fun manualUseFarmTool(toolType: String, toolCount: Int): Boolean {
+        return try {
+            if (toolType.isBlank()) {
+                Log.farm("❌ 手动使用道具已拦截：未指定道具类型")
+                return false
+            }
+            if (enterFarm() == null) {
+                Log.farm("❌ 进入农场失败，无法执行道具任务")
+                return false
+            }
+            syncAnimalStatus(ownerFarmId)
+            Log.farm("开始执行手动使用道具: $toolType, 计划数量: $toolCount")
+            val farmTools = listFarmTool()
+            if (farmTools == null || farmTools.isEmpty()) {
+                Log.farm("❌ 获取道具列表失败或道具库为空")
+                return false
+            }
 
-                val tool = farmTools.find { it.toolType?.name == toolType }
-                if (tool == null) {
-                    Log.farm("❌ 道具库中没有道具: $toolType")
-                    return
-                }
-                if (toolType == "FENCETOOL" && hasFence) {
-                    Log.farm("❌ 手动执行拦截：篱笆卡效果正在生效中")
-                    return
-                }
+            val tool = farmTools.find { it.toolType?.name == toolType }
+            if (tool == null) {
+                Log.farm("❌ 道具库中没有道具: $toolType")
+                return false
+            }
+            if (toolType == "FENCETOOL" && hasFence) {
+                Log.farm("❌ 手动执行拦截：篱笆卡效果正在生效中")
+                return false
+            }
 
-                Log.farm("当前道具 [${tool.toolType?.nickName()}] 余量: ${tool.toolCount}")
+            Log.farm("当前道具 [${tool.toolType?.nickName()}] 余量: ${tool.toolCount}")
 
-                val actualCount = if (toolType == "NEWEGGTOOL") {
-                    if (tool.toolCount < toolCount) {
-                        Log.farm("⚠️ 道具余量不足，将用完剩余的 ${tool.toolCount} 个")
-                        tool.toolCount
-                    } else {
-                        toolCount
-                    }
+            val actualCount = if (toolType == "NEWEGGTOOL") {
+                if (tool.toolCount < toolCount) {
+                    Log.farm("⚠️ 道具余量不足，将用完剩余的 ${tool.toolCount} 个")
+                    tool.toolCount
                 } else {
-                    1 // 其他道具默认使用1次
+                    toolCount
                 }
+            } else {
+                1 // 其他道具默认使用1次
+            }
 
-                if (actualCount <= 0) {
-                    Log.farm("❌ 可用数量为0，终止操作")
-                    return
+            if (actualCount <= 0) {
+                Log.farm("❌ 可用数量为0，终止操作")
+                return false
+            }
+
+            var successCount = 0
+            for (index in 0 until actualCount) {
+                if (Thread.currentThread().isInterrupted) break
+
+                val res = AntFarmRpcCall.useFarmTool(ownerFarmId, tool.toolId, tool.toolType?.name)
+                val jo = JSONObject(res)
+                if (ResChecker.checkRes(TAG, jo)) {
+                    successCount++
+                    Log.farm("手动使用道具 [${tool.toolType?.nickName()}] 成功 (${index + 1}/$actualCount)")
+                } else {
+                    val msg = jo.optString("memo", "未知错误")
+                    Log.farm("❌ 使用道具失败: $msg")
+                    break
                 }
-
-                for (index in 0 until actualCount) {
-                    if (Thread.currentThread().isInterrupted) break
-
-                    val res = AntFarmRpcCall.useFarmTool(ownerFarmId, tool.toolId, tool.toolType?.name)
-                    val jo = JSONObject(res)
-                    if (ResChecker.checkRes(TAG, jo)) {
-                        Log.farm("手动使用道具 [${tool.toolType?.nickName()}] 成功 (${index + 1}/$actualCount)")
-                    } else {
-                        val msg = jo.optString("memo", "未知错误")
-                        Log.farm("❌ 使用道具失败: $msg")
-                        break
-                    }
-                    // 使用多个时稍微延迟，避免过快
-                    if (actualCount > 1 && index < actualCount - 1) {
-                        CoroutineUtils.sleepCompat(RandomUtil.nextLong(850, 1001))
-                    }
+                // 使用多个时稍微延迟，避免过快
+                if (actualCount > 1 && index < actualCount - 1) {
+                    CoroutineUtils.sleepCompat(RandomUtil.nextLong(850, 1001))
                 }
             }
+            successCount > 0
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.farm("❌ manualUseFarmTool 出错: ${t.message}")
             Log.printStackTrace(t)
+            false
         }
     }
 }

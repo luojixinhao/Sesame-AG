@@ -28,21 +28,25 @@ internal suspend fun AntOrchard.runOrchardRewardWorkflow(
 
     extraInfoGet("entry")
 
-    doOrchardGameCenterTasks()
+    val gameCenterOutcome = doOrchardGameCenterTasks()
 
     if (receiveOrchardTaskAward.value == true) {
         syncTaobaoLimitBalloon()
-        doOrchardDailyTask(userId, dailyState)
-        doOrchardHomeGameTasks()
+        val dailyOutcome = doOrchardDailyTask(userId, dailyState)
+        val homeOutcome = doOrchardHomeGameTasks()
         receiveLeyuanDailyTaskAwards()
         // [LOCAL FEATURE] 营地接管每天只处理一次，完成当天不再查询子活动。
         if (!DailyActionGuard.handledToday(StatusFlags.FLAG_ANTORCHARD_CAMP_TAKEOVER_DONE)) {
             runCampTakeover(dailyState)
         }
+        recordOrchardItemOutcome(
+            "receiveOrchardTaskAward",
+            combineOrchardOutcomes(gameCenterOutcome, dailyOutcome, homeOutcome),
+        )
     }
 
     if (orchardChouChouLe.value == true) {
-        runOrchardChouChouLe(userId)
+        recordOrchardItemOutcome("orchardChouChouLe", runOrchardChouChouLe(userId))
     }
 
     receiveMoneyTreeReward()

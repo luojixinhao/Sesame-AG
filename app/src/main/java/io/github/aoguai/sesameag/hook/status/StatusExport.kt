@@ -136,6 +136,9 @@ object StatusExport {
     private var lastExportedName: String? = null
 
     @Volatile
+    private var staleInstanceExportRemoved = false
+
+    @Volatile
     private var recordLogTailCache: List<String> = emptyList()
 
     private val recordLogTailAt = AtomicLong(0L)
@@ -307,10 +310,7 @@ object StatusExport {
                 val session = runCatching { AccountSessionCoordinator.currentSession() }.getOrNull()
                 val activeUserId = session?.userId
                 val snapshot = buildSnapshot(reason, session)
-                val json =
-                    ServerCommon.jsonMapper
-                        .writerWithDefaultPrettyPrinter()
-                        .writeValueAsString(snapshot)
+                val json = ServerCommon.jsonMapper.writeValueAsString(snapshot)
                 // 指纹剔除每次都变的字段，只反映真正的状态变化。
                 val fingerprint = snapshotFingerprint(snapshot)
                 val fileName = exportFileName(activeUserId)
@@ -330,15 +330,17 @@ object StatusExport {
                     removeLegacyExports(context)
                     // 主用户写入恢复后，清掉之前回退期间产生的 " (N)" 冲突副本。
                     removeConflictCopies(context, fileName)
+                    if (activeUserId != null) removeOwnStaleInstanceExport(fileName)
                 } else {
                     // [LOCAL FEATURE] 模块覆盖安装/进程重建后 binder 会断开且不会自动重连，
                     // 之后每次心跳都只能走 MediaStore 回退并产生重复文件；这里后台发起重连，
                     // 成功后的下一次心跳回到主用户写入。
                     scheduleStorageReconnect(context)
-                    writeToDownloads(context, fileName, json)
+                    val writtenName = writeToDownloads(context, fileName, json)
                     lastWrittenFingerprint = fingerprint
                     lastWrittenAt = now
-                    if (activeUserId != null) removeStaleExports(context, fileName)
+                    removeConflictCopies(context, fileName, keepName = writtenName)
+                    if (activeUserId != null) removeStaleExports(context, writtenName)
                 }
                 if (exportLogged.compareAndSet(false, true)) {
                     Log.record(TAG, "运行状态已导出: $PRIMARY_EXPORT_DIR/$fileName")
@@ -896,6 +898,18 @@ object StatusExport {
         if (cleaned) lastExportedName = keepName
     }
 
+    /** 登录后清掉本实例之前未登录时按 instanceId 写出的旧文件名，避免电脑端留下空壳卡片。 */
+    private fun removeOwnStaleInstanceExport(fileName: String) {
+        if (staleInstanceExportRemoved) return
+        val instanceFileName = "$EXPORT_FILE_PREFIX${instanceId()}.json"
+        if (instanceFileName == fileName) return
+        val deleted =
+            runCatching {
+                CommandUtil.deleteStatusExport("$PRIMARY_EXPORT_DIR/$instanceFileName")
+            }.getOrDefault(false)
+        if (deleted) staleInstanceExportRemoved = true
+    }
+
     private fun deviceName(): String {
         cachedDeviceName?.let { return it }
         val custom =
@@ -963,6 +977,7 @@ object StatusExport {
     private fun removeConflictCopies(
         context: Context,
         fileName: String,
+        keepName: String? = null,
     ) {
         val base = fileName.removeSuffix(".json")
         val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/"
@@ -980,6 +995,7 @@ object StatusExport {
                 )
                 ?.use { cursor ->
                     while (cursor.moveToNext()) {
+                        if (keepName != null && cursor.getString(1) == keepName) continue
                         val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
                         runCatching { resolver.delete(uri, null, null) }
                     }
@@ -991,7 +1007,7 @@ object StatusExport {
         context: Context,
         fileName: String,
         json: String,
-    ) {
+    ): String {
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_DIR/"
@@ -1037,7 +1053,28 @@ object StatusExport {
                 )
             }
         }
+        return queryDisplayName(resolver, collection, targetUri) ?: fileName
     }
+
+    private fun queryDisplayName(
+        resolver: ContentResolver,
+        collection: Uri,
+        uri: Uri,
+    ): String? =
+        runCatching {
+            val id = ContentUris.parseId(uri)
+            resolver
+                .query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                    "${MediaStore.MediaColumns._ID}=?",
+                    arrayOf(id.toString()),
+                    null,
+                )
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+        }.getOrNull()
 
     private fun findExistingDocument(
         resolver: ContentResolver,
@@ -1055,12 +1092,32 @@ object StatusExport {
         )?.let { return it }
 
         // 部分 ROM 会改写 RELATIVE_PATH，退化为只按文件名匹配。
-        return queryDocument(
+        queryDocument(
             resolver,
             collection,
             projection,
             "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
             arrayOf(fileName),
+        )?.let { return it }
+
+        // Root 直接写出的主文件不在 MediaStore 里时，复用旧回退产生的冲突副本，避免每轮新建一个。
+        val base = fileName.removeSuffix(".json")
+        val conflictLike = "$base (%).json"
+        val newestFirst = "${MediaStore.MediaColumns._ID} DESC"
+        return queryDocument(
+            resolver,
+            collection,
+            projection,
+            "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+            arrayOf(relativePath, conflictLike),
+            newestFirst,
+        ) ?: queryDocument(
+            resolver,
+            collection,
+            projection,
+            "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+            arrayOf(conflictLike),
+            newestFirst,
         )
     }
 
@@ -1070,9 +1127,10 @@ object StatusExport {
         projection: Array<String>,
         selection: String,
         selectionArgs: Array<String>,
+        sortOrder: String? = null,
     ): Uri? =
         runCatching {
-            resolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
+            resolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     ContentUris.withAppendedId(collection, cursor.getLong(0))
                 } else {

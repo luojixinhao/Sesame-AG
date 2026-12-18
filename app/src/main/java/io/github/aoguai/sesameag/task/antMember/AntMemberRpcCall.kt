@@ -126,7 +126,9 @@ object AntMemberRpcCall {
         pageSize: Int,
     ): String {
         val args1 = """[{"page":$page,"pageSize":$pageSize}]"""
-        return RequestManager.requestString("alipay.antmember.biz.rpc.member.h5.queryPointCert", args1)
+        val response = RequestManager.requestString("alipay.antmember.biz.rpc.member.h5.queryPointCert", args1)
+        recordMemberPointBalance(response)
+        return response
     }
 
     @JvmStatic
@@ -161,10 +163,12 @@ object AntMemberRpcCall {
                 put("pageSize", pageSize)
                 put("sourcePassMap", buildMemberSourcePassMap())
             }
-        return RequestManager.requestString(
+        val response = RequestManager.requestString(
             "com.alipay.alipaymember.biz.rpc.pointcert.h5.queryPointCertV2",
             JSONArray().put(args).toString(),
         )
+        recordMemberPointBalance(response)
+        return response
     }
 
     @JvmStatic
@@ -1437,13 +1441,17 @@ object AntMemberRpcCall {
     fun queryMemberInfo(): String {
         val data = """[{"needExpirePoint":true,"needGrade":true,"needPoint":true,"queryScene":"POINT_EXCHANGE_SCENE","source":"POINT_EXCHANGE_SCENE","sourcePassMap":{"innerSource":"","source":"","unid":""}}]"""
         val response = RequestManager.requestString("com.alipay.alipaymember.biz.rpc.member.h5.queryMemberInfo", data)
+        recordMemberPointBalance(response)
+        return response
+    }
+
+    private fun recordMemberPointBalance(response: String) {
         runCatching {
-            val balance =
-                when (val value = JSONObject(response).opt("pointBalance")) {
-                    is Number -> value.toLong()
-                    is String -> value.trim().toLongOrNull()
-                    else -> null
-                }
+            val root = JSONObject(response)
+            val balance = pointValue(root.opt("pointBalance"))
+                ?: pointValue(root.optJSONObject("result")?.opt("pointBalance"))
+                ?: pointValue(root.optJSONObject("data")?.opt("pointBalance"))
+            if (balance == null || balance < 0L) return@runCatching
             RuntimeMetrics.updateMemberPoint(balance)
             MetricStore.observeDailyDelta(
                 balanceKey = MetricStore.Keys.MEMBER_POINT,
@@ -1452,7 +1460,6 @@ object AntMemberRpcCall {
                 value = balance,
             )
         }
-        return response
     }
 
     /**

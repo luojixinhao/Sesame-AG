@@ -23,14 +23,13 @@ object WhackMole {
     private const val TAG = "WhackMole"
     private const val SOURCE = "senlinguangchangdadishu"
 
-    @Volatile
-    private var isRunning = false
+    private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     suspend fun startSuspend(): Boolean = withContext(Dispatchers.IO) {
         val report = TaskExecutionReport.current()
         report?.ensureCurrent()
         val state = TaskFlowExecutionState()
-        if (isRunning) {
+        if (!isRunning.compareAndSet(false, true)) {
             Log.forest("⏭️ 打地鼠游戏正在运行中，跳过重复启动")
             report?.recordFlow(state, "蚂蚁森林", TAG, TaskFlowRunResult(
                 completed = false, progressed = false, stopped = false, rounds = 0,
@@ -38,7 +37,6 @@ object WhackMole {
             ))
             return@withContext false
         }
-        isRunning = true
 
         try {
             val executed = runWhackMole()
@@ -59,7 +57,7 @@ object WhackMole {
             Log.printStackTrace(TAG, "打地鼠异常: ", e)
             return@withContext false
         } finally {
-            isRunning = false
+            isRunning.set(false)
             Log.forest("🎮 打地鼠运行状态已重置")
         }
     }

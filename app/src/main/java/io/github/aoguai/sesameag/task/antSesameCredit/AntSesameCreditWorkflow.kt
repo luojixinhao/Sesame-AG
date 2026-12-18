@@ -74,7 +74,8 @@ internal suspend fun AntSesameCredit.prepareSesameWorkflows(
         if (hasFlagToday(StatusFlags.FLAG_SESAME_ZML_CHECKIN_DONE)) {
             Log.sesame("⏭️ 今天已处理过芝麻粒福利签到，跳过执行")
         } else {
-            inItem("collectSesame") { doSesameZmlCheckIn() }
+            val checkInField = if (collectSesame?.value == true) "collectSesame" else "sesameTask"
+            inItem(checkInField) { doSesameZmlCheckIn() }
         }
 
         if (sesameTask?.value == true) {
@@ -95,6 +96,7 @@ internal suspend fun AntSesameCredit.prepareSesameWorkflows(
                     handleNewTaskCenterTasks()
                     handleSmallGoals()
                     handleCreditPassages()
+                    markSesameTaskDoneIfReady()
                 }
                 Log.sesame("芝麻信用任务已执行，稍后统一领取涨分进度球")
             }
@@ -185,7 +187,8 @@ internal suspend fun AntSesameCredit.finishSesameWorkflows(plan: AntSesameCredit
             Log.sesame("⏭️ 当前处于离线模式，跳过统一领取涨分进度球")
         } else {
             Log.sesame("🎯 芝麻信用流程执行完成，开始统一领取涨分进度球")
-            inItem("sesameTask") { AntSesameCredit.queryAndCollect() }
+            val progressField = if (sesameTask?.value == true) "sesameTask" else "collectSesame"
+            inItem(progressField) { AntSesameCredit.queryAndCollect() }
         }
     }
 }

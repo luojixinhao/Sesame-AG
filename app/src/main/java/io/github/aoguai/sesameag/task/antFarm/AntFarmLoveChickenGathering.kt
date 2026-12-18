@@ -1,7 +1,9 @@
 package io.github.aoguai.sesameag.task.antFarm
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.task.antFarm.AntFarm.Companion.TAG
@@ -867,6 +869,10 @@ internal suspend fun AntFarm.runLoveChickenGatheringWorkflow(initialResponse: JS
                 !state.isBlocked("queryAllMemberRankInfo")) {
                 try {
                     rank = queryLoveChickenFullRank(snapshot)
+                    rank?.let {
+                        MetricStore.put(MetricStore.Keys.ANT_FARM_LOVE_CHICKEN_VALUE, it.self.donationNum.toLong())
+                        MetricStore.put(MetricStore.Keys.ANT_FARM_LOVE_CHICKEN_RANK, it.self.rankOrder.toLong())
+                    }
                 } catch (e: LoveChickenRpcException) {
                     state.recordFailure("queryAllMemberRankInfo", e.result)
                 }
@@ -910,6 +916,11 @@ internal suspend fun AntFarm.runLoveChickenGatheringWorkflow(initialResponse: JS
             }
             if (!AccountSessionCoordinator.isCurrentSession(owner, epoch)) throw CancellationException("账号会话已变化")
             Status.updateDailyDonationTotal(owner, donation.actualAmount, incremental = true)
+            MetricStore.add(MetricStore.Keys.ANT_FARM_LOVE_CHICKEN_DONATED_TODAY, donation.actualAmount.toLong())
+            MetricStore.put(
+                MetricStore.Keys.ANT_FARM_DONATION_TODAY,
+                Status.getDailyDonationTotal(owner).toLong(),
+            )
             progressed = true
             var refreshFailure: TaskFlowActionResult? = null
             syncAnimalStatus(ownerFarmId) { refreshFailure = it }
@@ -921,13 +932,24 @@ internal suspend fun AntFarm.runLoveChickenGatheringWorkflow(initialResponse: JS
         cancelled = true
         throw e
     } catch (e: LoveChickenRpcException) {
+        val terminal = e.result.failureType in setOf(
+            TaskRpcFailureType.BUSINESS_LIMIT,
+            TaskRpcFailureType.NON_RETRYABLE_INVALID,
+            TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
+            TaskRpcFailureType.TERMINAL_DONE,
+        )
         if (execution != null) execution.recordFailure(e.result.rpc, e.result)
-        else if (e.result.failureType in setOf(TaskRpcFailureType.BUSINESS_LIMIT, TaskRpcFailureType.NON_RETRYABLE_INVALID,
-                TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE, TaskRpcFailureType.TERMINAL_DONE)) schedule = false
+        else if (terminal) schedule = false
         else retryAt = System.currentTimeMillis() + LOVE_CHICKEN_RETRY_MS
+        recordFarmItemOutcome(
+            "loveChickenGathering",
+            if (terminal) TaskExecutionOutcome.SKIPPED else TaskExecutionOutcome.FAILED,
+        )
     } catch (t: Throwable) {
+        if (t is InterruptedException) throw t
         retryAt = System.currentTimeMillis() + LOVE_CHICKEN_RETRY_MS
         Log.printStackTrace(TAG, "爱心鸡结号执行状态未确认，保留查询", t)
+        recordFarmItemOutcome("loveChickenGathering", TaskExecutionOutcome.FAILED)
     } finally {
         if (!cancelled && currentCoroutineContext().isActive &&
             AccountSessionCoordinator.isCurrentSession(owner, epoch) && !ApplicationHookConstants.isOffline()) {

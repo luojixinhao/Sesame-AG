@@ -3,12 +3,15 @@ package io.github.aoguai.sesameag.task.antStall
 import io.github.aoguai.sesameag.task.antFarm.AntFarmRpcCall
 
 import android.util.Base64
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.entity.friend.FriendCapabilityState
 import io.github.aoguai.sesameag.entity.friend.FriendRelation
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.ApplicationHook
+import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.keepalive.PersistentLaunchPolicy
 import io.github.aoguai.sesameag.hook.keepalive.PersistentSchedule
 import io.github.aoguai.sesameag.hook.keepalive.PersistentScheduleDefaults
@@ -27,6 +30,7 @@ import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.util.DailyActionGuard
 import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.TaskStatus
 import io.github.aoguai.sesameag.task.antOrchard.UrlUtil
 import io.github.aoguai.sesameag.task.common.DeferredReason
@@ -144,6 +148,7 @@ class AntStall : ModelTask() {
     private val loggedTaskMessages = LinkedHashSet<String>()
     private val reservedInviteShopUserIds = ConcurrentHashMap.newKeySet<String>()
     private val stallWorkflowQueue = SerialTaskQueue()
+    private var currentRunOutcomes: MutableMap<String, TaskExecutionOutcome>? = null
 
     override fun getName(): String = "新村"
 
@@ -205,8 +210,8 @@ class AntStall : ModelTask() {
         UnifiedScheduler.cancelPersistentByDedupeKey(ApplicationHook.appContext, persistentStallDedupeKey(childId))
     }
 
-    internal fun resumeTasksAfterGoldenBeanProgress() {
-        if (!isEnable() || stallAutoTask.value != true) return
+    internal fun resumeTasksAfterGoldenBeanProgress(): Boolean {
+        if (!isEnable() || stallAutoTask.value != true) return true
         val schedule = registerPersistentChildTask(
             childId = "GOLDEN_BEAN_SIGN",
             group = "TASK",
@@ -214,7 +219,9 @@ class AntStall : ModelTask() {
         )
         if (schedule == null) {
             Log.error(TAG, "金豆业务完成后登记新村任务续接失败，保留下轮回查")
+            return false
         }
+        return true
     }
 
     internal fun triggerPersistentChildTask(
@@ -514,6 +521,9 @@ class AntStall : ModelTask() {
 
     override fun runJava() {
         val taskFlowExecutionState = TaskFlowExecutionState()
+        currentRunOutcomes = LinkedHashMap()
+        var fatalFailure = false
+        var notRegistered = false
         try {
             val tc = TimeCounter(TAG)
             Log.stall("执行开始-${getName()}")
@@ -523,18 +533,23 @@ class AntStall : ModelTask() {
 
             if (!ResChecker.checkRes(TAG, homeJson)) {
                 Log.stall("home err: $homeResponse")
+                fatalFailure = true
+                recordStallFailure()
                 return
             }
 
             // 检查是否已注册
-            if (!homeJson.getBoolean("hasRegister") || homeJson.getBoolean("hasQuit")) {
+            if (!homeJson.optBoolean("hasRegister", false) || homeJson.optBoolean("hasQuit", false)) {
                 Log.stall("蚂蚁新村⛪请先开启蚂蚁新村")
+                notRegistered = true
                 return
             }
 
+            recordStallCoinFromResponse(homeJson)
+
             // 收取应收金币
-            val astReceivableCoinVO = homeJson.getJSONObject("astReceivableCoinVO")
-            if (astReceivableCoinVO.optBoolean("hasCoin")) {
+            val astReceivableCoinVO = homeJson.optJSONObject("astReceivableCoinVO")
+            if (astReceivableCoinVO?.optBoolean("hasCoin") == true) {
                 settleReceivable()
                 tc.countDebug("收金币")
             }
@@ -545,33 +560,34 @@ class AntStall : ModelTask() {
 
             // 丢肥料
             if (stallThrowManure.value == true) {
-                throwManure()
+                reportStallItemOutcome(STALL_ITEM_THROW_MANURE, throwManure())
                 tc.countDebug("丢肥料")
             }
 
-            val seatsMap = homeJson.getJSONObject("seatsMap")
+            val seatsMap = homeJson.optJSONObject("seatsMap")
+            if (seatsMap == null) {
+                Log.error(TAG, "home missing seatsMap: $homeResponse")
+                fatalFailure = true
+                recordStallFailure()
+                return
+            }
 
             // 收取金币
             settle(seatsMap)
             tc.countDebug("收取金币")
 
-            // 请走操作
+            // 请走操作（内部同时处理空闲摊位邀请）
             sendBack(seatsMap)
             tc.countDebug("请走")
 
             // 收摊
             if (stallAutoClose.value == true) {
-                closeShop()
+                reportStallItemOutcome(STALL_ITEM_AUTO_CLOSE, closeShop())
                 tc.countDebug("收摊")
             }
 
-            // 摆摊
-            if (stallAutoOpen.value == true) {
-                openShop()
-                tc.countDebug("摆摊")
-            }
-
-            // 自动任务
+            // 自动任务需在摆摊前处理：否则 autoOpen 先把空闲小摊全部摆出，
+            // 每日「去好友家摆摊」任务会因没有 FREE 小摊而持续失败。
             if (stallAutoTask.value == true) {
                 loggedTaskMessages.clear()
                 val taskHandledToday = Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
@@ -581,36 +597,69 @@ class AntStall : ModelTask() {
                         executionState = taskFlowExecutionState,
                     )
                     tc.countDebug("自动任务")
+                } else {
+                    reportStallItemOutcome(STALL_ITEM_AUTO_TASK, TaskExecutionOutcome.SUCCESS)
                 }
+            }
+
+            // 摆摊
+            if (stallAutoOpen.value == true) {
+                reportStallItemOutcome(STALL_ITEM_AUTO_OPEN, openShop())
+                tc.countDebug("摆摊")
             }
 
             // 新村助力
             if (stallAssistFriend.value == true) {
-                assistFriend()
+                reportStallItemOutcome(STALL_ITEM_ASSIST, assistFriend())
                 tc.countDebug("新村助力")
             }
 
             // 自动捐赠
-            if (stallDonate.value == true && Status.canStallDonateToday()) {
-                donate()
+            if (stallDonate.value == true) {
+                val outcome =
+                    if (isStallDonateDoneToday()) {
+                        if (!Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_DONATE_DONE)) {
+                            Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_DONATE_DONE)
+                        }
+                        TaskExecutionOutcome.SUCCESS
+                    } else {
+                        donate()
+                    }
+                reportStallItemOutcome(STALL_ITEM_DONATE, outcome)
                 tc.countDebug("自动捐赠")
             }
 
             // 进入下一村
             if (roadmap.value == true) {
-                roadmap()
+                val outcome =
+                    if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
+                        TaskExecutionOutcome.SUCCESS
+                    } else {
+                        roadmap()
+                    }
+                reportStallItemOutcome(STALL_ITEM_ROADMAP, outcome)
                 tc.countDebug("自动进入下一村")
             }
 
             // 贴罚单
             if (stallAutoTicket.value == true) {
-                pasteTicket()
+                reportStallItemOutcome(STALL_ITEM_AUTO_TICKET, pasteTicket())
                 tc.countDebug("贴罚单")
             }
         } catch (t: Throwable) {
             if (t is InterruptedException || t is CancellationException) throw t
+            fatalFailure = true
+            recordStallFailure()
             Log.printStackTrace(TAG, "home err:", t)
         } finally {
+            val fallback =
+                if (notRegistered || fatalFailure) {
+                    TaskExecutionOutcome.SKIPPED
+                } else {
+                    TaskExecutionOutcome.SUCCESS
+                }
+            finishStallItemOutcomes(fallback)
+            currentRunOutcomes = null
             Log.stall("执行结束-${getName()}")
         }
     }
@@ -624,65 +673,70 @@ class AntStall : ModelTask() {
         shopId: String,
         shopUserId: String,
         sentUserId: MutableSet<String>,
-    ): TaskExecutionOutcome {
-        try {
-            var response = AntStallRpcCall.shopSendBackPre(billNo, seatId, shopId, shopUserId)
-            var json = JSONObject(response)
-            if (json.optString("resultCode") != "B_FREE_SEAT") {
-                if (!ResChecker.checkRes(TAG, json)) {
-                    Log.error(TAG, "sendBackPre err: $response")
-                    return TaskExecutionOutcome.FAILED
-                }
-                val income = json.getJSONObject("astPreviewShopSettleVO").getJSONObject("income")
-                val amount = income.getDouble("amount").toInt()
-                response = AntStallRpcCall.shopSendBack(seatId)
-                json = JSONObject(response)
-                if (json.optString("resultCode") != "B_FREE_SEAT" && ResChecker.checkRes(TAG, json)) {
-                    val amountText = if (amount > 0) "获得金币$amount" else ""
-                    Log.stall("蚂蚁新村⛪请走[${UserMap.getMaskName(shopUserId)}]的小摊$amountText")
-                    reservedInviteShopUserIds.remove(shopUserId)
-                    if (stallInviteShop.value == true) {
-                        inviteOpen(seatId, sentUserId)
+        onInvite: ((TaskExecutionOutcome) -> Unit)? = null,
+    ): TaskExecutionOutcome =
+        inItem(STALL_ITEM_ALLOW_REJECT) {
+            try {
+                var response = AntStallRpcCall.shopSendBackPre(billNo, seatId, shopId, shopUserId)
+                var json = JSONObject(response)
+                if (json.optString("resultCode") != "B_FREE_SEAT") {
+                    if (!ResChecker.checkRes(TAG, json)) {
+                        Log.error(TAG, "sendBackPre err: $response")
+                        return@inItem TaskExecutionOutcome.FAILED
                     }
-                    return TaskExecutionOutcome.SUCCESS
+                    val income = json.getJSONObject("astPreviewShopSettleVO").getJSONObject("income")
+                    val amount = income.getDouble("amount").toInt()
+                    response = AntStallRpcCall.shopSendBack(seatId)
+                    json = JSONObject(response)
+                    if (json.optString("resultCode") != "B_FREE_SEAT" && ResChecker.checkRes(TAG, json)) {
+                        val amountText = if (amount > 0) "获得金币$amount" else ""
+                        Log.stall("蚂蚁新村⛪请走[${UserMap.getMaskName(shopUserId)}]的小摊$amountText")
+                        if (amount > 0) MetricStore.add(MetricStore.Keys.STALL_COIN_TODAY, amount.toLong())
+                        reservedInviteShopUserIds.remove(shopUserId)
+                        if (stallInviteShop.value == true) {
+                            onInvite?.invoke(inviteOpen(seatId, sentUserId))
+                        }
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
                 }
+                if (json.optString("resultCode") == "B_FREE_SEAT") {
+                    Log.error(TAG, "sendBack 返回目标摊位已离场，回查当前状态: $response")
+                    val homeResponse = AntStallRpcCall.home()
+                    val home = JSONObject(homeResponse)
+                    if (!ResChecker.checkRes(TAG, home)) {
+                        Log.error(TAG, "sendBack 状态回查失败: $homeResponse")
+                        return@inItem TaskExecutionOutcome.FAILED
+                    }
+                    val seats = home.optJSONObject("seatsMap") ?: run {
+                        Log.error(TAG, "sendBack 状态回查缺少摊位信息: $homeResponse")
+                        return@inItem TaskExecutionOutcome.FAILED
+                    }
+                    val seat = findSeatById(seats, seatId)
+                    if (seat?.optString("status") == "FREE") {
+                        Log.stall("新村摊位[$seatId]已空闲，无需重复请走")
+                        reservedInviteShopUserIds.remove(shopUserId)
+                        sentUserId.clear()
+                        sentUserId.addAll(collectOccupiedStallUsers(seats))
+                        if (stallInviteShop.value == true) {
+                            onInvite?.invoke(inviteOpen(seatId, sentUserId))
+                        }
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+                    if (seat?.optString("status") == "BUSY" &&
+                        seat.optString("rentLastBill").isNotBlank() && seat.optString("rentLastBill") != billNo
+                    ) {
+                        Log.stall("新村摊位[$seatId]订单已变化，保留当前小摊")
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+                }
+                Log.error(TAG, "sendBack err: $response")
+                TaskExecutionOutcome.FAILED
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                Log.printStackTrace(TAG, "sendBack err:", t)
+                TaskExecutionOutcome.FAILED
             }
-            if (json.optString("resultCode") == "B_FREE_SEAT") {
-                Log.error(TAG, "sendBack 返回目标摊位已离场，回查当前状态: $response")
-                val homeResponse = AntStallRpcCall.home()
-                val home = JSONObject(homeResponse)
-                if (!ResChecker.checkRes(TAG, home)) {
-                    Log.error(TAG, "sendBack 状态回查失败: $homeResponse")
-                    return TaskExecutionOutcome.FAILED
-                }
-                val seats = home.optJSONObject("seatsMap") ?: run {
-                    Log.error(TAG, "sendBack 状态回查缺少摊位信息: $homeResponse")
-                    return TaskExecutionOutcome.FAILED
-                }
-                val seat = findSeatById(seats, seatId)
-                if (seat?.optString("status") == "FREE") {
-                    Log.stall("新村摊位[$seatId]已空闲，无需重复请走")
-                    reservedInviteShopUserIds.remove(shopUserId)
-                    sentUserId.clear()
-                    sentUserId.addAll(collectOccupiedStallUsers(seats))
-                    if (stallInviteShop.value == true) inviteOpen(seatId, sentUserId)
-                    return TaskExecutionOutcome.SUCCESS
-                }
-                if (seat?.optString("status") == "BUSY" &&
-                    seat.optString("rentLastBill").isNotBlank() && seat.optString("rentLastBill") != billNo
-                ) {
-                    Log.stall("新村摊位[$seatId]订单已变化，保留当前小摊")
-                    return TaskExecutionOutcome.SUCCESS
-                }
-            }
-            Log.error(TAG, "sendBack err: $response")
-            return TaskExecutionOutcome.FAILED
-        } catch (t: Throwable) {
-            if (t is InterruptedException || t is CancellationException) throw t
-            Log.printStackTrace(TAG, "sendBack err:", t)
-            return TaskExecutionOutcome.FAILED
         }
-    }
 
     /**
      * @brief 邀请开店
@@ -690,73 +744,87 @@ class AntStall : ModelTask() {
     private fun inviteOpen(
         seatId: String,
         sentUserId: MutableSet<String>,
-    ) {
-        try {
-            val response = AntStallRpcCall.rankInviteOpen()
-            val json = JSONObject(response)
+    ): TaskExecutionOutcome =
+        inItem(STALL_ITEM_INVITE_SHOP) {
+            try {
+                val response = AntStallRpcCall.rankInviteOpen()
+                val json = JSONObject(response)
 
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "inviteOpen err: $response")
-                return
-            }
-
-            val friendRankList = json.getJSONArray("friendRankList")
-            for (i in (0 until friendRankList.length()).shuffled()) {
-                val friend = friendRankList.getJSONObject(i)
-                val friendUserId = friend.getString("userId")
-
-                var isInviteShop = stallInviteShopList.contains(friendUserId)
-                if (stallInviteShopType.value == StallInviteShopType.DONT_INVITE) {
-                    isInviteShop = !isInviteShop
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "inviteOpen err: $response")
+                    return@inItem TaskExecutionOutcome.FAILED
                 }
 
-                if (!isInviteShop || sentUserId.contains(friendUserId)) {
-                    continue
-                }
-                if (FriendGuard.shouldSkipFriend(friendUserId, TAG, "邀请摆摊")) {
-                    continue
-                }
-                if (!friend.getBoolean("canInviteOpenShop") ||
-                    !reservedInviteShopUserIds.add(friendUserId)
-                ) {
-                    continue
-                }
+                val friendRankList = json.optJSONArray("friendRankList")
+                    ?: return@inItem TaskExecutionOutcome.SUCCESS
+                var attempted = false
+                var failed = false
+                for (i in (0 until friendRankList.length()).shuffled()) {
+                    val friend = friendRankList.optJSONObject(i) ?: continue
+                    val friendUserId = friend.optString("userId").trim()
+                    if (friendUserId.isBlank()) continue
 
-                val inviteResponse = AntStallRpcCall.oneKeyInviteOpenShop(friendUserId, seatId)
-                if (inviteResponse.isEmpty()) {
+                    var isInviteShop = stallInviteShopList.contains(friendUserId)
+                    if (stallInviteShopType.value == StallInviteShopType.DONT_INVITE) {
+                        isInviteShop = !isInviteShop
+                    }
+
+                    if (!isInviteShop || sentUserId.contains(friendUserId)) {
+                        continue
+                    }
+                    if (FriendGuard.shouldSkipFriend(friendUserId, TAG, "邀请摆摊")) {
+                        continue
+                    }
+                    if (!friend.optBoolean("canInviteOpenShop", false) ||
+                        !reservedInviteShopUserIds.add(friendUserId)
+                    ) {
+                        continue
+                    }
+
+                    attempted = true
+                    val inviteResponse = AntStallRpcCall.oneKeyInviteOpenShop(friendUserId, seatId)
+                    if (inviteResponse.isEmpty()) {
+                        reservedInviteShopUserIds.remove(friendUserId)
+                        failed = true
+                        Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店返回空,跳过")
+                        continue
+                    }
+
+                    val inviteJson = JSONObject(inviteResponse)
+                    if (inviteJson.optString("resultCode") == "B_OPEN_SHOP_LIMIT") {
+                        // 同一好友当前只能摆一个小摊；释放占位，等对方摊位释放或状态变化后再试。
+                        reservedInviteShopUserIds.remove(friendUserId)
+                        sentUserId.add(friendUserId)
+                        Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店受限：同一好友新村只能摆一个小摊，跳过")
+                        continue
+                    }
+                    if (ResChecker.checkRes(TAG, inviteJson)) {
+                        Log.stall("蚂蚁新村⛪邀请[${UserMap.getMaskName(friendUserId)}]开店成功")
+                        sentUserId.add(friendUserId)
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
                     reservedInviteShopUserIds.remove(friendUserId)
-                    Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店返回空,跳过")
-                    continue
+                    failed = true
+                    Log.stall(
+                        "邀请[${UserMap.getMaskName(friendUserId)}]开店失败[${inviteJson.optString("resultCode")}]: ${
+                            inviteJson.optString("errorMessage").ifBlank { inviteJson.optString("resultDesc") }
+                        }",
+                    )
                 }
-
-                val inviteJson = JSONObject(inviteResponse)
-                if (inviteJson.optString("resultCode") == "B_OPEN_SHOP_LIMIT") {
-                    sentUserId.add(friendUserId)
-                    Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店受限：同一好友新村只能摆一个小摊，跳过")
-                    continue
-                }
-                if (ResChecker.checkRes(TAG, inviteJson)) {
-                    Log.stall("蚂蚁新村⛪邀请[${UserMap.getMaskName(friendUserId)}]开店成功")
-                    sentUserId.add(friendUserId)
-                    return
-                }
-                reservedInviteShopUserIds.remove(friendUserId)
-                Log.stall(
-                    "邀请[${UserMap.getMaskName(friendUserId)}]开店失败[${inviteJson.optString("resultCode")}]: ${
-                        inviteJson.optString("errorMessage").ifBlank { inviteJson.optString("resultDesc") }
-                    }",
-                )
+                if (attempted && failed) TaskExecutionOutcome.FAILED else TaskExecutionOutcome.SUCCESS
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                Log.printStackTrace(TAG, "inviteOpen err:", t)
+                TaskExecutionOutcome.FAILED
             }
-        } catch (t: Throwable) {
-            if (t is InterruptedException || t is CancellationException) throw t
-            Log.printStackTrace(TAG, "inviteOpen err:", t)
         }
-    }
 
     /**
      * @brief 处理摊位请走逻辑
      */
     private fun sendBack(seatsMap: JSONObject) {
+        val inviteOutcomes = mutableListOf<TaskExecutionOutcome>()
+        var allowRejectFailed = false
         try {
             val sentUserId = mutableSetOf<String>()
 
@@ -780,7 +848,7 @@ class AntStall : ModelTask() {
                 if (seat.getString("status") == "FREE") {
                     if (stallInviteShop.value == true) {
                         Log.stall("摊位[$i]空闲,尝试邀请好友...")
-                        inviteOpen(seatId, sentUserId)
+                        inviteOutcomes.add(inviteOpen(seatId, sentUserId))
                     }
                     continue
                 }
@@ -809,7 +877,10 @@ class AntStall : ModelTask() {
                 // 黑名单直接赶走
                 if (stallBlackList.containsConfigured(rentLastUser)) {
                     Log.stall("好友[${UserMap.getMaskName(rentLastUser)}]在黑名单中,立即请走。")
-                    sendBack(rentLastBill, seatId, rentLastShop, rentLastUser, sentUserId)
+                    val outcome = sendBack(rentLastBill, seatId, rentLastShop, rentLastUser, sentUserId) {
+                        inviteOutcomes.add(it)
+                    }
+                    if (outcome == TaskExecutionOutcome.FAILED) allowRejectFailed = true
                     continue
                 }
 
@@ -820,7 +891,10 @@ class AntStall : ModelTask() {
 
                 if (System.currentTimeMillis() > endTime) {
                     Log.stall("好友[${UserMap.getMaskName(rentLastUser)}]摆摊超时,立即请走。")
-                    sendBack(rentLastBill, seatId, rentLastShop, rentLastUser, sentUserId)
+                    val outcome = sendBack(rentLastBill, seatId, rentLastShop, rentLastUser, sentUserId) {
+                        inviteOutcomes.add(it)
+                    }
+                    if (outcome == TaskExecutionOutcome.FAILED) allowRejectFailed = true
                 } else {
                     val taskId = "SB|$seatId"
                     if (!hasChildTask(taskId)) {
@@ -859,7 +933,26 @@ class AntStall : ModelTask() {
             }
         } catch (t: Throwable) {
             if (t is InterruptedException || t is CancellationException) throw t
+            allowRejectFailed = true
             Log.printStackTrace(TAG, "sendBack err:", t)
+        } finally {
+            if (stallAllowOpenReject.value == true) {
+                reportStallItemOutcome(
+                    STALL_ITEM_ALLOW_REJECT,
+                    if (allowRejectFailed) TaskExecutionOutcome.FAILED else TaskExecutionOutcome.SUCCESS,
+                )
+            }
+            if (stallInviteShop.value == true && inviteOutcomes.isNotEmpty()) {
+                val outcome =
+                    if (inviteOutcomes.any { it == TaskExecutionOutcome.SUCCESS }) {
+                        TaskExecutionOutcome.SUCCESS
+                    } else if (inviteOutcomes.any { it == TaskExecutionOutcome.FAILED }) {
+                        TaskExecutionOutcome.FAILED
+                    } else {
+                        TaskExecutionOutcome.SUCCESS
+                    }
+                reportStallItemOutcome(STALL_ITEM_INVITE_SHOP, outcome)
+            }
         }
     }
 
@@ -1003,11 +1096,15 @@ class AntStall : ModelTask() {
                 val json = JSONObject(response)
                 if (ResChecker.checkRes(TAG, json)) {
                     Log.stall("蚂蚁新村⛪[收取金币]#$settleCoinText")
+                    settleCoin.toLong().takeIf { it > 0L }?.let {
+                        MetricStore.add(MetricStore.Keys.STALL_COIN_TODAY, it)
+                    }
                 } else {
                     Log.error(TAG, "settle err: $response")
                 }
             }
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "settle err:", t)
         }
     }
@@ -1015,26 +1112,25 @@ class AntStall : ModelTask() {
     /**
      * @brief 收摊
      */
-    private fun closeShop() {
-        try {
-            // 归属「摆摊 | 收摊」：shop.list 是多处共用接口，
-            // 上下文必须把响应校验一起包住，风控文案才能落到这个小项上。
-            inItem(STALL_ITEM_AUTO_CLOSE) {
+    private fun closeShop(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_AUTO_CLOSE) {
+            try {
                 val response = AntStallRpcCall.shopList()
                 val json = JSONObject(response)
 
                 if (!ResChecker.checkRes(TAG, json)) {
                     Log.error(TAG, "closeShop err: $response")
-                    return@inItem
+                    return@inItem TaskExecutionOutcome.FAILED
                 }
 
                 val astUserShopList = json.getJSONArray("astUserShopList")
                 if (astUserShopList.length() == 0) {
                     Log.stall("没有正在摆摊的小摊可收。")
-                    return@inItem
+                    return@inItem TaskExecutionOutcome.SUCCESS
                 }
 
                 Log.stall("检查 ${astUserShopList.length()} 个小摊的收摊时间...")
+                var failed = false
 
                 for (i in 0 until astUserShopList.length()) {
                     val shop = astUserShopList.getJSONObject(i)
@@ -1050,7 +1146,9 @@ class AntStall : ModelTask() {
 
                     if (System.currentTimeMillis() > shopTime) {
                         Log.stall("小摊[$shopId]摆摊时间已到,执行收摊。")
-                        shopClose(shopId, rentLastBill, rentLastUser)
+                        if (!shopClose(shopId, rentLastBill, rentLastUser)) {
+                            failed = true
+                        }
                     } else {
                         val taskId = "SH|$shopId"
                         if (!hasChildTask(taskId)) {
@@ -1085,12 +1183,14 @@ class AntStall : ModelTask() {
                         }
                     }
                 }
+                if (failed) TaskExecutionOutcome.FAILED else TaskExecutionOutcome.SUCCESS
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "closeShop err:", t)
+                TaskExecutionOutcome.FAILED
             }
-        } catch (t: Throwable) {
-            if (t is InterruptedException || t is CancellationException) throw t
-            Log.printStackTrace(TAG, "closeShop err:", t)
         }
-    }
 
     private fun runCloseShopPersistentTask(
         childId: String,
@@ -1181,17 +1281,15 @@ class AntStall : ModelTask() {
     /**
      * @brief 摆摊
      */
-    private fun openShop() {
-        try {
-            // 归属「摆摊 | 开启」：与收摊共用 shop.list，必须按调用方区分，
-            // 上下文要包住响应校验，风控文案才落得到这个小项。
-            inItem(STALL_ITEM_AUTO_OPEN) {
+    private fun openShop(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_AUTO_OPEN) {
+            try {
                 val response = AntStallRpcCall.shopList()
                 val json = JSONObject(response)
 
                 if (!ResChecker.checkRes(TAG, json)) {
                     Log.error(TAG, "openShop err: $response")
-                    return@inItem
+                    return@inItem TaskExecutionOutcome.FAILED
                 }
 
                 val astUserShopList = json.getJSONArray("astUserShopList")
@@ -1206,17 +1304,28 @@ class AntStall : ModelTask() {
 
                 if (shopIds.isEmpty()) {
                     Log.stall("没有空闲的小摊可用于摆摊。")
-                    return@inItem
+                    return@inItem TaskExecutionOutcome.SUCCESS
                 }
 
                 Log.stall("找到 ${shopIds.size} 个空闲小摊,开始寻找好友村庄...")
-                rankDonateCount(shopIds)
+                val seats = collectOpenShopSeats()
+                    ?: return@inItem TaskExecutionOutcome.FAILED
+                if (seats.isEmpty()) {
+                    Log.stall("没有可摆摊的好友村庄（请检查摆摊好友列表/动作）。")
+                    return@inItem TaskExecutionOutcome.SKIPPED
+                }
+                if (friendHomeOpen(seats, shopIds)) {
+                    TaskExecutionOutcome.SUCCESS
+                } else {
+                    TaskExecutionOutcome.FAILED
+                }
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "openShop err:", t)
+                TaskExecutionOutcome.FAILED
             }
-        } catch (t: Throwable) {
-            if (t is InterruptedException || t is CancellationException) throw t
-            Log.printStackTrace(TAG, "openShop err:", t)
         }
-    }
 
     /**
      * @brief 获取可摆摊好友座位（分页遍历好友捐赠排行榜）
@@ -1266,17 +1375,10 @@ class AntStall : ModelTask() {
 
             return seats
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "rankDonateCount err:", t)
             return null
         }
-    }
-
-    /**
-     * @brief 获取好友排行榜并摆摊
-     */
-    private fun rankDonateCount(shopIds: Queue<String>) {
-        val seats = collectOpenShopSeats() ?: return
-        friendHomeOpen(seats, shopIds)
     }
 
     /**
@@ -1299,6 +1401,7 @@ class AntStall : ModelTask() {
                 false
             }
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "openShop err:", t)
             false
         }
@@ -1326,32 +1429,37 @@ class AntStall : ModelTask() {
                 val json = queryFriendHomeIfAvailable(userId, "新村摆摊") ?: continue
 
                 val seatsMap = json.getJSONObject("seatsMap")
+                val guest1 = seatsMap.optJSONObject("GUEST_01")
+                val guest2 = seatsMap.optJSONObject("GUEST_02")
 
-                // 检查是否已占用摊位
-                val guest1 = seatsMap.getJSONObject("GUEST_01")
-                val rentUser1 = guest1.optString("rentLastUser")
-                val guest2 = seatsMap.getJSONObject("GUEST_02")
-                val rentUser2 = guest2.optString("rentLastUser")
-
-                if (currentUid == rentUser1 || currentUid == rentUser2) {
+                // 只有 BUSY 摊位上的 rentLastUser 才代表当前占用者；
+                // 空闲摊位的残留 rentLastUser 不能把可摆摊座位误判成已被自己占用。
+                val occupiedBySelf =
+                    (guest1?.optString("status") == "BUSY" && guest1.optString("rentLastUser") == currentUid) ||
+                        (guest2?.optString("status") == "BUSY" && guest2.optString("rentLastUser") == currentUid)
+                if (occupiedBySelf) {
                     Log.stall("已在[${UserMap.getMaskName(userId)}]家摆摊,跳过")
                     continue
                 }
 
                 val targetSeatId =
                     when {
-                        guest1.getBoolean("canOpenShop") -> guest1.getString("seatId")
-                        guest2.getBoolean("canOpenShop") -> guest2.getString("seatId")
+                        guest1?.optBoolean("canOpenShop", false) == true -> guest1.optString("seatId")
+                        guest2?.optBoolean("canOpenShop", false) == true -> guest2.optString("seatId")
                         else -> null
-                    }
+                    }?.takeIf { it.isNotBlank() }
                 if (targetSeatId == null) {
                     continue
                 }
                 val shopId = shopIds.poll() ?: return opened
                 if (openShop(targetSeatId, userId, shopId)) {
                     opened = true
+                } else {
+                    // 单个摊位失败时轮到下一个摊位尝试，避免失败的摊位卡住后面所有空闲摊位。
+                    shopIds.add(shopId)
                 }
             } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
                 Log.printStackTrace(TAG, t)
             }
         }
@@ -1417,13 +1525,13 @@ class AntStall : ModelTask() {
             val closeJson = JSONObject(closeResponse)
 
             if (ResChecker.checkRes(TAG, closeJson)) {
+                val amountText = income.optString("amount")
                 Log.stall(
-                    "蚂蚁新村⛪收取在[${UserMap.getMaskName(userId)}]的摊位获得${
-                        income.getString(
-                            "amount",
-                        )
-                    }",
+                    "蚂蚁新村⛪收取在[${UserMap.getMaskName(userId)}]的摊位获得$amountText",
                 )
+                amountText.toDoubleOrNull()?.toLong()?.takeIf { it > 0L }?.let {
+                    MetricStore.add(MetricStore.Keys.STALL_COIN_TODAY, it)
+                }
                 return true
             } else {
                 Log.error(TAG, "shopClose err: $closeResponse")
@@ -1442,31 +1550,54 @@ class AntStall : ModelTask() {
         allowMarkDone: Boolean = true,
         executionState: TaskFlowExecutionState = TaskFlowExecutionState(),
         goldenBeanOnly: Boolean = false,
-    ): TaskExecutionOutcome {
-        try {
-            val adapter = StallTaskFlowAdapter(goldenBeanOnly)
-            val result =
-                TaskFlowEngine(
-                    adapter = adapter,
-                    roundSleepMs = 425L,
-                    executionState = executionState,
-                ).run()
-            if (allowMarkDone && result.completed && !result.stopped && adapter.canMarkTasksDone()) {
-                Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
+    ): TaskExecutionOutcome =
+        inItem(STALL_ITEM_AUTO_TASK) {
+            try {
+                val adapter = StallTaskFlowAdapter(goldenBeanOnly)
+                val result =
+                    TaskFlowEngine(
+                        adapter = adapter,
+                        roundSleepMs = 425L,
+                        executionState = executionState,
+                    ).run()
+                if (allowMarkDone && result.completed && !result.stopped && adapter.canMarkTasksDone()) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
+                }
+                val outcome =
+                    when {
+                        result.interrupted -> TaskExecutionOutcome.CANCELLED
+                        result.failureCount > 0 || result.stopped -> TaskExecutionOutcome.FAILED
+                        result.deferredUntil != null -> TaskExecutionOutcome.DEFERRED
+                        result.actionAttempted || result.completed -> TaskExecutionOutcome.SUCCESS
+                        else -> TaskExecutionOutcome.SKIPPED
+                    }
+                if (!goldenBeanOnly) {
+                    reportStallItemOutcome(STALL_ITEM_AUTO_TASK, outcome)
+                    if (stallReceiveAward.value == true) {
+                        val receiveOutcome =
+                            when {
+                                adapter.receiveFailureSeen -> TaskExecutionOutcome.FAILED
+                                !adapter.hasQuerySucceeded() && !Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE) ->
+                                    if (result.interrupted) TaskExecutionOutcome.CANCELLED else TaskExecutionOutcome.FAILED
+                                else -> TaskExecutionOutcome.SUCCESS
+                            }
+                        reportStallItemOutcome(STALL_ITEM_RECEIVE_AWARD, receiveOutcome)
+                    }
+                }
+                outcome
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "taskList err:", t)
+                if (!goldenBeanOnly) {
+                    reportStallItemOutcome(STALL_ITEM_AUTO_TASK, TaskExecutionOutcome.FAILED)
+                    if (stallReceiveAward.value == true) {
+                        reportStallItemOutcome(STALL_ITEM_RECEIVE_AWARD, TaskExecutionOutcome.FAILED)
+                    }
+                }
+                TaskExecutionOutcome.FAILED
             }
-            return when {
-                result.interrupted -> TaskExecutionOutcome.CANCELLED
-                result.failureCount > 0 || result.stopped -> TaskExecutionOutcome.FAILED
-                result.deferredUntil != null -> TaskExecutionOutcome.DEFERRED
-                result.actionAttempted || result.completed -> TaskExecutionOutcome.SUCCESS
-                else -> TaskExecutionOutcome.SKIPPED
-            }
-        } catch (t: Throwable) {
-            if (t is InterruptedException || t is CancellationException) throw t
-            Log.printStackTrace(TAG, "taskList err:", t)
         }
-        return TaskExecutionOutcome.FAILED
-    }
 
     private fun buildStallTaskItems(response: JSONObject): List<TaskFlowItem> {
         val items = mutableListOf<TaskFlowItem>()
@@ -1533,6 +1664,10 @@ class AntStall : ModelTask() {
         private var latestItems: List<TaskFlowItem> = emptyList()
         private var unknownPhaseSeen = false
         private var unknownFailureSeen = false
+        var receiveFailureSeen = false
+            private set
+
+        fun hasQuerySucceeded(): Boolean = querySucceeded
 
         override val moduleName: String = STALL_TASK_BLACKLIST_MODULE
         override val flowName: String = "新村任务"
@@ -1684,6 +1819,9 @@ class AntStall : ModelTask() {
             result: TaskFlowActionResult,
             decision: TaskFlowDecision,
         ) {
+            if (action == TaskFlowAction.RECEIVE && result.failureType != TaskRpcFailureType.TERMINAL_DONE) {
+                receiveFailureSeen = true
+            }
             if (result.failureType == TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW) {
                 unknownFailureSeen = true
             }
@@ -2048,6 +2186,9 @@ class AntStall : ModelTask() {
 
                 processedEventKeys.add(eventKey)
                 finishedCount++
+                if (finishedCount >= config.rounds) {
+                    break
+                }
                 if (config.usePagedSearchInfo && nextPlayingPageInfo != null && finishedCount < config.rounds) {
                     playingPageInfo = nextPlayingPageInfo
                     pageNo++
@@ -2109,6 +2250,9 @@ class AntStall : ModelTask() {
         return if (isStallTaskRpcSuccess(json)) {
             // [LOCAL FEATURE] 签到成功写入当日标记，当天不再重复提交。
             DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_SIGN_DONE)
+            if (!Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_SIGN_DONE)) {
+                Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_SIGN_DONE)
+            }
             Log.stall("蚂蚁新村⛪[签到成功]")
             TaskFlowActionResult.success()
         } else {
@@ -2135,6 +2279,7 @@ class AntStall : ModelTask() {
 
         return if (isStallTaskRpcSuccess(json)) {
             Log.stall("蚂蚁新村⛪[领取奖励:${item.title}]")
+            MetricStore.add(MetricStore.Keys.STALL_TASK_REWARD_TODAY, 1L)
             TaskFlowActionResult.success()
         } else {
             stallTaskActionFailureResult(
@@ -2465,8 +2610,12 @@ class AntStall : ModelTask() {
 
     private fun completeInviteRegisterTask(item: TaskFlowItem): TaskFlowActionResult =
         if (inviteRegister()) {
+            reportStallItemOutcome(STALL_ITEM_INVITE_REGISTER, TaskExecutionOutcome.SUCCESS)
             TaskFlowActionResult.success()
         } else {
+            if (stallInviteRegister.value == true) {
+                reportStallItemOutcome(STALL_ITEM_INVITE_REGISTER, TaskExecutionOutcome.FAILED)
+            }
             TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.BUSINESS_LIMIT,
                 message = "未找到可邀请好友或邀请未成功",
@@ -2822,53 +2971,55 @@ class AntStall : ModelTask() {
     /**
      * @brief 邀请好友注册
      */
-    private fun inviteRegister(): Boolean {
-        if (stallInviteRegister.value != true) return false
+    private fun inviteRegister(): Boolean =
+        inItem(STALL_ITEM_INVITE_REGISTER) {
+            if (stallInviteRegister.value != true) return@inItem false
 
-        try {
-            val response = AntStallRpcCall.rankInviteRegister()
-            val json = JSONObject(response)
+            try {
+                val response = AntStallRpcCall.rankInviteRegister()
+                val json = JSONObject(response)
 
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "rankInviteRegister err: $response")
-                return false
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "rankInviteRegister err: $response")
+                    return@inItem false
+                }
+
+                val friendRankList = json.optJSONArray("friendRankList") ?: return@inItem false
+                if (friendRankList.length() == 0) return@inItem false
+
+                for (i in (0 until friendRankList.length()).shuffled()) {
+                    val friend = friendRankList.optJSONObject(i) ?: continue
+
+                    if (!friend.optBoolean("canInviteRegister", false) ||
+                        friend.optString("userStatus") != "UNREGISTER"
+                    ) {
+                        continue
+                    }
+
+                    val userId = friend.optString("userId").trim()
+                    if (userId.isBlank()) continue
+                    if (FriendGuard.shouldSkipFriend(userId, TAG, "邀请开通新村")) {
+                        continue
+                    }
+                    if (!stallInviteRegisterList.contains(userId)) {
+                        continue
+                    }
+
+                    val inviteResponse = AntStallRpcCall.friendInviteRegister(userId)
+                    val inviteJson = JsonUtil.parseJSONObjectOrNull(inviteResponse)
+                    if (inviteJson != null && ResChecker.checkRes(TAG, inviteJson)) {
+                        Log.stall("蚂蚁新村⛪邀请好友[${UserMap.getMaskName(userId)}]#开通新村")
+                        return@inItem true
+                    } else {
+                        Log.error(TAG, "friendInviteRegister err: $inviteResponse")
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                Log.printStackTrace(TAG, "InviteRegister err:", t)
             }
-
-            val friendRankList = json.optJSONArray("friendRankList") ?: return false
-            if (friendRankList.length() == 0) return false
-
-            for (i in (0 until friendRankList.length()).shuffled()) {
-                val friend = friendRankList.getJSONObject(i)
-
-                if (!friend.optBoolean("canInviteRegister", false) ||
-                    friend.getString("userStatus") != "UNREGISTER"
-                ) {
-                    continue
-                }
-
-                val userId = friend.getString("userId")
-                if (FriendGuard.shouldSkipFriend(userId, TAG, "邀请开通新村")) {
-                    continue
-                }
-                if (!stallInviteRegisterList.contains(userId)) {
-                    continue
-                }
-
-                val inviteResponse = AntStallRpcCall.friendInviteRegister(userId)
-                val inviteJson = JSONObject(inviteResponse)
-
-                if (ResChecker.checkRes(TAG, inviteJson)) {
-                    Log.stall("蚂蚁新村⛪邀请好友[${UserMap.getMaskName(userId)}]#开通新村")
-                    return true
-                } else {
-                    Log.error(TAG, "friendInviteRegister err: $inviteJson")
-                }
-            }
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "InviteRegister err:", t)
+            false
         }
-        return false
-    }
 
     /**
      * @brief 分享助力
@@ -2894,201 +3045,252 @@ class AntStall : ModelTask() {
     /**
      * @brief 助力好友
      */
-    private fun assistFriend(): Boolean {
-        try {
-            if (stallAssistFriend.value != true) return false
+    private fun assistFriend(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_ASSIST) {
+            try {
+                if (stallAssistFriend.value != true) return@inItem TaskExecutionOutcome.SUCCESS
 
-            if (!Status.canAntStallAssistFriendToday()) {
-                Log.stall("今日新村助力次数已用完。")
-                return false
-            }
-
-            val friendSet = assistFriendList.resolvedIds()
-            if (friendSet.isEmpty()) {
-                Log.stall("未设置新村助力好友列表。")
-                return false
-            }
-
-            Log.stall("开始为 ${friendSet.size} 位好友进行新村助力...")
-            var progressed = false
-
-            for (safeUid in friendSet.shuffled()) {
-                if (FriendGuard.shouldSkipFriend(safeUid, TAG, "新村助力")) {
-                    continue
+                if (!Status.canAntStallAssistFriendToday()) {
+                    markAssistDone()
+                    Log.stall("今日新村助力次数已用完。")
+                    return@inItem TaskExecutionOutcome.SUCCESS
                 }
-                val shareId =
-                    Base64.encodeToString(
-                        "$safeUid-${RandomUtil.getRandomInt(5)}ANUTSALTML_2PA_SHARE".toByteArray(),
-                        Base64.NO_WRAP,
-                    )
 
-                val response = AntStallRpcCall.achieveBeShareP2P(shareId)
-                val json = JSONObject(response)
-                val name = UserMap.getMaskName(safeUid)
+                val friendSet = assistFriendList.resolvedIds()
+                if (friendSet.isEmpty()) {
+                    Log.stall("未设置新村助力好友列表。")
+                    return@inItem TaskExecutionOutcome.SKIPPED
+                }
 
-                if (!json.optBoolean("success")) {
-                    when (json.getString("code")) {
-                        "600000028" -> {
-                            Log.stall("新村助力🮐被助力次数上限[$name]")
-                            continue
-                        }
+                Log.stall("开始为 ${friendSet.size} 位好友进行新村助力...")
+                var failed = false
 
-                        "600000027" -> {
-                            Log.stall("新村助力💪今日助力他人次数上限")
-                            Status.antStallAssistFriendToday()
-                            return progressed
-                        }
+                for (safeUid in friendSet.shuffled()) {
+                    if (FriendGuard.shouldSkipFriend(safeUid, TAG, "新村助力")) {
+                        continue
+                    }
+                    val shareId =
+                        Base64.encodeToString(
+                            "$safeUid-${RandomUtil.getRandomInt(5)}ANUTSALTML_2PA_SHARE".toByteArray(),
+                            Base64.NO_WRAP,
+                        )
 
-                        else -> {
-                            Log.error(TAG, "新村助力😔失败[$name]${json.optString("desc")}")
-                            continue
+                    val response = AntStallRpcCall.achieveBeShareP2P(shareId)
+                    val json = JsonUtil.parseJSONObjectOrNull(response)
+                    if (json == null) {
+                        failed = true
+                        Log.error(TAG, "新村助力😔响应无法解析：[${UserMap.getMaskName(safeUid)}] $response")
+                        continue
+                    }
+                    val name = UserMap.getMaskName(safeUid)
+
+                    if (!json.optBoolean("success")) {
+                        when (json.optString("code")) {
+                            "600000028" -> {
+                                Log.stall("新村助力🮐被助力次数上限[$name]")
+                                continue
+                            }
+
+                            "600000027" -> {
+                                Log.stall("新村助力💪今日助力他人次数上限")
+                                markAssistDone()
+                                return@inItem TaskExecutionOutcome.SUCCESS
+                            }
+
+                            else -> {
+                                failed = true
+                                Log.error(TAG, "新村助力😔失败[$name]${json.optString("desc")}")
+                                continue
+                            }
                         }
                     }
+
+                    Log.stall("新村助力🎉成功[$name]")
+                    MetricStore.add(MetricStore.Keys.STALL_ASSIST_TODAY, 1L)
                 }
 
-                Log.stall("新村助力🎉成功[$name]")
-                progressed = true
+                if (!failed) {
+                    markAssistDone()
+                    TaskExecutionOutcome.SUCCESS
+                } else {
+                    recordStallFailure()
+                    TaskExecutionOutcome.FAILED
+                }
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "assistFriend err:", t)
+                TaskExecutionOutcome.FAILED
             }
-
-            Status.antStallAssistFriendToday()
-            return progressed
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "assistFriend err:", t)
         }
-        return false
+
+    private fun markAssistDone() {
+        Status.antStallAssistFriendToday()
+        Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_ASSIST_DONE)
     }
 
     /**
      * @brief 捐赠项目
      */
-    private fun donate(): Boolean {
-        try {
-            val response = AntStallRpcCall.projectList()
-            val json = JSONObject(response)
+    private fun donate(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_DONATE) {
+            try {
+                val response = AntStallRpcCall.projectList()
+                val json = JSONObject(response)
 
-            if (json.optString("resultCode", "") != "SUCCESS") return false
+                if (json.optString("resultCode", "") != "SUCCESS") {
+                    Log.error(TAG, "projectList err: $response")
+                    recordStallFailure()
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
+                recordStallCoinFromResponse(json)
 
-            // 检查余额
-            val userInfo = json.optJSONObject("astUserInfoVO")
-            if (userInfo != null) {
+                // 检查余额
+                val userInfo = json.optJSONObject("astUserInfoVO")
                 val currentCoinAmount =
                     userInfo
-                        .optJSONObject("currentCoin")
-                        ?.optDouble("amount", 0.0) ?: 0.0
-
-                if (currentCoinAmount < 15000) {
-                    return false
+                        ?.optJSONObject("currentCoin")
+                        ?.optDouble("amount", 0.0)
+                if (currentCoinAmount != null && currentCoinAmount < 15000) {
+                    Log.stall("新村金币不足15000，暂不捐赠。")
+                    return@inItem TaskExecutionOutcome.SKIPPED
                 }
-            }
 
-            // 查找在线项目
-            val projects = json.optJSONArray("astProjectVOS") ?: return false
-            var progressed = false
+                // 查找在线项目
+                val projects = json.optJSONArray("astProjectVOS")
+                    ?: return@inItem TaskExecutionOutcome.SKIPPED
+                var attempted = false
 
-            for (i in 0 until projects.length()) {
-                val project = projects.optJSONObject(i) ?: continue
-
-                if (project.optString("status", "") == "ONLINE") {
+                for (i in 0 until projects.length()) {
+                    val project = projects.optJSONObject(i) ?: continue
+                    if (project.optString("status", "") != "ONLINE") continue
                     val projectId = project.optString("projectId", "")
+                    if (projectId.isBlank()) continue
 
                     // 获取项目详情
                     val detailResponse = AntStallRpcCall.projectDetail(projectId)
-                    val detailJson = JSONObject(detailResponse)
-
-                    if (detailJson.optString("resultCode", "") == "SUCCESS") {
-                        // 执行捐赠
-                        val donateResponse = AntStallRpcCall.projectDonate(projectId)
-                        val donateJson = JSONObject(donateResponse)
-
-                        val astProjectVO = donateJson.optJSONObject("astProjectVO")
-                        if (astProjectVO != null) {
-                            val title = astProjectVO.optString("title", "未知项目")
-
-                            if (donateJson.optString("resultCode", "") == "SUCCESS") {
-                                Log.stall("蚂蚁新村⛪[捐赠:$title]")
-                                Status.setStallDonateToday()
-                                progressed = true
-                            }
-                        }
+                    val detailJson = JsonUtil.parseJSONObjectOrNull(detailResponse)
+                    if (detailJson == null || detailJson.optString("resultCode", "") != "SUCCESS") {
+                        Log.error(TAG, "projectDetail err: $detailResponse")
+                        attempted = true
+                        continue
                     }
+
+                    // 执行捐赠；每日只捐一次，成功后立即返回，避免遍历所有项目重复扣币。
+                    val donateResponse = AntStallRpcCall.projectDonate(projectId)
+                    val donateJson = JsonUtil.parseJSONObjectOrNull(donateResponse)
+                    if (donateJson == null) {
+                        Log.error(TAG, "projectDonate 响应无法解析: $donateResponse")
+                        attempted = true
+                        continue
+                    }
+                    attempted = true
+                    recordStallCoinFromResponse(donateJson)
+                    val astProjectVO = donateJson.optJSONObject("astProjectVO")
+                    if (donateJson.optString("resultCode", "") == "SUCCESS" && astProjectVO != null) {
+                        val title = astProjectVO.optString("title", "未知项目")
+                        Log.stall("蚂蚁新村⛪[捐赠:$title]")
+                        Status.setStallDonateToday()
+                        Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_DONATE_DONE)
+                        MetricStore.add(MetricStore.Keys.STALL_DONATE_TODAY, 1L)
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+                    Log.error(TAG, "projectDonate err: $donateResponse")
                 }
+                if (attempted) {
+                    recordStallFailure()
+                    TaskExecutionOutcome.FAILED
+                } else {
+                    TaskExecutionOutcome.SKIPPED
+                }
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "donate err:", t)
+                TaskExecutionOutcome.FAILED
             }
-            return progressed
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "donate err:", t)
         }
-        return false
-    }
 
     /**
      * @brief 进入下一村
      */
-    private fun roadmap(): Boolean {
-        try {
-            // [LOCAL FEATURE] 进村每天最多一次：当天已确认无升级需求或已成功进村后不再查首页。
-            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
-                return false
-            }
-            val latestHome = queryStallHomeOrNull("roadmap refreshHome") ?: return false
-            if (!latestHome.optBoolean("needUpgradeVillage", false)) {
-                // 服务端已确认今天不需要升级，写当日标记避免逐轮重复查询。
-                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
-                return false
-            }
-
-            val roadmapResponse = AntStallRpcCall.roadmap()
-            val roadmapJson = JSONObject(roadmapResponse)
-            if (!ResChecker.checkRes(TAG, roadmapJson)) {
-                Log.error(TAG, "roadmap err: $roadmapResponse")
-                return false
-            }
-
-            val currentVillage = latestHome.optJSONObject("currentVillage")
-            val currentVillageName = currentVillage?.optString("villageName")?.trim().orEmpty()
-            val currentVillageType = currentVillage?.optString("villageType")?.trim().orEmpty()
-            val expectedVillageName =
-                latestHome.optString("nextVillageName").trim().ifBlank {
-                    resolveNextVillageName(roadmapJson.optJSONArray("roadList"), currentVillageName, currentVillageType)
+    private fun roadmap(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_ROADMAP) {
+            try {
+                // [LOCAL FEATURE] 进村每天最多一次：当天已确认无升级需求或已成功进村后不再查首页。
+                if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
+                    return@inItem TaskExecutionOutcome.SUCCESS
+                }
+                val latestHome = queryStallHomeOrNull("roadmap refreshHome")
+                    ?: return@inItem TaskExecutionOutcome.FAILED
+                if (!latestHome.optBoolean("needUpgradeVillage", false)) {
+                    // 服务端已确认今天不需要升级，写当日标记避免逐轮重复查询。
+                    DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
+                    if (!Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
+                        Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
+                    }
+                    return@inItem TaskExecutionOutcome.SUCCESS
                 }
 
-            val nextVillageResponse = AntStallRpcCall.nextVillage()
-            val nextVillageJson = JSONObject(nextVillageResponse)
-            if (!ResChecker.checkRes(TAG, nextVillageJson)) {
-                Log.error(TAG, "nextVillage err: $nextVillageResponse")
-                return false
-            }
+                val roadmapResponse = AntStallRpcCall.roadmap()
+                val roadmapJson = JSONObject(roadmapResponse)
+                if (!ResChecker.checkRes(TAG, roadmapJson)) {
+                    Log.error(TAG, "roadmap err: $roadmapResponse")
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
 
-            val verifiedHome = queryStallHomeOrNull("roadmap verifyHome") ?: return false
-            val verifiedVillage = verifiedHome.optJSONObject("currentVillage")
-            val verifiedVillageName = verifiedVillage?.optString("villageName")?.trim().orEmpty()
-            val verifiedVillageType = verifiedVillage?.optString("villageType")?.trim().orEmpty()
-            val verifiedNeedUpgradeVillage = verifiedHome.optBoolean("needUpgradeVillage", false)
-            val actualVillage = verifiedVillageName.ifBlank { verifiedVillageType }
-            val villageChanged =
-                verifiedVillageName != currentVillageName || verifiedVillageType != currentVillageType
-            if (!villageChanged || verifiedNeedUpgradeVillage || actualVillage.isBlank()) {
-                Log.error(
-                    TAG,
-                    "新村路线[action=nextVillage rpc=com.alipay.antstall.user.ast.next.village " +
-                        "classification=UNKNOWN_NEEDS_REVIEW decision=LOG_ONLY " +
-                        "preVillage=${currentVillageName.ifBlank { currentVillageType }} " +
-                        "expectedVillage=$expectedVillageName actualVillage=$actualVillage " +
-                        "needUpgrade=$verifiedNeedUpgradeVillage raw=$nextVillageJson home=$verifiedHome]",
-                )
-                return false
-            }
+                val currentVillage = latestHome.optJSONObject("currentVillage")
+                val currentVillageName = currentVillage?.optString("villageName")?.trim().orEmpty()
+                val currentVillageType = currentVillage?.optString("villageType")?.trim().orEmpty()
+                val expectedVillageName =
+                    latestHome.optString("nextVillageName").trim().ifBlank {
+                        resolveNextVillageName(roadmapJson.optJSONArray("roadList"), currentVillageName, currentVillageType)
+                    }
 
-            val flagKey = StatusFlags.FLAG_ANTSTALL_ROADMAP_VISITED_PREFIX + actualVillage
-            Log.stall("蚂蚁新村⛪[进入:$actualVillage]成功")
-            Status.setFlagToday(flagKey)
-            // [LOCAL FEATURE] 进村成功，当天不再重复查询与升级。
-            DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
-            return true
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "roadmap err:", t)
+                val nextVillageResponse = AntStallRpcCall.nextVillage()
+                val nextVillageJson = JSONObject(nextVillageResponse)
+                if (!ResChecker.checkRes(TAG, nextVillageJson)) {
+                    Log.error(TAG, "nextVillage err: $nextVillageResponse")
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
+
+                val verifiedHome = queryStallHomeOrNull("roadmap verifyHome")
+                    ?: return@inItem TaskExecutionOutcome.FAILED
+                val verifiedVillage = verifiedHome.optJSONObject("currentVillage")
+                val verifiedVillageName = verifiedVillage?.optString("villageName")?.trim().orEmpty()
+                val verifiedVillageType = verifiedVillage?.optString("villageType")?.trim().orEmpty()
+                val verifiedNeedUpgradeVillage = verifiedHome.optBoolean("needUpgradeVillage", false)
+                val actualVillage = verifiedVillageName.ifBlank { verifiedVillageType }
+                val villageChanged =
+                    verifiedVillageName != currentVillageName || verifiedVillageType != currentVillageType
+                if (!villageChanged || verifiedNeedUpgradeVillage || actualVillage.isBlank()) {
+                    Log.error(
+                        TAG,
+                        "新村路线[action=nextVillage rpc=com.alipay.antstall.user.ast.next.village " +
+                            "classification=UNKNOWN_NEEDS_REVIEW decision=LOG_ONLY " +
+                            "preVillage=${currentVillageName.ifBlank { currentVillageType }} " +
+                            "expectedVillage=$expectedVillageName actualVillage=$actualVillage " +
+                            "needUpgrade=$verifiedNeedUpgradeVillage raw=$nextVillageJson home=$verifiedHome]",
+                    )
+                    return@inItem TaskExecutionOutcome.FAILED
+                }
+
+                val flagKey = StatusFlags.FLAG_ANTSTALL_ROADMAP_VISITED_PREFIX + actualVillage
+                Log.stall("蚂蚁新村⛪[进入:$actualVillage]成功")
+                Status.setFlagToday(flagKey)
+                // [LOCAL FEATURE] 进村成功，当天不再重复查询与升级。
+                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
+                if (!Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY)
+                }
+                TaskExecutionOutcome.SUCCESS
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "roadmap err:", t)
+                TaskExecutionOutcome.FAILED
+            }
         }
-        return false
-    }
 
     private fun queryStallHomeOrNull(action: String): JSONObject? {
         val response = AntStallRpcCall.home()
@@ -3158,9 +3360,14 @@ class AntStall : ModelTask() {
                 return
             }
 
-            val astManureInfoVO = json.getJSONObject("astManureInfoVO")
+            val astManureInfoVO = json.optJSONObject("astManureInfoVO")
+            if (astManureInfoVO == null) {
+                Log.error(TAG, "collectManure missing astManureInfoVO: $response")
+                return
+            }
+            recordStallManureFromInfo(astManureInfoVO)
             if (astManureInfoVO.optBoolean("hasManure")) {
-                val manure = astManureInfoVO.getInt("manure")
+                val manure = astManureInfoVO.optInt("manure", 0)
                 val collectResponse = AntStallRpcCall.collectManure()
                 val collectJson = JSONObject(collectResponse)
 
@@ -3175,17 +3382,24 @@ class AntStall : ModelTask() {
                         Log.error(TAG, "collectManure confirm missing astManureInfoVO.hasManure: $refreshed")
                         return
                     }
+                    recordStallManureFromInfo(refreshedInfo)
                     if (refreshedInfo.optBoolean("hasManure")) {
                         Log.stall("蚂蚁新村肥料收取后回查仍有待收肥料，保留后续重试")
                         return
                     }
                     val collected = collectJson.optInt("collectNumber", manure).takeIf { it > 0 } ?: manure
+                    if (collected > 0) {
+                        MetricStore.add(MetricStore.Keys.STALL_MANURE_COLLECTED_TODAY, collected.toLong())
+                    }
                     Log.stall("蚂蚁新村⛪获得肥料${collected}g")
+                } else {
+                    Log.error(TAG, "collectManure err: $collectResponse")
                 }
             } else {
                 Log.stall("没有可收取的肥料。")
             }
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "collectManure err:", t)
         }
     }
@@ -3216,6 +3430,7 @@ class AntStall : ModelTask() {
                 return false
             }
             Log.stall("蚂蚁新村⛪打肥料成功")
+            MetricStore.add(MetricStore.Keys.STALL_THROW_MANURE_TODAY, dynamicList.length().toLong())
             return true
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
@@ -3227,66 +3442,85 @@ class AntStall : ModelTask() {
     /**
      * @brief 丢肥料主流程
      */
-    private fun throwManure() {
-        if (Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_THROW_MANURE_LIMIT)) return
-        try {
-            val response = AntStallRpcCall.dynamicLoss()
-            val json = JSONObject(response)
-
-            if (!ResChecker.checkRes(TAG, json)) {
-                Log.error(TAG, "throwManure err: $response")
-                return
+    private fun throwManure(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_THROW_MANURE) {
+            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_THROW_MANURE_LIMIT)) {
+                return@inItem TaskExecutionOutcome.SUCCESS
             }
+            try {
+                val response = AntStallRpcCall.dynamicLoss()
+                val json = JSONObject(response)
 
-            val astLossDynamicVOS = json.getJSONArray("astLossDynamicVOS")
-            var dynamicList = JSONArray()
-
-            for (i in (0 until astLossDynamicVOS.length()).shuffled()) {
-                val lossDynamic = astLossDynamicVOS.getJSONObject(i)
-
-                if (lossDynamic.has("specialEmojiVO")) continue
-
-                val objectId = lossDynamic.getString("objectId").trim()
-                if (FriendRepository.isGlobalBlocked(objectId)) {
-                    Log.record(TAG, "新村丢肥料 跳过[$objectId]：好友中心全局黑名单")
-                    continue
-                }
-                // 服务端损失动态可包含好友库之外的目标；已知关系仍遵守原有约束。
-                if ((objectId.isEmpty() || FriendGuard.isSelf(objectId) ||
-                        FriendRepository.relationOf(objectId) != FriendRelation.UNKNOWN) &&
-                    FriendGuard.shouldSkipFriend(objectId, TAG, "新村丢肥料")
-                ) {
-                    continue
-                }
-                var isThrowManure = stallThrowManureList.contains(objectId)
-
-                if (stallThrowManureType.value == StallThrowManureType.DONT_THROW) {
-                    isThrowManure = !isThrowManure
+                if (!ResChecker.checkRes(TAG, json)) {
+                    Log.error(TAG, "throwManure err: $response")
+                    recordStallFailure()
+                    return@inItem TaskExecutionOutcome.FAILED
                 }
 
-                if (!isThrowManure) continue
+                val astLossDynamicVOS = json.optJSONArray("astLossDynamicVOS")
+                    ?: return@inItem TaskExecutionOutcome.SUCCESS
+                var dynamicList = JSONArray()
 
-                val dynamic =
-                    JSONObject().apply {
-                        put("bizId", lossDynamic.getString("bizId"))
-                        put("bizType", lossDynamic.getString("bizType"))
+                for (i in (0 until astLossDynamicVOS.length()).shuffled()) {
+                    val lossDynamic = astLossDynamicVOS.optJSONObject(i) ?: continue
+
+                    if (lossDynamic.has("specialEmojiVO")) continue
+
+                    val objectId = lossDynamic.optString("objectId").trim()
+                    if (FriendRepository.isGlobalBlocked(objectId)) {
+                        Log.record(TAG, "新村丢肥料 跳过[$objectId]：好友中心全局黑名单")
+                        continue
                     }
-                dynamicList.put(dynamic)
+                    // 服务端损失动态可包含好友库之外的目标；已知关系仍遵守原有约束。
+                    if ((objectId.isEmpty() || FriendGuard.isSelf(objectId) ||
+                            FriendRepository.relationOf(objectId) != FriendRelation.UNKNOWN) &&
+                        FriendGuard.shouldSkipFriend(objectId, TAG, "新村丢肥料")
+                    ) {
+                        continue
+                    }
+                    var isThrowManure = stallThrowManureList.contains(objectId)
 
-                if (dynamicList.length() == 5) {
-                    if (!throwManure(dynamicList)) return
-                    dynamicList = JSONArray()
+                    if (stallThrowManureType.value == StallThrowManureType.DONT_THROW) {
+                        isThrowManure = !isThrowManure
+                    }
+
+                    if (!isThrowManure) continue
+
+                    val dynamic =
+                        JSONObject().apply {
+                            put("bizId", lossDynamic.optString("bizId"))
+                            put("bizType", lossDynamic.optString("bizType"))
+                        }
+                    dynamicList.put(dynamic)
+
+                    if (dynamicList.length() == 5) {
+                        if (!throwManure(dynamicList)) {
+                            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_THROW_MANURE_LIMIT)) {
+                                return@inItem TaskExecutionOutcome.SUCCESS
+                            }
+                            recordStallFailure()
+                            return@inItem TaskExecutionOutcome.FAILED
+                        }
+                        dynamicList = JSONArray()
+                    }
                 }
-            }
 
-            if (dynamicList.length() > 0) {
-                throwManure(dynamicList)
+                if (dynamicList.length() > 0) {
+                    if (!throwManure(dynamicList) &&
+                        !Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_THROW_MANURE_LIMIT)
+                    ) {
+                        recordStallFailure()
+                        return@inItem TaskExecutionOutcome.FAILED
+                    }
+                }
+                TaskExecutionOutcome.SUCCESS
+            } catch (t: Throwable) {
+                if (t is CancellationException || t is InterruptedException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "throwManure err:", t)
+                TaskExecutionOutcome.FAILED
             }
-        } catch (t: Throwable) {
-            if (t is CancellationException || t is InterruptedException) throw t
-            Log.printStackTrace(TAG, "throwManure err:", t)
         }
-    }
 
     /**
      * @brief 结算应收金币
@@ -3300,6 +3534,7 @@ class AntStall : ModelTask() {
                 Log.stall("蚂蚁新村⛪收取应收金币")
             }
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "settleReceivable err:", t)
         }
     }
@@ -3307,99 +3542,127 @@ class AntStall : ModelTask() {
     /**
      * @brief 贴罚单
      */
-    private fun pasteTicket() {
-        try {
-            if (!Status.canPasteTicketTime()) {
-                Log.stall("未到贴罚单时间或今日已贴完。")
-                return
-            }
-
-            Log.stall("开始巡逻,寻找可贴罚单的好友...")
-
-            while (!Thread.currentThread().isInterrupted) {
-                val response = AntStallRpcCall.nextTicketFriend()
-                val json = JSONObject(response)
-
-                if (!json.optBoolean("success")) {
-                    Log.error(
-                        TAG,
-                        "pasteTicket.nextTicketFriend err: ${json.optString("resultDesc")}",
-                    )
-                    return
+    private fun pasteTicket(): TaskExecutionOutcome =
+        inItem(STALL_ITEM_AUTO_TICKET) {
+            try {
+                if (!Status.canPasteTicketTime()) {
+                    markTicketDone()
+                    Log.stall("未到贴罚单时间或今日已贴完。")
+                    return@inItem TaskExecutionOutcome.SUCCESS
                 }
 
-                if (json.getInt("canPasteTicketCount") == 0) {
-                    Log.stall("蚂蚁新村👍[今日罚单已贴完]")
-                    Status.pasteTicketTime()
-                    return
-                }
+                Log.stall("开始巡逻,寻找可贴罚单的好友...")
+                val visitedFriends = mutableSetOf<String>()
 
-                val friendId = json.optString("friendUserId")
-                if (friendId.isEmpty()) {
-                    Log.stall("没有更多可贴罚单的好友了。")
-                    return
-                }
+                while (!Thread.currentThread().isInterrupted) {
+                    val response = AntStallRpcCall.nextTicketFriend()
+                    val json = JSONObject(response)
 
-                var isStallTicket = stallTicketList.contains(friendId)
-                if (stallTicketType.value == StallTicketType.DONT_TICKET) {
-                    isStallTicket = !isStallTicket
-                }
-
-                if (!isStallTicket) continue
-
-                // 访问好友主页
-                val homeJson = queryFriendHomeIfAvailable(friendId, "新村贴罚单") ?: continue
-
-                val seatsMap = homeJson.getJSONObject("seatsMap")
-                val keys = seatsMap.keys()
-
-                while (keys.hasNext()) {
-                    if (Thread.currentThread().isInterrupted) return
-                    val key = keys.next()
-                    val propertyValue = seatsMap.get(key)
-
-                    if (propertyValue !is JSONObject || propertyValue.length() == 0) {
-                        continue
-                    }
-
-                    if (propertyValue.getBoolean("canOpenShop") ||
-                        propertyValue.getString("status") != "BUSY" ||
-                        !propertyValue.getBoolean("overTicketProtection")
-                    ) {
-                        continue
-                    }
-
-                    val rentLastUser = propertyValue.getString("rentLastUser")
-                    val ticketResponse =
-                        AntStallRpcCall.ticket(
-                            propertyValue.getString("rentLastBill"),
-                            propertyValue.getString("seatId"),
-                            propertyValue.getString("rentLastShop"),
-                            rentLastUser,
-                            propertyValue.getString("userId"),
-                        )
-
-                    val ticketJson = JSONObject(ticketResponse)
-                    if (!ticketJson.optBoolean("success")) {
-                        val failureText = pasteTicketFailureText(ticketJson)
-                        if (isPasteTicketLimitReached(failureText)) {
-                            Log.stall("蚂蚁新村👍[今日罚单已贴完]")
-                            Status.pasteTicketTime()
-                            return
-                        }
+                    if (!json.optBoolean("success")) {
                         Log.error(
                             TAG,
-                            "pasteTicket.ticket err: $failureText",
+                            "pasteTicket.nextTicketFriend err: ${json.optString("resultDesc")}",
                         )
-                        return
+                        recordStallFailure()
+                        return@inItem TaskExecutionOutcome.FAILED
                     }
 
-                    Log.stall("蚂蚁新村🚫在[${UserMap.getMaskName(friendId)}]贴罚单")
+                    val canPasteCount = if (json.has("canPasteTicketCount")) json.optInt("canPasteTicketCount", -1) else -1
+                    if (canPasteCount < 0) {
+                        Log.error(TAG, "pasteTicket.nextTicketFriend missing canPasteTicketCount: $response")
+                        recordStallFailure()
+                        return@inItem TaskExecutionOutcome.FAILED
+                    }
+                    if (canPasteCount == 0) {
+                        Log.stall("蚂蚁新村👍[今日罚单已贴完]")
+                        markTicketDone()
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+
+                    val friendId = json.optString("friendUserId")
+                    if (friendId.isEmpty()) {
+                        Log.stall("没有更多可贴罚单的好友了。")
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+                    // 不在名单中或已处理过的好友不能让循环无限重复同一批候选。
+                    if (!visitedFriends.add(friendId)) {
+                        Log.stall("新村贴罚单候选[${UserMap.getMaskName(friendId)}]已处理，结束本轮巡逻。")
+                        return@inItem TaskExecutionOutcome.SUCCESS
+                    }
+
+                    var isStallTicket = stallTicketList.contains(friendId)
+                    if (stallTicketType.value == StallTicketType.DONT_TICKET) {
+                        isStallTicket = !isStallTicket
+                    }
+
+                    if (!isStallTicket) continue
+
+                    // 访问好友主页
+                    val homeJson = queryFriendHomeIfAvailable(friendId, "新村贴罚单") ?: continue
+
+                    val seatsMap = homeJson.getJSONObject("seatsMap")
+                    val keys = seatsMap.keys()
+
+                    while (keys.hasNext()) {
+                        if (Thread.currentThread().isInterrupted) {
+                            return@inItem TaskExecutionOutcome.CANCELLED
+                        }
+                        val key = keys.next()
+                        val propertyValue = seatsMap.get(key)
+
+                        if (propertyValue !is JSONObject || propertyValue.length() == 0) {
+                            continue
+                        }
+
+                        if (propertyValue.optBoolean("canOpenShop", false) ||
+                            propertyValue.optString("status") != "BUSY" ||
+                            !propertyValue.optBoolean("overTicketProtection", false)
+                        ) {
+                            continue
+                        }
+
+                        val rentLastUser = propertyValue.optString("rentLastUser")
+                        val ticketResponse =
+                            AntStallRpcCall.ticket(
+                                propertyValue.optString("rentLastBill"),
+                                propertyValue.optString("seatId"),
+                                propertyValue.optString("rentLastShop"),
+                                rentLastUser,
+                                propertyValue.optString("userId"),
+                            )
+
+                        val ticketJson = JSONObject(ticketResponse)
+                        if (!ticketJson.optBoolean("success")) {
+                            val failureText = pasteTicketFailureText(ticketJson)
+                            if (isPasteTicketLimitReached(failureText)) {
+                                Log.stall("蚂蚁新村👍[今日罚单已贴完]")
+                                markTicketDone()
+                                return@inItem TaskExecutionOutcome.SUCCESS
+                            }
+                            Log.error(
+                                TAG,
+                                "pasteTicket.ticket err: $failureText",
+                            )
+                            recordStallFailure()
+                            return@inItem TaskExecutionOutcome.FAILED
+                        }
+
+                        Log.stall("蚂蚁新村🚫在[${UserMap.getMaskName(friendId)}]贴罚单")
+                        MetricStore.add(MetricStore.Keys.STALL_TICKET_TODAY, 1L)
+                    }
                 }
+                TaskExecutionOutcome.SUCCESS
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is CancellationException) throw t
+                recordStallFailure()
+                Log.printStackTrace(TAG, "pasteTicket err:", t)
+                TaskExecutionOutcome.FAILED
             }
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "pasteTicket err:", t)
         }
+
+    private fun markTicketDone() {
+        Status.pasteTicketTime()
+        Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_TICKET_DONE)
     }
 
     private fun pasteTicketFailureText(ticketJson: JSONObject): String =
@@ -3460,6 +3723,77 @@ class AntStall : ModelTask() {
         }
     }
 
+    private fun isStallDonateDoneToday(): Boolean =
+        Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_DONATE_DONE) || !Status.canStallDonateToday()
+
+    private fun recordStallCoinFromResponse(json: JSONObject) {
+        fun parse(container: JSONObject?) {
+            val currentCoin = container?.optJSONObject("astUserInfoVO")?.optJSONObject("currentCoin") ?: return
+            val raw = currentCoin.opt("amount") ?: return
+            val amount = raw.toString().trim().toDoubleOrNull()?.toLong() ?: return
+            MetricStore.put(MetricStore.Keys.STALL_COIN, amount)
+        }
+        parse(json)
+        json.optJSONObject("resData")?.let(::parse)
+    }
+
+    private fun recordStallManureFromInfo(info: JSONObject) {
+        val raw = info.opt("manure") ?: return
+        val value = raw.toString().trim().toLongOrNull() ?: return
+        MetricStore.put(MetricStore.Keys.STALL_MANURE, value)
+    }
+
+    private fun reportStallItemOutcome(field: String, outcome: TaskExecutionOutcome) {
+        currentRunOutcomes?.put(field, outcome)
+        TaskExecutionReport.current()?.recordItemOutcome(ItemKey("AntStall", field), outcome)
+    }
+
+    private fun recordStallFailure() {
+        if (!ApplicationHookConstants.isOffline()) {
+            TaskExecutionReport.current()?.recordException()
+        }
+    }
+
+    private fun finishStallItemOutcomes(fallback: TaskExecutionOutcome) {
+        val outcomes = currentRunOutcomes ?: return
+        val switches =
+            listOf(
+                STALL_ITEM_AUTO_OPEN to stallAutoOpen,
+                STALL_ITEM_AUTO_CLOSE to stallAutoClose,
+                STALL_ITEM_AUTO_TICKET to stallAutoTicket,
+                STALL_ITEM_THROW_MANURE to stallThrowManure,
+                STALL_ITEM_INVITE_SHOP to stallInviteShop,
+                STALL_ITEM_ALLOW_REJECT to stallAllowOpenReject,
+                STALL_ITEM_AUTO_TASK to stallAutoTask,
+                STALL_ITEM_RECEIVE_AWARD to stallReceiveAward,
+                STALL_ITEM_DONATE to stallDonate,
+                STALL_ITEM_ROADMAP to roadmap,
+                STALL_ITEM_INVITE_REGISTER to stallInviteRegister,
+                STALL_ITEM_ASSIST to stallAssistFriend,
+            )
+        for ((field, modelField) in switches) {
+            if (modelField.value == true && field !in outcomes) {
+                reportStallItemOutcome(field, fallback)
+            }
+        }
+        val businessGroups =
+            listOf(
+                listOf("stallOpenType", "stallOpenList") to STALL_ITEM_AUTO_OPEN,
+                listOf("stallTicketType", "stallTicketList") to STALL_ITEM_AUTO_TICKET,
+                listOf("stallThrowManureType", "stallThrowManureList") to STALL_ITEM_THROW_MANURE,
+                listOf("stallInviteShopType", "stallInviteShopList") to STALL_ITEM_INVITE_SHOP,
+                listOf("stallWhiteList", "stallBlackList") to STALL_ITEM_ALLOW_REJECT,
+                listOf("stallInviteRegisterList") to STALL_ITEM_INVITE_REGISTER,
+                listOf("assistFriendList") to STALL_ITEM_ASSIST,
+            )
+        for ((fields, parent) in businessGroups) {
+            val parentOutcome = outcomes[parent] ?: fallback
+            for (field in fields) {
+                if (field !in outcomes) reportStallItemOutcome(field, parentOutcome)
+            }
+        }
+    }
+
     /**
      * 在指定小项上下文中执行 [block]。
      *
@@ -3477,10 +3811,19 @@ class AntStall : ModelTask() {
 
     companion object {
         private const val TAG = "AntStall"
-        // shop.list 被三个小项共用，调用点必须显式声明归属，风控才能屏蔽到具体小项。
+        // shop.list 被多个小项共用，调用点必须显式声明归属，风控才能屏蔽到具体小项。
         private const val STALL_ITEM_AUTO_OPEN = "stallAutoOpen"
         private const val STALL_ITEM_AUTO_CLOSE = "stallAutoClose"
         private const val STALL_ITEM_AUTO_TASK = "stallAutoTask"
+        private const val STALL_ITEM_AUTO_TICKET = "stallAutoTicket"
+        private const val STALL_ITEM_THROW_MANURE = "stallThrowManure"
+        private const val STALL_ITEM_INVITE_SHOP = "stallInviteShop"
+        private const val STALL_ITEM_ALLOW_REJECT = "stallAllowOpenReject"
+        private const val STALL_ITEM_INVITE_REGISTER = "stallInviteRegister"
+        private const val STALL_ITEM_ASSIST = "stallAssistFriend"
+        private const val STALL_ITEM_RECEIVE_AWARD = "stallReceiveAward"
+        private const val STALL_ITEM_DONATE = "stallDonate"
+        private const val STALL_ITEM_ROADMAP = "roadmap"
         private const val STALL_TASK_BLACKLIST_MODULE = "蚂蚁新村"
         private const val STALL_SIGN_TASK_TYPE = "ANTSTALL_SIGN_TODAY"
         private const val STALL_DAILY_QA_TASK_TYPE = "ANTSTALL_NORMAL_DAILY_QA"

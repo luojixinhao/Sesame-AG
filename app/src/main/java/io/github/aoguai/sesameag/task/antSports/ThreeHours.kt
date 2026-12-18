@@ -1,5 +1,6 @@
 package io.github.aoguai.sesameag.task.antSports
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
@@ -22,6 +23,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToLong
 import kotlin.random.Random
 
 internal object ThreeHours {
@@ -30,8 +32,11 @@ internal object ThreeHours {
     private val running = AtomicBoolean()
     private val scheduledCredentials = ConcurrentHashMap<AccountSessionIdentity, Long>()
 
+    private fun donateEnabled(sports: AntSports): Boolean =
+        sports.threeHoursDonate.value == true && (sports.threeHoursDonateCount.value ?: 1) != 0
+
     private fun enabled(sports: AntSports): Boolean = sports.isEnable() &&
-        (sports.threeHoursDonate.value == true || sports.threeHoursVote.value == true ||
+        (donateEnabled(sports) || sports.threeHoursVote.value == true ||
             sports.threeHoursWish.value == true || sports.threeHoursSteps.value == true)
 
     fun onSessionChanged() {
@@ -141,7 +146,7 @@ internal object ThreeHours {
         }
 
         private fun allowed(kind: String): Boolean = sports.isEnable() && when (kind) {
-            "donate" -> sports.threeHoursDonate.value == true
+            "donate" -> donateEnabled(sports)
             "vote" -> sports.threeHoursVote.value == true
             "wish" -> sports.threeHoursWish.value == true
             "steps" -> sports.threeHoursSteps.value == true
@@ -149,6 +154,7 @@ internal object ThreeHours {
         }
 
         fun run(): TaskExecutionOutcome {
+            recordAccountMetrics(account)
             val initialHours = hours(account)
             var failed = false
             for (kind in listOf("donate", "vote", "wish", "steps")) {
@@ -183,9 +189,18 @@ internal object ThreeHours {
             sports.cancelPersistentChildTask(CHILD_ID)
             if (failed) return TaskExecutionOutcome.FAILED
             account = rpc.account()
+            recordAccountMetrics(account)
             logInfo("公益账户：${hours(account)}小时，爱能待领取${account.optLong("unCollectLoveBeanNum")}；本轮公益时变化" +
                 String.format(Locale.ROOT, "%.2f", hours(account) - initialHours))
             return if (waiting) TaskExecutionOutcome.SKIPPED else TaskExecutionOutcome.SUCCESS
+        }
+
+        private fun recordAccountMetrics(value: JSONObject) {
+            runCatching {
+                val charityTime = hours(value)
+                MetricStore.put(MetricStore.Keys.SPORTS_CHARITY_HOURS, (charityTime * 100.0).roundToLong())
+                MetricStore.put(MetricStore.Keys.SPORTS_LOVE_BEAN, value.optLong("unCollectLoveBeanNum", 0L))
+            }
         }
 
         private fun donate() {
@@ -197,7 +212,12 @@ internal object ThreeHours {
                         logInfo("今日捐赠已无公益时奖励，停止自动捐赠")
                         return
                     }
-                } else if (count >= configuredCount) return
+                } else if (count >= configuredCount) {
+                    AccountSessionCoordinator.withCurrentSession(identity) {
+                        Status.setFlagToday(StatusFlags.FLAG_THREE_HOURS_DONATE_DONE)
+                    }
+                    return
+                }
                 if (!credential.data.has("csrf")) {
                     waiting = true
                     ThreeHoursSession.prompt(identity, donationParametersMissing = true)
@@ -243,6 +263,10 @@ internal object ThreeHours {
                     val projectCountKey = "${StatusFlags.FLAG_THREE_HOURS_DONATE_COUNT}::$projectId"
                     Status.setIntFlagToday(projectCountKey, (Status.getIntFlagToday(projectCountKey) ?: 0) + 1)
                     Status.setIntFlagToday(StatusFlags.FLAG_THREE_HOURS_DONATE_COUNT, count + 1)
+                    MetricStore.put(MetricStore.Keys.SPORTS_DONATE_COUNT_TODAY, (count + 1).toLong())
+                    if (configuredCount > 0 && count + 1 >= configuredCount) {
+                        Status.setFlagToday(StatusFlags.FLAG_THREE_HOURS_DONATE_DONE)
+                    }
                 }
                 logInfo("健康能量捐赠[$projectId]成功：${project.getLong("copies")}份")
                 val rewards = receipt.optJSONArray("rewards")
@@ -359,6 +383,7 @@ internal object ThreeHours {
                 AccountSessionCoordinator.withCurrentSession(identity) {
                     Status.setFlagToday(StatusFlags.FLAG_THREE_HOURS_STEPS_DONE, expectedUserId = identity.userId)
                 }
+                MetricStore.put(MetricStore.Keys.SPORTS_THREE_HOURS_STEPS_TODAY, steps.getLong("donatedSteps").coerceAtLeast(0L))
                 logInfo("今日捐步已完成或达到上限：已捐${steps.getLong("donatedSteps")}步，剩余${steps.getLong("remainSteps")}步")
                 return
             }
@@ -371,6 +396,7 @@ internal object ThreeHours {
             steps = rpc.steps()
             check(steps.getString("alipayUserId") == identity.userId) { "公益捐步返回的账号与当前账号不一致" }
             check(steps.optBoolean("allDonated") || steps.getLong("donatedSteps") >= today) { "今日捐步未确认达到本次提交步数" }
+            MetricStore.put(MetricStore.Keys.SPORTS_THREE_HOURS_STEPS_TODAY, steps.getLong("donatedSteps").coerceAtLeast(0L))
             confirm(key, record)
         }
 

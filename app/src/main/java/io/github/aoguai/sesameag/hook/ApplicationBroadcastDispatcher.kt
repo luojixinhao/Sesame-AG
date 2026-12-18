@@ -710,7 +710,10 @@ internal object ApplicationBroadcastDispatcher {
                     val task = CustomTask.valueOf(normalizedTaskName)
                     val extraParams = HashMap<String, Any>()
                     when (task) {
-                        CustomTask.FOREST_WHACK_MOLE -> {
+                        CustomTask.FOREST_WHACK_MOLE,
+                        CustomTask.FARM_SEND_BACK_ANIMAL,
+                        CustomTask.FARM_GAME_LOGIC,
+                        CustomTask.FARM_CHOUCHOULE -> {
                             Unit
                         }
 
@@ -747,10 +750,6 @@ internal object ApplicationBroadcastDispatcher {
                         CustomTask.RESERVE -> {
                             Unit
                         }
-
-                        else -> {
-                            record(TAG, "❌ 无效的任务指令: $taskName")
-                        }
                     }
                     if (!WorkflowRootGuard.hasRoot(forceRefresh = true, reason = "manual_task")) {
                         record(TAG, "⛔ 未检测到可用执行权限，忽略手动任务指令: $taskName")
@@ -760,7 +759,7 @@ internal object ApplicationBroadcastDispatcher {
                         record(TAG, "⛔ 必需权限或使用协议未就绪，忽略手动任务指令: $taskName")
                         return@execute
                     }
-                    ManualTask.runSingle(task, extraParams)
+                    ManualTask.run(listOf(task), extraParams)
                 } catch (e: Exception) {
                     record(TAG, "❌ 无效的任务指令: $taskName -> ${e.message}")
                 }
@@ -775,7 +774,12 @@ internal object ApplicationBroadcastDispatcher {
                 }
                 for (model in Model.modelArray) {
                     if (model is ManualTaskModel) {
-                        model.startTask(true, 1)
+                        val job = model.startManualTask(rounds = 1)
+                        if (job == null) {
+                            record(TAG, "⚠️ 手动调度任务正在运行或无法启动")
+                        } else {
+                            job.await()
+                        }
                         break
                     }
                 }

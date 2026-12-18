@@ -127,8 +127,7 @@ object ConfigV3Adapter {
         config.advanced.forEach { (field, value) ->
             if (field !in ConfigFieldPolicy.ADVANCED_BASE_FIELDS) return@forEach
             base?.fields?.get(field)?.let { target ->
-                runCatching { target.setConfigValue(value) }
-                    .onSuccess { changed++ }
+                if (applySerializedValue(target, value)) changed++
             }
         }
 
@@ -136,8 +135,7 @@ object ConfigV3Adapter {
         config.preferences.forEach { (field, value) ->
             if (field !in ConfigFieldPolicy.PREFERENCE_BASE_FIELDS) return@forEach
             base?.fields?.get(field)?.let { target ->
-                runCatching { target.setConfigValue(value) }
-                    .onSuccess { changed++ }
+                if (applySerializedValue(target, value)) changed++
             }
         }
 
@@ -147,16 +145,14 @@ object ConfigV3Adapter {
             module.features.forEach { (field, value) -> setValue(code, field, value) }
             module.advanced.forEach { (field, value) ->
                 val target = models[code]?.fields?.get(field) ?: return@forEach
-                runCatching { target.setConfigValue(value) }
-                    .onSuccess { changed++ }
+                if (applySerializedValue(target, value)) changed++
             }
         }
 
         // 4. 可选 AI / 手动任务
         config.optional.ai.forEach { (field, value) ->
             val target = models[ANSWER_AI]?.fields?.get(field) ?: return@forEach
-            runCatching { target.setConfigValue(value) }
-                .onSuccess { changed++ }
+            if (applySerializedValue(target, value)) changed++
         }
         config.optional.manual.forEach { (field, value) -> setValue(MANUAL_TASK, field, value) }
 
@@ -367,6 +363,29 @@ object ConfigV3Adapter {
         putField(base, "externalConfigWatchEnabled", developer.path("externalConfigWatchEnabled").asBoolean(true))
 
         return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(out)
+    }
+
+    /**
+     * v3 的 advanced/preferences/ai 值通常是 JSON 字符串（如 `"sk-test"` / `1024` / `true`）。
+     * 直接交给 setConfigValue 会把外层引号一起写进字符串字段，这里先解码再写入模型字段。
+     */
+    private fun applySerializedValue(target: ModelField<*>, raw: String): Boolean {
+        val decoded = decodeV3Value(raw) ?: return false
+        val before = target.value?.let { JsonUtil.formatJson(it) }.orEmpty()
+        if (runCatching { target.setObjectValue(decoded) }.isFailure) return false
+        val after = target.value?.let { JsonUtil.formatJson(it) }.orEmpty()
+        return before != after
+    }
+
+    private fun decodeV3Value(raw: String): Any? {
+        val node = runCatching { JsonUtil.copyMapper().readTree(raw) }.getOrNull() ?: return raw
+        return when {
+            node.isNull || node.isMissingNode -> null
+            node.isTextual -> node.asText()
+            node.isBoolean -> node.asBoolean()
+            node.isNumber -> if (node.isIntegralNumber) node.asInt() else node.asDouble()
+            else -> raw
+        }
     }
 
     private fun fieldValue(model: JsonNode?, code: String): JsonNode? {

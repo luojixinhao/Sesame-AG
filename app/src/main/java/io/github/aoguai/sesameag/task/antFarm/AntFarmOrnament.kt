@@ -40,7 +40,9 @@ internal fun AntFarm.runOrdinaryOrnamentTasks() {
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
+        if (t is InterruptedException) throw t
         Log.printStackTrace("AntFarm", "普通套装任务失败", t)
+        recordFarmFailure()
     }
 }
 

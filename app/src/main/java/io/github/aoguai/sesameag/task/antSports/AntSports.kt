@@ -5,6 +5,7 @@ import io.github.aoguai.sesameag.task.antFarm.AntFarmRpcCall
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.util.Base64
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.entity.MapperEntity
@@ -621,6 +622,7 @@ class AntSports : ModelTask() {
                         Log.sports(
                             "同步步数🏃🏻‍♂️[Hook][原始${originStep}步 + 自定义${targetStep - originStep}步 = ${targetStep}步]"
                         )
+                        recordStepTargetMetric(targetStep)
                     }
                     targetStep
                 } else {
@@ -1032,6 +1034,7 @@ class AntSports : ModelTask() {
             ResChecker.checkRes(TAG, "运动能量兑换下单失败:", orderResp)
         ) {
             val purchaseType = extractSportsItemMallData(orderResp).optString("purchaseType").ifBlank { "purePoint" }
+            MetricStore.add(MetricStore.Keys.SPORTS_EXCHANGE_TODAY, 1L)
             Log.sports("运动能量兑换🎁兑换[${verifiedCandidate.item.name}]#$purchaseType")
             runCatching {
                 AntSportsRpcCall.NeverlandRpcCall.collectExchangeData(cityCode = verifiedCandidate.cityCode)
@@ -1429,6 +1432,7 @@ class AntSports : ModelTask() {
                             ?: cachedOriginDailyStep.takeIf { it >= 0 }
                             ?: 0
                         val targetStep = resolveTargetDailyStep(originStep)
+                        recordStepTargetMetric(targetStep)
                         if (targetStep <= originStep) {
                             Log.sports("同步步数无需处理[原始=${originStep}步, 自定义=${customStep}步, 目标=${targetStep}步]"
                             )
@@ -1559,10 +1563,16 @@ class AntSports : ModelTask() {
             return
         }
         runCatching {
-            io.github.aoguai.sesameag.core.state.MetricStore.putMax(
-                io.github.aoguai.sesameag.core.state.MetricStore.Keys.SPORTS_TODAY_STEPS,
-                step.toLong(),
-            )
+            MetricStore.putMax(MetricStore.Keys.SPORTS_TODAY_STEPS, step.toLong())
+        }
+    }
+
+    private fun recordStepTargetMetric(targetStep: Int) {
+        if (targetStep <= 0) {
+            return
+        }
+        runCatching {
+            MetricStore.put(MetricStore.Keys.SPORTS_STEP_TARGET, targetStep.toLong())
         }
     }
 
@@ -1906,6 +1916,11 @@ class AntSports : ModelTask() {
         }
         if (ApplicationHookConstants.isOffline()) return
         motionDailyQuiz()
+        if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_DAILY_TASKS_DONE) &&
+            Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_MOTION_DAILY_QUIZ_DONE)
+        ) {
+            Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_TASKS_ALL_DONE)
+        }
     }
 
     private fun sportsTaskPanel() {
@@ -2038,7 +2053,9 @@ class AntSports : ModelTask() {
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
             val taskDetail = item.raw ?: return missingRawResult(item, "receive")
             val result = receiveTaskReward(taskDetail, item.title)
-            val changeAmount = result.raw.takeIf { it.isNotBlank() }?.let(::JSONObject)
+            val changeAmount = result.raw.takeIf { it.isNotBlank() }
+                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                ?.let { unwrapSportsRpcPayload(it) }
                 ?.optJSONObject("data")?.optString("changeAmount")?.toBigDecimalOrNull()
             val prizeAmount = taskDetail.optString("prizeAmount").toBigDecimalOrNull()
             if (result.failureType == TaskRpcFailureType.TERMINAL_DONE ||
@@ -2441,7 +2458,11 @@ class AntSports : ModelTask() {
             val receipt = JSONObject(String(Base64.decode(collectedPacket.getString("content"), Base64.DEFAULT), Charsets.UTF_8))
             check(receipt.optBoolean("collectEnergy")) { "绿色能量收取未确认: $receipt" }
             Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_MOTION_QUIZ_GREEN_CONFIRMED)
-            Log.sports("运动问答绿色能量已领取[${detail.optInt("energy")}g][bubbleId=$bubbleId]")
+            val greenEnergy = detail.optInt("energy", 0)
+            if (greenEnergy > 0) {
+                MetricStore.add(MetricStore.Keys.SPORTS_QUIZ_GREEN_ENERGY_TODAY, greenEnergy.toLong())
+            }
+            Log.sports("运动问答绿色能量已领取[${greenEnergy}g][bubbleId=$bubbleId]")
             return true
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
@@ -2571,6 +2592,14 @@ class AntSports : ModelTask() {
 
             if (isSportsRpcSuccess(resultData)) {
                 Log.sports("做任务得能量🎈[$taskName] +$prizeAmount 能量")
+                val dataObj = unwrapSportsRpcPayload(resultData).optJSONObject("data")
+                dataObj?.optString("changeAmount")?.toLongOrNull()?.takeIf { it > 0 }?.let {
+                    MetricStore.add(MetricStore.Keys.SPORTS_ENERGY_GAINED_TODAY, it)
+                }
+                dataObj?.optString("balance")?.toLongOrNull()?.takeIf { it >= 0 }?.let {
+                    MetricStore.put(MetricStore.Keys.SPORTS_ENERGY_BALANCE, it)
+                }
+                MetricStore.add(MetricStore.Keys.SPORTS_TASK_REWARD_TODAY, 1L)
                 TaskFlowActionResult.success(
                     refreshAfterAction = true,
                     progressChanged = false,
@@ -2607,6 +2636,7 @@ class AntSports : ModelTask() {
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 message = e.message.orEmpty(),
@@ -2766,6 +2796,7 @@ class AntSports : ModelTask() {
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                 message = e.message.orEmpty(),
@@ -2808,6 +2839,7 @@ class AntSports : ModelTask() {
                 false
             }
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             Log.error(TAG, "做任务得能量🎈[签到异常：$taskName，错误：${e.message}]")
             false
         }
@@ -3270,6 +3302,12 @@ class AntSports : ModelTask() {
                 val changeAmount =
                     dataObj?.optString("changeAmount", candidate.coinAmount.toString()) ?: candidate.coinAmount.toString()
                 val balance = dataObj?.optString("balance", "") ?: ""
+                changeAmount.toLongOrNull()?.takeIf { it > 0 }?.let {
+                    MetricStore.add(MetricStore.Keys.SPORTS_ENERGY_GAINED_TODAY, it)
+                }
+                balance.toLongOrNull()?.takeIf { it >= 0 }?.let {
+                    MetricStore.put(MetricStore.Keys.SPORTS_ENERGY_BALANCE, it)
+                }
                 Log.sports(
                     "运动首页任务[领取奖励：${candidate.sourceName}，taskId=${candidate.taskId}，recordId=${candidate.recordId}，coin=$changeAmount，balance=${balance.ifBlank { "unknown" }}]"
                 )
@@ -3322,7 +3360,16 @@ class AntSports : ModelTask() {
             )
             return null
         }
+        recordClubHomeMetrics(clubHomeData)
         return clubHomeData
+    }
+
+    private fun recordClubHomeMetrics(clubHomeData: JSONObject) {
+        val balance = unwrapSportsRpcPayload(clubHomeData)
+            .optJSONObject("assetsInfo")?.optInt("energyBalance", -1) ?: -1
+        if (balance >= 0) {
+            MetricStore.put(MetricStore.Keys.SPORTS_CLUB_ENERGY_BALANCE, balance.toLong())
+        }
     }
 
     private fun findNextTrainTarget(
@@ -3711,10 +3758,14 @@ class AntSports : ModelTask() {
                         val subscribeConfig = signData.optJSONObject("subscribeConfig") ?: JSONObject()
                         val expireDays = subscribeConfig.optString("subscribeExpireDays", "未知")
                         val toast = signData.optString("toast", "")
+                        val rewardAmount = signData.optInt("coinAmount", signJo.optInt("coinAmount", coinAmount))
+                        if (rewardAmount > 0) {
+                            MetricStore.add(MetricStore.Keys.SPORTS_ENERGY_GAINED_TODAY, rewardAmount.toLong())
+                        }
 
                         Log.sports(
                             "做任务得能量🎈[签到${expireDays}天|" +
-                                coinAmount + "能量，" + toast + "💰]"
+                                rewardAmount + "能量，" + toast + "💰]"
                         )
                     } else {
                         handleSportsCheckInFailure("执行签到", signJo)
@@ -3728,6 +3779,7 @@ class AntSports : ModelTask() {
                 Log.sports("运动签到未找到今日签到配置，今日不再重复触发")
             }
         } catch (e: Exception) {
+            if (e is CancellationException || e is InterruptedException) throw e
             Log.printStackTrace(TAG, "sportsCheck_in err", e)
         }
     }
@@ -3777,6 +3829,9 @@ class AntSports : ModelTask() {
                     val coinAmount = jo.getInt("coinAmount")
                     val res = JSONObject(AntSportsRpcCall.receiveCoinAsset(assetId, coinAmount))
                     if (ResChecker.checkRes(TAG, res)) {
+                        if (coinAmount > 0) {
+                            MetricStore.add(MetricStore.Keys.SPORTS_COIN_COLLECTED_TODAY, coinAmount.toLong())
+                        }
                         Log.sports("收集金币💰[$coinAmount 个]")
                     } else {
                         Log.sports("首页收集金币 $res")
@@ -3789,6 +3844,7 @@ class AntSports : ModelTask() {
                 Log.sports(s)
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "receiveCoinAsset err:", t)
         }
     }
@@ -3894,6 +3950,7 @@ class AntSports : ModelTask() {
                 }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "walk err:", t)
         }
     }
@@ -5286,6 +5343,7 @@ class AntSports : ModelTask() {
                 val walkDonateHomeModel = jo.optJSONObject("walkDonateHomeModel") ?: return
                 val walkUserInfoModel = walkDonateHomeModel.optJSONObject("walkUserInfoModel")
                 if (isWalkDonationConfirmed(walkUserInfoModel)) {
+                    recordWalkDonatedStepsMetric(produceQuantity)
                     Status.exchangeToday(UserMap.currentUid ?: return)
                     return
                 }
@@ -5312,6 +5370,7 @@ class AntSports : ModelTask() {
                         ?.optJSONObject("walkUserInfoModel")
                     if (isWalkDonationConfirmed(refreshedUserInfo)) {
                         Log.sports("捐出活动❤️[$userCount 步]#兑换$amount 元公益金，已由首页刷新确认")
+                        recordWalkDonatedStepsMetric(maxOf(userCount, produceQuantity))
                         Status.exchangeToday(UserMap.currentUid ?: return)
                     } else {
                         Log.sports("捐步兑换动作已返回，但首页刷新未确认 exchangeFlag/alreadyDonate，等待下轮查询")
@@ -5323,8 +5382,16 @@ class AntSports : ModelTask() {
                 Log.sports(jo.optString("resultDesc", s))
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "queryWalkStep err:", t)
         }
+    }
+
+    private fun recordWalkDonatedStepsMetric(steps: Int) {
+        if (steps <= 0) {
+            return
+        }
+        MetricStore.putMax(MetricStore.Keys.SPORTS_DONATED_STEPS, steps.toLong())
     }
 
     private fun isWalkDonationConfirmed(walkUserInfoModel: JSONObject?): Boolean {
@@ -5370,6 +5437,7 @@ class AntSports : ModelTask() {
                     val task = userTaskList.optJSONObject(i)
                     val status = task?.optString("status").orEmpty()
                     if (status.isBlank()) {
+                        allSettled = false
                         Log.error(TAG, "文体每日任务条目缺少状态[index=$i] raw=${userTaskList.opt(i)}")
                         continue
                     }
@@ -5378,6 +5446,7 @@ class AntSports : ModelTask() {
                     val bizType = taskInfo?.optString("bizType").orEmpty()
                     val taskId = taskInfo?.optString("taskId").orEmpty()
                     if (taskInfo == null || bizType.isBlank() || taskId.isBlank()) {
+                        allSettled = false
                         Log.error(TAG, "文体每日任务缺少bizType/taskId raw=$task")
                         continue
                     }
@@ -6172,7 +6241,12 @@ class AntSports : ModelTask() {
                     val task = userTaskList.optJSONObject(i)
                     val status = task?.optString("status").orEmpty()
                     if (status.isBlank()) {
+                        allSettled = false
                         Log.error(TAG, "文体中心领奖条目缺少状态[index=$i] raw=${userTaskList.opt(i)}")
+                        continue
+                    }
+                    if (status == "TODO") {
+                        allSettled = false
                         continue
                     }
                     if (status != "COMPLETED") continue
@@ -6180,6 +6254,7 @@ class AntSports : ModelTask() {
                     val taskInfo = task?.optJSONObject("taskInfo")
                     val taskId = taskInfo?.optString("taskId").orEmpty()
                     if (taskInfo == null || userTaskId.isBlank() || taskId.isBlank()) {
+                        allSettled = false
                         Log.error(TAG, "文体中心领奖缺少taskId/userTaskId raw=$task")
                         continue
                     }
@@ -6211,6 +6286,7 @@ class AntSports : ModelTask() {
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException || t is InterruptedException) throw t
+                    allSettled = false
                     Log.printStackTrace(TAG, "userTaskRightsReceive item err[index=$i]", t)
                 }
             }
@@ -6280,7 +6356,8 @@ class AntSports : ModelTask() {
                     continue
                 }
 
-                val amount = responseJson.optJSONObject("data")
+                val dataObj = unwrapSportsRpcPayload(responseJson).optJSONObject("data")
+                val amount = dataObj
                     ?.optString("changeAmount", "0")
                     ?.toIntOrNull()
                     ?: 0
@@ -6298,10 +6375,19 @@ class AntSports : ModelTask() {
                     } else if (maxCount != null) {
                         Log.sports("训练好友0金币计数: $zeroTrainCoinCount/$maxCount")
                     }
+                } else {
+                    if ((Status.getIntFlagToday(StatusFlags.FLAG_ANTSPORTS_TRAIN_FRIEND_ZERO_COIN_COUNT) ?: 0) != 0) {
+                        Status.setIntFlagToday(StatusFlags.FLAG_ANTSPORTS_TRAIN_FRIEND_ZERO_COIN_COUNT, 0)
+                    }
+                    MetricStore.add(MetricStore.Keys.SPORTS_COIN_COLLECTED_TODAY, amount.toLong())
+                }
+                dataObj?.optString("balance")?.toLongOrNull()?.takeIf { it >= 0 }?.let {
+                    MetricStore.put(MetricStore.Keys.SPORTS_ENERGY_BALANCE, it)
                 }
 
             }
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "collectClubBubbleRewardsFromRoom 异常:", t)
         }
     }
@@ -6469,6 +6555,7 @@ class AntSports : ModelTask() {
                 }
                 val trainInfo = refreshedMember?.optJSONObject("trainInfo")
                 if (trainInfo?.optBoolean("training", false) == true) {
+                    MetricStore.add(MetricStore.Keys.SPORTS_TRAIN_FRIEND_TODAY, 1L)
                     Log.sports("训练好友[训练状态已回查][friend=${trainTarget.userName}]" +
                         "[production=${trainInfo.optString("production", "未返回")}]")
                 } else {
@@ -6564,6 +6651,7 @@ class AntSports : ModelTask() {
 
                     if (isSportsRpcSuccess(buyMemberResponse)) {
                         boughtAny = true
+                        MetricStore.add(MetricStore.Keys.SPORTS_ROB_FRIEND_TODAY, 1L)
                         val userName = UserMap.getMaskName(candidate.originBossId) ?: candidate.originBossId
                         Log.sports("抢购好友🥋[成功:将 $userName 抢回来，消耗${realPrice}能量]")
                         clubHomeJson = queryClubHomeForBattle() ?: return
@@ -6687,6 +6775,7 @@ class AntSports : ModelTask() {
             )
             return null
         }
+        recordClubHomeMetrics(clubHomeJson)
         return clubHomeJson
     }
 
@@ -6977,6 +7066,13 @@ class AntSports : ModelTask() {
             return max(max(direct, floating), nestedFloating).takeIf { it > 0 } ?: defaultSeconds
         }
 
+        private fun recordNeverlandSignDays(signInfo: JSONObject) {
+            val days = signInfo.optInt("continuitySignedDayCount", -1)
+            if (days > 0) {
+                MetricStore.put(MetricStore.Keys.SPORTS_NEVERLAND_SIGN_DAYS, days.toLong())
+            }
+        }
+
         /**
          * @brief 健康岛任务入口
          */
@@ -7003,6 +7099,12 @@ class AntSports : ModelTask() {
                     if (ApplicationHookConstants.isOffline()) return
                     // 5. 捡泡泡
                     neverlandPickAllBubble()
+                    if (Status.hasFlagToday(StatusFlags.FLAG_NEVERLAND_SIGN_DONE) &&
+                        Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE) &&
+                        Status.hasFlagToday(StatusFlags.FLAG_NEVERLAND_LIGHT_FEEDS_DONE)
+                    ) {
+                        Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_TASK_DONE)
+                    }
                 }
                 if (ApplicationHookConstants.isOffline()) return
 
@@ -7054,6 +7156,7 @@ class AntSports : ModelTask() {
                 if (signInfo != null && signInfo.optBoolean("signedToday", false)) {
                     Log.sports("今日已签到 ✔ 连续：${signInfo.optInt("continuitySignedDayCount")} 天"
                     )
+                    recordNeverlandSignDays(signInfo)
                     Status.setFlagToday(StatusFlags.FLAG_NEVERLAND_SIGN_DONE)
                     return
                 }
@@ -7079,6 +7182,7 @@ class AntSports : ModelTask() {
                 val rewardType = reward?.optString("rewardType", "") ?: ""
                 val signInfoAfter = signData.optJSONObject("continuousSignInfo")
                 val newContinuity = signInfoAfter?.optInt("continuitySignedDayCount", -1) ?: -1
+                signInfoAfter?.let(::recordNeverlandSignDays)
 
                 Log.sports(
                     "健康岛签到成功 🎉 +" + rewardAmount + rewardType +
@@ -7101,7 +7205,11 @@ class AntSports : ModelTask() {
         fun loopHandleTaskCenter() {
             if (ApplicationHookConstants.isOffline() || neverlandTask.value != true) return
             cancelPersistentChildTask("healthIslandCenter")
-            TaskFlowEngine(object : TaskFlowAdapter {
+            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE)) {
+                Log.sports("健康岛任务大厅今日已完成，跳过")
+                return
+            }
+            val result = TaskFlowEngine(object : TaskFlowAdapter {
                 override val moduleName = SPORTS_TASK_BLACKLIST_MODULE
                 override val flowName = "健康岛任务大厅"
                 override val continueCurrentRoundOnRetryableFailure = true
@@ -7192,6 +7300,10 @@ class AntSports : ModelTask() {
                 override fun logInfo(message: String) = Log.sports(message)
                 override fun logError(message: String) = Log.error(TAG, message)
             }).run()
+            if (result.completed) {
+                Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE)
+                Log.sports("健康岛任务大厅今日已确认完成")
+            }
         }
 
         /**
@@ -7574,7 +7686,11 @@ class AntSports : ModelTask() {
         fun handleHealthIslandTask() {
             if (ApplicationHookConstants.isOffline() || neverlandTask.value != true) return
             cancelPersistentChildTask("healthIsland")
-            TaskFlowEngine(object : TaskFlowAdapter {
+            if (Status.hasFlagToday(StatusFlags.FLAG_NEVERLAND_LIGHT_FEEDS_DONE)) {
+                Log.sports("健康岛浏览任务今日已完成，跳过")
+                return
+            }
+            val result = TaskFlowEngine(object : TaskFlowAdapter {
                 override val moduleName = SPORTS_TASK_BLACKLIST_MODULE
                 override val flowName = "健康岛浏览任务"
                 override val continueCurrentRoundOnRetryableFailure = true
@@ -7626,6 +7742,10 @@ class AntSports : ModelTask() {
                 override fun logInfo(message: String) = Log.sports(message)
                 override fun logError(message: String) = Log.error(TAG, message)
             }).run()
+            if (result.completed) {
+                Status.setFlagToday(StatusFlags.FLAG_NEVERLAND_LIGHT_FEEDS_DONE)
+                Log.sports("健康岛浏览任务今日已确认完成")
+            }
         }
 
         private fun queryHealthIslandFeedTaskInfos(): List<JSONObject>? {
@@ -8115,6 +8235,12 @@ class AntSports : ModelTask() {
                                 val data = unwrapSportsRpcPayload(pick).optJSONObject("data")
                                 val changeAmount = data?.optString("changeAmount", "0") ?: "0"
                                 val balance = data?.optString("balance", "0") ?: "0"
+                                changeAmount.toLongOrNull()?.takeIf { it > 0 }?.let {
+                                    MetricStore.add(MetricStore.Keys.SPORTS_ENERGY_GAINED_TODAY, it)
+                                }
+                                balance.toLongOrNull()?.takeIf { it >= 0 }?.let {
+                                    MetricStore.put(MetricStore.Keys.SPORTS_ENERGY_BALANCE, it)
+                                }
                                 if (changeAmount == "0") {
                                     Log.sports("健康岛 · 本次未获得任何能量")
                                 } else {
@@ -8277,6 +8403,7 @@ class AntSports : ModelTask() {
             var currentSteps = Status.getIntFlagToday(StatusFlags.FLAG_NEVERLAND_STEP_COUNT) ?: 0
             val newSteps = currentSteps + addedSteps
             Status.setIntFlagToday(StatusFlags.FLAG_NEVERLAND_STEP_COUNT, newSteps)
+            MetricStore.put(MetricStore.Keys.SPORTS_NEVERLAND_BUILD_TODAY, newSteps.toLong())
             Log.sports(
                 String.format(
                     "建造次数增加: +%d 次, 当前总计 %d/%s 次",
@@ -8350,8 +8477,10 @@ class AntSports : ModelTask() {
         }
 
         private fun neverlandAutoTask() {
-            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_ENERGY_LIMIT)) {
-                Log.sports("健康岛 · 今日已判定能量不足以单倍建造，跳过自动建造")
+            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE) ||
+                Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_ENERGY_LIMIT)
+            ) {
+                Log.sports("健康岛 · 今日自动建造已结束，跳过")
                 return
             }
             try {
@@ -8407,6 +8536,7 @@ class AntSports : ModelTask() {
 
                 val remainSteps = checkDailyStepLimit()
                 if (remainSteps != null && remainSteps <= 0) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
                     Log.sports("今日健康岛建造次数已达本地上限, 任务结束")
                     return
                 }
@@ -8459,6 +8589,9 @@ class AntSports : ModelTask() {
                 } else {
                     val balance = energyResp.getJSONObject("data").optInt("balance", 0)
                     Log.sports("当前剩余能量: $balance")
+                    if (balance >= 0) {
+                        MetricStore.put(MetricStore.Keys.SPORTS_ENERGY_BALANCE, balance.toLong())
+                    }
                     balance
                 }
             } catch (t: Throwable) {
@@ -8571,6 +8704,10 @@ class AntSports : ModelTask() {
                         chooseAvailableMap(source = source)
                         break
                     }
+                }
+                if (remainingWalkCount != null && remainingWalkCount <= 0) {
+                    Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
+                    Log.sports("[$mapName] 今日健康岛建造次数已达本地上限")
                 }
                 Log.sports("自动走路任务完成 ✓")
             } catch (t: Throwable) {
@@ -8894,6 +9031,7 @@ class AntSports : ModelTask() {
             var leftEnergy = leftEnergyInit
             var currentMapName = mapName
             val blockedMultis = mutableSetOf<Int>()
+            var emptyBuildDataCount = 0
             try {
                 Log.sports(String.format("开始执行建造任务, 地图: %s", mapId))
 
@@ -8966,6 +9104,7 @@ class AntSports : ModelTask() {
                             Log.sports("健康岛[$currentMapName]单倍能量不足[balance=$leftEnergy, oneBuildEnergy=$oneBuildEnergy]，今日停止建造"
                             )
                             Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_ENERGY_LIMIT)
+                            Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
                         } else if (remainSteps == null) {
                             Log.sports("健康岛[$currentMapName]无可用建造倍数，停止本轮建造")
                         } else {
@@ -8993,11 +9132,13 @@ class AntSports : ModelTask() {
                             }
                             Log.sports("健康岛[$currentMapName]单倍建造受限[code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg]")
                             Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_ENERGY_LIMIT)
+                            Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
                             return
                         }
                         if (isNeverlandBuildTimesLimit(errorCode, errorMsg)) {
                             Log.sports("健康岛[$currentMapName]建造受限[code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg]，停止当前岛屿建造"
                             )
+                            Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
                             return
                         }
                         Log.error(
@@ -9009,9 +9150,15 @@ class AntSports : ModelTask() {
 
                     val buildData = buildResp.optJSONObject("data")
                     if (buildData == null || buildData.length() == 0) {
+                        emptyBuildDataCount++
+                        if (emptyBuildDataCount >= 3) {
+                            Log.error(TAG, "健康岛[$currentMapName]连续${emptyBuildDataCount}次建造响应数据为空，停止本轮建造")
+                            return
+                        }
                         Log.sports("build响应数据为空，刷新地图状态后继续判断")
                         continue
                     }
+                    emptyBuildDataCount = 0
 
                     val stepIncrease = calculateBuildSteps(buildData, multiNum)
                     val totalSteps = recordStepIncrease(stepIncrease)
@@ -9035,6 +9182,8 @@ class AntSports : ModelTask() {
                         neverlandPickAllBubble(source)
                     }
                 }
+                Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_NEVERLAND_GRID_DONE)
+                Log.sports("健康岛[$currentMapName]今日建造次数已达本地上限")
                 handleFinishedMapAfterBuildLimit(branchId, mapId, currentMapName, source)
                 Log.sports("自动建造任务完成 ✓")
             } catch (t: Throwable) {

@@ -3,9 +3,15 @@ package io.github.aoguai.sesameag.core.guard
 import io.github.aoguai.sesameag.core.catalog.ItemCatalog
 import io.github.aoguai.sesameag.core.catalog.ItemKey
 import io.github.aoguai.sesameag.core.catalog.ItemTier
+import io.github.aoguai.sesameag.core.catalog.isEnabledBusinessField
+import io.github.aoguai.sesameag.core.catalog.isGateOpen
 import io.github.aoguai.sesameag.core.state.ItemStateStore
+import io.github.aoguai.sesameag.data.Status
+import io.github.aoguai.sesameag.data.TodayFlagRegistry
 import io.github.aoguai.sesameag.model.Model
 import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
+import io.github.aoguai.sesameag.util.maps.UserMap
 
 /**
  * [LOCAL FEATURE] 小项统计埋点。
@@ -16,6 +22,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.BooleanModelField
  * 做法：
  * - 大项开始执行时，读取该大项**已启用**的功能开关，为每个小项记录一次 start；
  * - 大项结束时统一收尾（成功/失败），耗时按大项整体时长均摊到本次参与的小项；
+ * - 大项失败只影响「业务层显式回写失败」的小项，其余小项保持未完成，避免连坐；
  * - 每日一次性小项的 `DONE` 由业务层既有的 `Status.setFlagToday` 驱动，通过
  *   [syncDailyFlags] 镜像到状态文件，避免重复实现判定逻辑。
  *
@@ -47,6 +54,8 @@ object ItemRecorder {
 
         major.items.forEach { item ->
             if (!item.isSwitch) return@forEach
+            // 列表/策略型 BUSINESS 依附的父开关未开启时不登记。
+            if (!item.policy.isGateOpen(config.fields)) return@forEach
             // [LOCAL FEATURE] 布尔开关按开关值判断；业务型（列表/枚举等非布尔字段）
             // 没有「开/关」语义，只要字段存在就说明该业务在本轮会尝试执行。
             val enabled = when (item.policy.kind) {
@@ -54,8 +63,9 @@ object ItemRecorder {
                     val field = config.fields[item.key.field] as? BooleanModelField
                     field?.value == true
                 }
-                io.github.aoguai.sesameag.core.catalog.ItemKind.BUSINESS ->
-                    config.fields.containsKey(item.key.field)
+                io.github.aoguai.sesameag.core.catalog.ItemKind.BUSINESS -> {
+                    item.policy.isEnabledBusinessField(config.fields[item.key.field])
+                }
                 else -> false
             }
             if (!enabled) return@forEach
@@ -96,17 +106,84 @@ object ItemRecorder {
         run: Run,
         success: Boolean,
         totalDurationMs: Long,
+        itemOutcomes: Map<ItemKey, TaskExecutionOutcome> = emptyMap(),
+    ) {
+        settle(run, if (success) TaskExecutionOutcome.SUCCESS else TaskExecutionOutcome.FAILED, totalDurationMs, itemOutcomes)
+    }
+
+    /** 大项延期（持久子任务等待）时收尾：保留本次计数，但不得把未确认小项标成 DONE/FAILED。 */
+    @JvmStatic
+    fun defer(
+        run: Run,
+        totalDurationMs: Long,
+        itemOutcomes: Map<ItemKey, TaskExecutionOutcome> = emptyMap(),
+    ) {
+        settle(run, TaskExecutionOutcome.DEFERRED, totalDurationMs, itemOutcomes)
+    }
+
+    private fun settle(
+        run: Run,
+        outcome: TaskExecutionOutcome,
+        totalDurationMs: Long,
+        itemOutcomes: Map<ItemKey, TaskExecutionOutcome>,
     ) {
         val keys = run.items
         if (keys.isEmpty()) return
+        runCatching {
+            UserMap.currentUid?.takeIf { it.isNotBlank() }?.let { Status.load(it, false) }
+        }
         val perItem = (totalDurationMs / keys.size).coerceAtLeast(0L)
         keys.forEach { key ->
-            // 每日一次性小项在本次执行中被业务标记为完成后，不能被收尾改写回失败。
-            // （真机 12-09：森林 07:22 完成，07:27 那一轮取消结算后 53 项变回「失败」。）
-            if (doneTodayOnceDaily(key)) return@forEach
-            ItemStateStore.onRunEnd(key, success, perItem, runToken = run.token)
-            if (success) ItemStateStore.clearCheckpoint(key)
+            // 已有业务当日完成标记（Status.setFlagToday / DailyActionGuard），直接镜像为 DONE。
+            if (isConfirmedDoneToday(key)) {
+                if (!ItemStateStore.isDoneToday(key)) ItemStateStore.markDoneToday(key)
+                return@forEach
+            }
+            val policy = runCatching { ItemCatalog.item(key)?.policy }.getOrNull() ?: return@forEach
+            // 只有业务层显式回写的小项才拥有自己的结论；大项失败不能连坐未归因的小项。
+            val explicitOutcome = itemOutcomes[key]
+            val keyOutcome = explicitOutcome ?: outcome
+            val needsConfirmation = policy.onceDaily || policy.tier == ItemTier.ONCE_DAILY ||
+                policy.timeWindow != null
+            when {
+                keyOutcome == TaskExecutionOutcome.DEFERRED ||
+                    keyOutcome == TaskExecutionOutcome.SKIPPED ||
+                    keyOutcome == TaskExecutionOutcome.CANCELLED -> {
+                    ItemStateStore.onRunPending(key, perItem, runToken = run.token)
+                }
+
+                needsConfirmation -> {
+                    // 一次性/限时小项没有服务端确认标记时保持未完成，留给后续轮次重试，绝不提前标 DONE。
+                    // 大项失败但本小项没有显式失败证据时同样保持未完成，不连坐。
+                    if (keyOutcome == TaskExecutionOutcome.SUCCESS || explicitOutcome == null) {
+                        ItemStateStore.onRunPending(key, perItem, runToken = run.token)
+                    } else {
+                        ItemStateStore.onRunEnd(key, false, perItem, runToken = run.token)
+                    }
+                }
+
+                keyOutcome == TaskExecutionOutcome.SUCCESS -> {
+                    ItemStateStore.onRunEnd(key, true, perItem, runToken = run.token)
+                    ItemStateStore.clearCheckpoint(key)
+                }
+
+                explicitOutcome == TaskExecutionOutcome.FAILED -> {
+                    ItemStateStore.onRunEnd(key, false, perItem, runToken = run.token)
+                }
+
+                else -> {
+                    // 大项失败但本小项没有显式失败证据：保持未完成，避免一次异常把整模块判红。
+                    ItemStateStore.onRunPending(key, perItem, runToken = run.token)
+                }
+            }
         }
+    }
+
+    private fun isConfirmedDoneToday(key: ItemKey): Boolean {
+        if (ItemStateStore.isDoneToday(key)) return true
+        return runCatching {
+            TodayFlagRegistry.completionFieldKeys(Status.INSTANCE, key.model, key.field).isNotEmpty()
+        }.getOrDefault(false)
     }
 
     /**
@@ -128,28 +205,4 @@ object ItemRecorder {
         }
     }
 
-    /**
-     * 把业务层已有的“今日完成”标记同步到小项状态。
-     *
-     * 只处理目录里标了 `onceDaily` 的小项，并且仅当业务标记已写入时置 DONE。
-     *
-     * @param flags `Status.moduleFlags`（模块 → 标记名 → 计数）
-     * @param flagToItem 业务标记名 → 小项键；由调用方按 `TodayFlagRegistry` 提供
-     */
-    @JvmStatic
-    fun syncDailyFlags(
-        flags: Map<String, Map<String, Int>>,
-        flagToItem: Map<String, ItemKey>,
-    ) {
-        if (flags.isEmpty() || flagToItem.isEmpty()) return
-        flagToItem.forEach { (flag, key) ->
-            val separator = flag.indexOf("::")
-            val module = if (separator > 0) flag.substring(0, separator) else "general"
-            val name = if (separator > 0) flag.substring(separator + 2) else flag
-            val hit = flags[module]?.containsKey(name) == true
-            if (hit && !ItemStateStore.isDoneToday(key)) {
-                ItemStateStore.markDoneToday(key)
-            }
-        }
-    }
 }

@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.task.antOcean
 
 import io.github.aoguai.sesameag.task.antFarm.AntFarmRpcCall
 
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.entity.AlipayBeach
@@ -18,6 +19,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.SelectAndCountModelField
 import io.github.aoguai.sesameag.model.withDesc
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.TaskStatus
 import io.github.aoguai.sesameag.task.antForest.AntForest
 import io.github.aoguai.sesameag.task.common.DeferredReason
@@ -145,6 +147,11 @@ class AntOcean : ModelTask() {
         val pieceIds: LinkedHashSet<Int>,
     )
 
+    private data class CultivationDetailState(
+        val appliedTimes: Int,
+        val certNum: Int,
+    )
+
     private data class FriendCleanAttemptResult(
         val cleaned: Boolean,
         val limitReached: Boolean = false,
@@ -210,6 +217,10 @@ class AntOcean : ModelTask() {
         taskType: String,
         taskTitle: String,
     ): String = "$sceneCode|$taskType|$taskTitle"
+
+    private fun recordOceanRunFailure() {
+        TaskExecutionReport.current()?.recordException()
+    }
 
     private var currentOceanUserId: String? = null
     private var currentSeaAreaCode: String? = null
@@ -381,6 +392,7 @@ class AntOcean : ModelTask() {
             Log.runtime(TAG, "AntOcean 协程被取消")
             throw e
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "start.run err:")
             Log.printStackTrace(TAG, t)
         } finally {
@@ -459,7 +471,10 @@ class AntOcean : ModelTask() {
 
     private suspend fun queryOceanStatus(): Boolean {
         return try {
-            val jo = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryOceanStatus()) ?: return false
+            val jo = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryOceanStatus()) ?: run {
+                recordOceanRunFailure()
+                return false
+            }
             if (ResChecker.checkRes(TAG, jo)) {
                 if (!jo.optBoolean("opened", false)) {
                     Log.ocean("神奇海洋🌊[未开通或未完成引导，本轮跳过]")
@@ -469,9 +484,11 @@ class AntOcean : ModelTask() {
                     true
                 }
             } else {
+                recordOceanRunFailure()
                 false
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryOceanStatus err:")
             Log.printStackTrace(TAG, t)
             false
@@ -479,8 +496,12 @@ class AntOcean : ModelTask() {
     }
 
     private fun queryHomePageData(showTaskPanel: Boolean = false): JSONObject? {
-        val joHomePage = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryHomePage(showTaskPanel)) ?: return null
+        val joHomePage = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryHomePage(showTaskPanel)) ?: run {
+            recordOceanRunFailure()
+            return null
+        }
         if (!ResChecker.checkRes(TAG, joHomePage)) {
+            recordOceanRunFailure()
             Log.runtime(TAG, extractOceanResultDesc(joHomePage))
             return null
         }
@@ -736,7 +757,7 @@ class AntOcean : ModelTask() {
                 continue
             }
             val extraCollectVO = seaAreaVO.optJSONObject("seaAreaExtraCollectVO")
-            if (isActiveExtraCollect(extraCollectVO)) {
+            if (isActiveExtraCollect(extraCollectVO) && !areAllFishUnlocked(getFishList(extraCollectVO))) {
                 hasOpenedUnfinishedExtraCollect = true
             }
             if (!isSeaAreaLocked(seaAreaVO) && !isSeaAreaFullyCompleted(seaAreaVO)) {
@@ -805,6 +826,7 @@ class AntOcean : ModelTask() {
             }
             refreshOceanHomeIfNeeded("能量/清理流程")
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryHomePage err:")
             Log.printStackTrace(TAG, t)
         }
@@ -854,6 +876,7 @@ class AntOcean : ModelTask() {
         } finally {
             if (earned > 0) {
                 Log.ocean("AI翻牌获得绿色能量${earned}g")
+                MetricStore.add(MetricStore.Keys.OCEAN_AIFISH_ENERGY_TODAY, earned.toLong())
                 markOceanHomeRefreshNeeded()
             }
         }
@@ -919,6 +942,7 @@ class AntOcean : ModelTask() {
                         }
                         if (energy > 0) {
                             Log.ocean("海洋摸鱼🐟被点赞能量已收取${energy}g")
+                            MetricStore.add(MetricStore.Keys.OCEAN_AIFISH_ENERGY_TODAY, energy.toLong())
                             markOceanHomeRefreshNeeded()
                         } else {
                             Log.error(TAG, "海洋摸鱼被赞能量领取未确认入账：$collected")
@@ -934,8 +958,10 @@ class AntOcean : ModelTask() {
             if (aiFishExchangeCertificate?.value == true) {
                 exchangeAiFishCertificates()
             }
+            refreshOceanHomeIfNeeded("摸鱼流程")
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
+            recordOceanRunFailure()
             Log.runtime(TAG, "runAiFish err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1066,6 +1092,8 @@ class AntOcean : ModelTask() {
             Toast.show("海洋摸鱼🐟画鱼成功")
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            recordOceanRunFailure()
             Log.runtime(TAG, "drawAiFish err:")
             Log.printStackTrace(TAG, t)
             false
@@ -1085,6 +1113,8 @@ class AntOcean : ModelTask() {
             Toast.show("海洋摸鱼🐟解救成功")
             true
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            recordOceanRunFailure()
             Log.runtime(TAG, "rescueAiFish err:")
             Log.printStackTrace(TAG, t)
             false
@@ -1096,6 +1126,7 @@ class AntOcean : ModelTask() {
             TaskFlowEngine(AiFishTaskFlowAdapter(sceneCode), roundSleepMs = 425L).run()
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
+            recordOceanRunFailure()
             Log.runtime(TAG, "runAiFishTaskFlow err:")
             Log.printStackTrace(TAG, t)
             null
@@ -1383,9 +1414,14 @@ class AntOcean : ModelTask() {
                     }
             }
             if (touchCount > 0) {
+                MetricStore.add(MetricStore.Keys.OCEAN_AIFISH_TOUCH_TODAY, touchCount.toLong())
+                if (totalEnergy > 0) {
+                    MetricStore.add(MetricStore.Keys.OCEAN_AIFISH_ENERGY_TODAY, totalEnergy.toLong())
+                }
                 Log.ocean("海洋摸鱼🐟本次共摸鱼${touchCount}次获得${totalEnergy}g能量")
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "touchAiFish err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1422,7 +1458,10 @@ class AntOcean : ModelTask() {
         var totalEnergy = 0
         for (i in 0 until touchRewardList.length()) {
             val reward = touchRewardList.optJSONObject(i) ?: continue
-            val popup = reward.optJSONObject("extInfo")?.optJSONObject("popup") ?: continue
+            val extInfo = reward.optJSONObject("extInfo") ?: continue
+            val rewardType = extInfo.optString("rewardType")
+            if (rewardType.isNotBlank() && !rewardType.equals("energy", ignoreCase = true)) continue
+            val popup = extInfo.optJSONObject("popup") ?: continue
             totalEnergy += popup.optInt("rightsNums", 0)
         }
         return totalEnergy
@@ -1449,6 +1488,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, extractOceanResultDesc(jo))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryMiscInfo err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1533,10 +1573,14 @@ class AntOcean : ModelTask() {
                     break
                 }
             }
-            if (cleanedTimes > 0 && lastKnownRubbishNumber >= 0) {
-                lastKnownRubbishNumber = (lastKnownRubbishNumber - cleanedTimes).coerceAtLeast(0)
+            if (cleanedTimes > 0) {
+                MetricStore.add(MetricStore.Keys.OCEAN_CLEAN_TODAY, cleanedTimes.toLong())
+                if (lastKnownRubbishNumber >= 0) {
+                    lastKnownRubbishNumber = (lastKnownRubbishNumber - cleanedTimes).coerceAtLeast(0)
+                }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "cleanOcean err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1553,6 +1597,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "ipOpenSurprise err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1570,6 +1615,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "combineFish err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1607,6 +1653,7 @@ class AntOcean : ModelTask() {
                 }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "checkReward err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1624,6 +1671,7 @@ class AntOcean : ModelTask() {
                 }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "collectReplicaAsset err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1643,6 +1691,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "unLockReplicaPhase err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1670,6 +1719,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryReplicaHome err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1685,6 +1735,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryOceanPropList err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1716,6 +1767,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, resultDesc.ifBlank { jo.toString() })
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "repairSeaArea err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1738,6 +1790,7 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.optString("resultDesc").ifBlank { jo.toString() })
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "createSeaAreaExtraCollect err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1787,7 +1840,8 @@ class AntOcean : ModelTask() {
                 Log.runtime(TAG, jo.getString("resultDesc"))
             }
         } catch (t: Throwable) {
-            Log.runtime(TAG, "queryUserRanking err:")
+            recordOceanRunFailure()
+            Log.runtime(TAG, "switchOceanChapter err:")
             Log.printStackTrace(TAG, t)
         }
     }
@@ -1835,6 +1889,7 @@ class AntOcean : ModelTask() {
             }
             switchOceanChapter(advanceState.currentChapterFullyCompleted)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "querySeaAreaDetailList err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1842,13 +1897,41 @@ class AntOcean : ModelTask() {
 
     private suspend fun querySeaAreaDetailData(seaAreaCode: String = ""): JSONObject? {
         val s = AntOceanRpcCall.querySeaAreaDetailList(seaAreaCode)
-        val jo = JsonUtil.parseJSONObjectOrNull(s) ?: return null
+        val jo = JsonUtil.parseJSONObjectOrNull(s) ?: run {
+            recordOceanRunFailure()
+            return null
+        }
         if (!ResChecker.checkRes(TAG, jo)) {
+            recordOceanRunFailure()
             Log.runtime(TAG, extractOceanResultDesc(jo))
             return null
         }
         rememberCurrentSeaAreaCode(jo)
+        recordOceanFishProgress(jo)
         return jo
+    }
+
+    private fun recordOceanFishProgress(detailJo: JSONObject) {
+        val seaAreaVOs = detailJo.optJSONArray("seaAreaVOs") ?: return
+        var unlocked = 0
+        var total = 0
+        for (i in 0 until seaAreaVOs.length()) {
+            val seaAreaVO = seaAreaVOs.optJSONObject(i) ?: continue
+            val fishVOs = getFishList(seaAreaVO) ?: continue
+            for (j in 0 until fishVOs.length()) {
+                val fish = fishVOs.optJSONObject(j) ?: continue
+                total += 1
+                if (isFishUnlocked(fish)) unlocked += 1
+            }
+        }
+        if (total > 0) {
+            MetricStore.putAll(
+                mapOf(
+                    MetricStore.Keys.OCEAN_FISH_UNLOCKED to unlocked.toLong(),
+                    MetricStore.Keys.OCEAN_FISH_TOTAL to total.toLong(),
+                ),
+            )
+        }
     }
 
     private suspend fun combineCompletedFish(fishVOs: JSONArray?): Boolean {
@@ -1955,6 +2038,7 @@ class AntOcean : ModelTask() {
                 return
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "giveFriendPiece err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1965,6 +2049,7 @@ class AntOcean : ModelTask() {
             val jo = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryOceanPropList()) ?: return
             ResChecker.checkRes(TAG, jo)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "refreshOceanPropListState err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1979,6 +2064,7 @@ class AntOcean : ModelTask() {
                 }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "refreshUserRankingState err:")
             Log.printStackTrace(TAG, t)
         }
@@ -1989,6 +2075,7 @@ class AntOcean : ModelTask() {
             val jo = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.queryUserDynamicStatistics()) ?: return
             ResChecker.checkRes(TAG, jo)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "refreshUserDynamicStatisticsState err:")
             Log.printStackTrace(TAG, t)
         }
@@ -2053,11 +2140,13 @@ class AntOcean : ModelTask() {
 
             val maskName = UserMap.getMaskName(userId) ?: userId
             Log.ocean("神奇海洋🌊[帮助:${maskName}清理海域]")
+            MetricStore.add(MetricStore.Keys.OCEAN_CLEAN_TODAY, 1L)
             extractNestedJsonArray(jo, "cleanRewardVOS")?.let { checkReward(it) }
             extractNestedJsonArray(jo, "friendIds")?.let { giveFriendPiece(it) }
             markOceanHomeRefreshNeeded()
             return FriendCleanAttemptResult(cleaned = true)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "cleanFriendByUserId err:")
             Log.printStackTrace(TAG, t)
         }
@@ -2197,6 +2286,7 @@ class AntOcean : ModelTask() {
                     ).let { it ?: return successfulCleans }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryUserRanking err:")
             Log.printStackTrace(TAG, t)
         }
@@ -2218,9 +2308,11 @@ class AntOcean : ModelTask() {
             refreshOceanHomeIfNeeded("任务领奖/清理后")
             return result
         } catch (e: JSONException) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "JSON解析错误: " + (e.message ?: ""))
             Log.printStackTrace(TAG, e)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "receiveTaskAward err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3319,6 +3411,7 @@ class AntOcean : ModelTask() {
                 queryPopupWin()
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryNotice err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3341,6 +3434,7 @@ class AntOcean : ModelTask() {
                 }
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryPopupWin err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3357,6 +3451,7 @@ class AntOcean : ModelTask() {
                 Log.ocean("海洋动态🌊[检测到${userDynamicsVOList.length()}条精炼物料动态]")
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryRefinedMaterial err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3387,6 +3482,7 @@ class AntOcean : ModelTask() {
                 Log.error(TAG, "海洋获取问题失败：$questionJson")
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.printStackTrace(TAG, "海洋答题错误", t)
         }
         return false
@@ -3425,6 +3521,7 @@ class AntOcean : ModelTask() {
                 Log.ocean("PDLqueryReplicaHome调用失败: ${homeJson.optString("message")}")
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "doOceanPDLTask err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3450,10 +3547,12 @@ class AntOcean : ModelTask() {
             val response = AntOceanRpcCall.queryCultivationList()
             val responseJson =
                 JsonUtil.parseJSONObjectOrNull(response) ?: run {
+                    recordOceanRunFailure()
                     Log.error(TAG, "海洋生态保护查询失败: 响应不可解析")
                     return
                 }
             if (!ResChecker.checkRes(TAG, responseJson)) {
+                recordOceanRunFailure()
                 Log.error(
                     TAG,
                     "海洋生态保护查询失败[resultDesc=${responseJson.optString("resultDesc")}, raw=$responseJson]",
@@ -3462,11 +3561,13 @@ class AntOcean : ModelTask() {
             }
             val cultivationList =
                 responseJson.optJSONArray("cultivationItemVOList") ?: run {
+                    recordOceanRunFailure()
                     Log.error(TAG, "海洋生态保护查询失败: 缺少cultivationItemVOList")
                     return
                 }
 
             val skippedCodes = selectedCodes.toMutableSet()
+            val certCounts = linkedMapOf<String, Int>()
             for (i in 0 until cultivationList.length()) {
                 val cultivation = parseOceanCultivation(cultivationList.optJSONObject(i)) ?: continue
                 if (cultivation.cultivationCode !in selectedCodes) {
@@ -3487,7 +3588,12 @@ class AntOcean : ModelTask() {
                     cultivation.projectCode,
                     cultivation.cultivationName,
                     targetCount,
-                )
+                )?.let { certNum ->
+                    certCounts[cultivation.cultivationCode] = certNum
+                }
+            }
+            if (certCounts.isNotEmpty()) {
+                MetricStore.put(MetricStore.Keys.OCEAN_CERT_TOTAL, certCounts.values.sum().toLong())
             }
             if (skippedCodes.isNotEmpty()) {
                 Log.ocean(
@@ -3495,6 +3601,7 @@ class AntOcean : ModelTask() {
                 )
             }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "protectOcean err:")
             Log.printStackTrace(TAG, t)
         }
@@ -3505,12 +3612,14 @@ class AntOcean : ModelTask() {
         projectCode: String,
         itemName: String,
         count: Int,
-    ) {
+    ): Int? {
         try {
-            var appliedTimes = queryCultivationDetail(cultivationCode, projectCode, count)
-            if (appliedTimes < 0) return
+            var detailState = queryCultivationDetail(cultivationCode, projectCode, count) ?: return null
+            var latestCertNum = detailState.certNum
+            if (detailState.appliedTimes < 0) return latestCertNum
 
-            while (appliedTimes in 1..count) {
+            while (detailState.appliedTimes in 1..count) {
+                val appliedTimes = detailState.appliedTimes
                 val response = AntOceanRpcCall.oceanExchangeTree(cultivationCode, projectCode)
                 val responseJson = JsonUtil.parseJSONObjectOrNull(response)
                 if (responseJson == null) {
@@ -3552,21 +3661,25 @@ class AntOcean : ModelTask() {
                     }
                 Log.ocean(resultMessage)
 
-                val nextAppliedTimes = queryCultivationDetail(cultivationCode, projectCode, count)
-                if (nextAppliedTimes < 0) {
+                val nextState = queryCultivationDetail(cultivationCode, projectCode, count) ?: break
+                latestCertNum = nextState.certNum
+                if (nextState.appliedTimes < 0) {
                     break
                 }
-                if (nextAppliedTimes <= appliedTimes) {
+                if (nextState.appliedTimes <= appliedTimes) {
                     Log.error(
                         TAG,
-                        "海洋生态申请后未确认进展[cultivationCode=$cultivationCode, projectCode=$projectCode, itemName=$itemName, expectedNext=$appliedTimes, actualNext=$nextAppliedTimes]",
+                        "海洋生态申请后未确认进展[cultivationCode=$cultivationCode, projectCode=$projectCode, itemName=$itemName, expectedNext=$appliedTimes, actualNext=${nextState.appliedTimes}]",
                     )
                     break
                 }
-                appliedTimes = nextAppliedTimes
+                detailState = nextState
             }
+            return latestCertNum
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.printStackTrace(TAG, "海洋生态申请错误:", t)
+            return null
         }
     }
 
@@ -3574,100 +3687,120 @@ class AntOcean : ModelTask() {
         cultivationCode: String,
         projectCode: String,
         count: Int,
-    ): Int {
+    ): CultivationDetailState? {
         try {
             val response = AntOceanRpcCall.queryCultivationDetail(cultivationCode, projectCode)
             val responseJson =
                 JsonUtil.parseJSONObjectOrNull(response) ?: run {
+                    recordOceanRunFailure()
                     Log.error(
                         TAG,
                         "海洋生态详情查询失败[cultivationCode=$cultivationCode, projectCode=$projectCode]: 响应不可解析",
                     )
-                    return -1
+                    return null
                 }
             if (!ResChecker.checkRes(TAG, responseJson)) {
+                recordOceanRunFailure()
                 Log.error(
                     TAG,
                     "海洋生态详情查询失败[cultivationCode=$cultivationCode, projectCode=$projectCode, resultDesc=${responseJson.optString(
                         "resultDesc",
                     )}, raw=$responseJson]",
                 )
-                return -1
+                return null
             }
             val userInfo =
                 responseJson.optJSONObject("userInfoVO") ?: run {
+                    recordOceanRunFailure()
                     Log.error(TAG, "海洋生态详情查询失败[cultivationCode=$cultivationCode]: 缺少userInfoVO")
-                    return -1
+                    return null
                 }
             val cultivationDetail =
                 responseJson.optJSONObject("cultivationDetailVO") ?: run {
+                    recordOceanRunFailure()
                     Log.error(TAG, "海洋生态详情查询失败[cultivationCode=$cultivationCode]: 缺少cultivationDetailVO")
-                    return -1
+                    return null
                 }
             val itemName = cultivationDetail.optString("cultivationName", cultivationCode)
             val currentEnergy = userInfo.optInt("currentEnergy", 0)
             val energy = cultivationDetail.optInt("energy", 0)
             val certNum = cultivationDetail.optInt("certNum", 0)
-            when {
-                cultivationDetail.optString("applyAction") != ApplyAction.AVAILABLE.name -> {
-                    Log.ocean("保护海洋🏖️[$itemName]#当前不可申请")
-                    return -1
-                }
+            val appliedTimes =
+                when {
+                    cultivationDetail.optString("applyAction") != ApplyAction.AVAILABLE.name -> {
+                        Log.ocean("保护海洋🏖️[$itemName]#当前不可申请")
+                        -1
+                    }
 
-                currentEnergy < energy -> {
-                    Log.ocean("保护海洋🏖️[$itemName]#能量不足停止申请")
-                    return -1
-                }
+                    currentEnergy < energy -> {
+                        Log.ocean("保护海洋🏖️[$itemName]#能量不足停止申请")
+                        -1
+                    }
 
-                certNum >= count -> {
-                    return -1
-                }
+                    certNum >= count -> {
+                        -1
+                    }
 
-                else -> {
-                    return certNum + 1
+                    else -> {
+                        certNum + 1
+                    }
                 }
-            }
+            return CultivationDetailState(appliedTimes = appliedTimes, certNum = certNum)
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "queryCultivationDetail err:")
             Log.printStackTrace(TAG, t)
-            return -1
+            return null
         }
     }
 
     // 制作万能碎片
     private suspend fun exchangeProp() {
         try {
-            var shouldContinue = true
-            while (shouldContinue) {
+            while (true) {
                 // 获取道具兑换列表的JSON数据
-                val propListJson = AntOceanRpcCall.exchangePropList()
-                val propListObj = JsonUtil.parseJSONObjectOrNull(propListJson) ?: return
+                val propListObj = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.exchangePropList()) ?: run {
+                    recordOceanRunFailure()
+                    return
+                }
                 // 检查是否成功获取道具列表
-                if (ResChecker.checkRes(TAG, propListObj)) {
-                    // 获取道具重复数量
-                    val duplicatePieceNum = propListObj.getInt("duplicatePieceNum")
-                    // 如果道具重复数量小于10，直接返回并停止循环
-                    if (duplicatePieceNum < 10) {
-                        return
-                    }
-                    // 如果道具重复数量大于等于10，则执行道具兑换操作
-                    val exchangeResultJson = AntOceanRpcCall.exchangeProp()
-                    val exchangeResultObj = JsonUtil.parseJSONObjectOrNull(exchangeResultJson) ?: return
-                    // 获取兑换后的碎片数量和兑换数量
-                    val exchangedPieceNum = exchangeResultObj.getString("duplicatePieceNum")
-                    val exchangeNum = exchangeResultObj.getString("exchangeNum")
-                    // 检查道具兑换操作是否成功
-                    if (ResChecker.checkRes(TAG, exchangeResultObj)) {
-                        // 输出日志信息
-                        Log.ocean("神奇海洋🏖️[万能拼图]制作${exchangeNum}张,剩余${exchangedPieceNum}张碎片")
-                    }
-                } else {
-                    // 如果未成功获取道具列表，停止循环
-                    shouldContinue = false
+                if (!ResChecker.checkRes(TAG, propListObj)) {
+                    Log.runtime(TAG, extractOceanResultDesc(propListObj))
+                    return
+                }
+                val duplicatePieceNum = parseOceanTaskProgressInt(propListObj, "duplicatePieceNum") ?: 0
+                MetricStore.put(MetricStore.Keys.OCEAN_DUPLICATE_PIECE, duplicatePieceNum.toLong())
+                // 如果道具重复数量小于10，直接返回并停止循环
+                if (duplicatePieceNum < 10) {
+                    return
+                }
+                // 如果道具重复数量大于等于10，则执行道具兑换操作
+                val exchangeResultObj = JsonUtil.parseJSONObjectOrNull(AntOceanRpcCall.exchangeProp()) ?: run {
+                    recordOceanRunFailure()
+                    return
+                }
+                if (!ResChecker.checkRes(TAG, exchangeResultObj)) {
+                    Log.runtime(TAG, extractOceanResultDesc(exchangeResultObj))
+                    return
+                }
+                val exchangedPieceNum = parseOceanTaskProgressInt(exchangeResultObj, "duplicatePieceNum")
+                if (exchangedPieceNum == null) {
+                    Log.error(TAG, "神奇海洋🏖️[万能拼图]制作响应缺少duplicatePieceNum，停止继续兑换 raw=$exchangeResultObj")
+                    return
+                }
+                val exchangeNum = parseOceanTaskProgressInt(exchangeResultObj, "exchangeNum") ?: 1
+                MetricStore.put(MetricStore.Keys.OCEAN_DUPLICATE_PIECE, exchangedPieceNum.toLong())
+                Log.ocean("神奇海洋🏖️[万能拼图]制作${exchangeNum}张,剩余${exchangedPieceNum}张碎片")
+                if (exchangedPieceNum >= duplicatePieceNum) {
+                    Log.error(
+                        TAG,
+                        "神奇海洋🏖️[万能拼图]制作后碎片数量未减少，停止继续兑换 duplicate=$duplicatePieceNum exchanged=$exchangedPieceNum raw=$exchangeResultObj",
+                    )
+                    return
                 }
             }
         } catch (t: Throwable) {
-            // 捕获并记录异常
+            recordOceanRunFailure()
             Log.runtime(TAG, "exchangeProp error:")
             Log.printStackTrace(TAG, t)
         }
@@ -3743,7 +3876,10 @@ class AntOcean : ModelTask() {
     private suspend fun usePropByType(allowReplenish: Boolean = true) {
         try {
             val propListJson = AntOceanRpcCall.usePropByTypeList()
-            val propListObj = JsonUtil.parseJSONObjectOrNull(propListJson) ?: return
+            val propListObj = JsonUtil.parseJSONObjectOrNull(propListJson) ?: run {
+                recordOceanRunFailure()
+                return
+            }
             if (!ResChecker.checkRes(TAG, propListObj)) {
                 Log.runtime(TAG, extractOceanResultDesc(propListObj))
                 return
@@ -3766,6 +3902,8 @@ class AntOcean : ModelTask() {
                     }
                 }
             }
+            val initialUniversalPieceCount = propInfos.sumOf { it.optInt("holdsNum", 0).coerceAtLeast(0).toLong() }
+            MetricStore.put(MetricStore.Keys.OCEAN_UNIVERSAL_PIECE, initialUniversalPieceCount)
             val hasUsableUniversalPiece = propInfos.any { it.optInt("holdsNum", 0) > 0 }
             if (!hasUsableUniversalPiece && allowReplenish) {
                 val target =
@@ -3801,6 +3939,7 @@ class AntOcean : ModelTask() {
                 }
             }
             propInfos.sortByDescending { it.optString("code") == "LIMIT_TIME_UNIVERSAL_PIECE" }
+            var consumedUniversalPieceCount = 0L
             for (propInfo in propInfos) {
                 val propCode = propInfo.optString("code").ifBlank { "UNIVERSAL_PIECE" }
                 val propName =
@@ -3828,10 +3967,18 @@ class AntOcean : ModelTask() {
                         break
                     }
                     holdsNum -= useCount
+                    consumedUniversalPieceCount += useCount.toLong()
                     Log.ocean("神奇海洋🏖️[$propName]使用${useCount}张，获得[${target.name}]剩余${holdsNum}张")
                 }
             }
+            if (consumedUniversalPieceCount > 0L) {
+                MetricStore.put(
+                    MetricStore.Keys.OCEAN_UNIVERSAL_PIECE,
+                    (initialUniversalPieceCount - consumedUniversalPieceCount).coerceAtLeast(0L),
+                )
+            }
         } catch (t: Throwable) {
+            recordOceanRunFailure()
             Log.runtime(TAG, "usePropByType error:")
             Log.printStackTrace(TAG, t)
         }

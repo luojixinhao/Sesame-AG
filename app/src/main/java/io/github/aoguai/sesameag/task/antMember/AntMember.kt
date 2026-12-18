@@ -7,6 +7,8 @@ import io.github.aoguai.sesameag.model.Model
 
 import android.annotation.SuppressLint
 import io.github.aoguai.sesameag.data.Status
+import io.github.aoguai.sesameag.data.Status.Companion.canBeanExchangeRightToday
+import io.github.aoguai.sesameag.data.Status.Companion.beanExchangeRightToday
 import io.github.aoguai.sesameag.data.Status.Companion.canMemberPointExchangeBenefitToday
 import io.github.aoguai.sesameag.data.Status.Companion.canMemberSignInToday
 import io.github.aoguai.sesameag.data.Status.Companion.hasFlagToday
@@ -14,6 +16,8 @@ import io.github.aoguai.sesameag.data.Status.Companion.memberPointExchangeBenefi
 import io.github.aoguai.sesameag.data.Status.Companion.memberSignInToday
 import io.github.aoguai.sesameag.data.Status.Companion.setFlagToday
 import io.github.aoguai.sesameag.data.StatusFlags
+import io.github.aoguai.sesameag.core.catalog.ItemKey
+import io.github.aoguai.sesameag.core.state.MetricStore
 import io.github.aoguai.sesameag.entity.MapperEntity
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.AccountSessionIdentity
@@ -98,6 +102,55 @@ import java.util.regex.Pattern
 import kotlin.math.max
 import kotlin.random.Random
 
+private fun recordMemberItemOutcome(
+    field: String,
+    outcome: TaskExecutionOutcome,
+) {
+    TaskExecutionReport.current()?.recordItemOutcome(ItemKey("AntMember", field), outcome)
+}
+
+internal fun combineMemberOutcomes(outcomes: List<TaskExecutionOutcome>): TaskExecutionOutcome = when {
+    outcomes.any { it == TaskExecutionOutcome.FAILED } -> TaskExecutionOutcome.FAILED
+    outcomes.any { it == TaskExecutionOutcome.CANCELLED } -> TaskExecutionOutcome.CANCELLED
+    outcomes.any { it == TaskExecutionOutcome.DEFERRED } -> TaskExecutionOutcome.DEFERRED
+    outcomes.isEmpty() || outcomes.any { it != TaskExecutionOutcome.SUCCESS } -> TaskExecutionOutcome.SKIPPED
+    else -> TaskExecutionOutcome.SUCCESS
+}
+
+internal fun memberFlowOutcome(result: TaskFlowRunResult): TaskExecutionOutcome = when {
+    result.interrupted -> TaskExecutionOutcome.CANCELLED
+    result.failureCount > 0 -> TaskExecutionOutcome.FAILED
+    result.deferredUntil != null -> TaskExecutionOutcome.DEFERRED
+    result.stopped -> TaskExecutionOutcome.FAILED
+    result.completed -> TaskExecutionOutcome.SUCCESS
+    else -> TaskExecutionOutcome.SKIPPED
+}
+
+private fun memberOptLong(
+    json: JSONObject?,
+    key: String,
+): Long? = json?.takeIf { it.has(key) && !it.isNull(key) }?.optLong(key)
+
+private fun memberYuanToCents(value: String): Long? =
+    value.trim().toDoubleOrNull()?.let { Math.round(it * 100.0) }
+
+private fun recordGoldTicketAssetMetrics(assetInfo: JSONObject?) {
+    if (assetInfo == null) return
+    val base = assetInfo.optJSONObject("baseInfo") ?: assetInfo
+    val available = memberOptLong(base, "availableAmount")
+    val minExchange = memberOptLong(base, "minExchangeAmount")
+    val pending = assetInfo.optJSONObject("toBeCollectInfo")
+        ?.let { memberOptLong(it, "totalProfitValue") }
+    if (available == null && minExchange == null && pending == null) return
+    MetricStore.putAll(
+        linkedMapOf(
+            MetricStore.Keys.MEMBER_GOLD_TICKET_BALANCE to available,
+            MetricStore.Keys.MEMBER_GOLD_TICKET_MIN_EXCHANGE to minExchange,
+            MetricStore.Keys.MEMBER_GOLD_TICKET_PENDING to pending,
+        )
+    )
+}
+
 private fun isMemberMarketingRpcRisk(source: String, response: JSONObject): Boolean {
     return isMemberMarketingRpcRisk(
         source,
@@ -151,8 +204,8 @@ class AntMember : ModelTask() {
 
     internal var memberSign: BooleanModelField? = null
     internal var memberTask: BooleanModelField? = null
-    private var memberSignPageTask: BooleanModelField? = null
-    private var memberSignInAdTask: BooleanModelField? = null
+    internal var memberSignPageTask: BooleanModelField? = null
+    internal var memberSignInAdTask: BooleanModelField? = null
     internal var yebExpGold: BooleanModelField? = null
     internal var memberPointExchangeBenefit: BooleanModelField? = null
     private var memberPointExchangeBenefitList: SelectModelField? = null
@@ -271,6 +324,11 @@ class AntMember : ModelTask() {
     private data class StickerFollowUpResult(
         val success: Boolean = true,
         val handled: Boolean = false
+    )
+
+    private data class ExternalPrizeFlowResult(
+        val completed: Boolean,
+        val progressed: Boolean,
     )
 
     private data class MemberExchangeCandidate(
@@ -523,8 +581,13 @@ class AntMember : ModelTask() {
 
                 if (enableGameCenter?.value == true) {
                     deferredTasks.add(async(Dispatchers.IO) {
-                        enableGameCenter()
-                        memberFloatingBallQueue.submit { runExternalGameCenter() }
+                        val baseHandled = enableGameCenter()
+                        if (!baseHandled) return@async
+                        val externalHandled = memberFloatingBallQueue.submit { runExternalGameCenter() }
+                        if (externalHandled) {
+                            setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)
+                            Log.member("游戏中心🎮[今日全部处理完成]")
+                        }
                     })
                 }
                 if (expressWelfare?.value == true) {
@@ -557,16 +620,21 @@ class AntMember : ModelTask() {
     }
 
     private fun doExpressWelfare() {
+        val outcomes = mutableListOf<TaskExecutionOutcome>()
         for (recommended in listOf(true, false)) {
-            if (ApplicationHookConstants.isOffline()) return
+            if (ApplicationHookConstants.isOffline()) break
             try {
                 val adapter = ExpressTaskFlowAdapter(recommended)
-                TaskFlowEngine(adapter, executionState = adapter.executionState).run()
+                val result = TaskFlowEngine(adapter, executionState = adapter.executionState).run()
+                outcomes.add(memberFlowOutcome(result))
             } catch (t: Throwable) {
                 if (t is CancellationException || t is InterruptedException) throw t
+                TaskExecutionReport.current()?.recordException()
+                outcomes.add(TaskExecutionOutcome.FAILED)
                 Log.printStackTrace(TAG, "我的快递福利任务失败", t)
             }
         }
+        recordMemberItemOutcome("expressWelfare", combineMemberOutcomes(outcomes))
     }
 
     private inner class ExpressTaskFlowAdapter(private val recommended: Boolean) : TaskFlowAdapter {
@@ -718,6 +786,7 @@ class AntMember : ModelTask() {
 
     internal suspend fun runMerchantWorkflow() {
         refreshMerchantPointMetric()
+        if (merchantKmdk?.value == true) markMerchantKmdkDoneIfReady()
         val needKmdkSignIn =
             merchantKmdk?.value == true &&
                 !hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNIN_DONE) &&
@@ -733,7 +802,7 @@ class AntMember : ModelTask() {
             merchantMoreTask?.value == true &&
                 !hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_MORE_TASK_DONE)
 
-        if (!(needKmdkSignIn || needKmdkSignUp || needMerchantSign || needMerchantMoreTask || merchantMoreTask?.value == true)) {
+        if (!(needKmdkSignIn || needKmdkSignUp || needMerchantSign || needMerchantMoreTask)) {
             Log.member("⏭️ 今天已处理过商家服务相关任务，跳过执行")
             return
         }
@@ -746,13 +815,22 @@ class AntMember : ModelTask() {
             if (doMerchantSign()) {
                 setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_SIGN_DONE)
                 collectMerchantPointBalls()
+            } else {
+                recordMemberItemOutcome("merchantSign", TaskExecutionOutcome.FAILED)
             }
         }
         if (needMerchantMoreTask) {
-            doMerchantMoreTask()
-        }
-        if (merchantMoreTask?.value == true) {
-            runMerchantActivityTasks()
+            val taskCenterDone = doMerchantMoreTask()
+            if (taskCenterDone) {
+                val activityDone = runMerchantActivityTasks()
+                if (activityDone) {
+                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_MORE_TASK_DONE)
+                } else {
+                    Log.member("商家服务🏬[积分任务]活动中心任务尚未全部完成，保留后续重试")
+                }
+            } else {
+                Log.member("商家服务🏬[积分任务]任务中心尚未全部完成，保留后续重试")
+            }
         }
         if (merchantKmdk?.value == true && (needKmdkSignIn || needKmdkSignUp)) {
             if (needKmdkSignIn) {
@@ -767,6 +845,15 @@ class AntMember : ModelTask() {
                     setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNUP_DONE)
                 }
             }
+            markMerchantKmdkDoneIfReady()
+        }
+    }
+
+    private fun markMerchantKmdkDoneIfReady() {
+        if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNIN_DONE) &&
+            hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_SIGNUP_DONE)
+        ) {
+            setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_KMDK_DONE)
         }
     }
 
@@ -1255,14 +1342,30 @@ class AntMember : ModelTask() {
     }
 
     internal fun memberPointExchangeBenefit() {
+        if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_BENEFIT_REFRESH_DONE)) {
+            Log.member("会员积分🎐今日兑换权益已处理，跳过")
+            return
+        }
+        val configuredIds = memberPointExchangeBenefitList?.value
+            ?.filterNotNull()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            ?: emptySet()
         val selectedIds = ExchangeReplenisher.remainingSelectedIds(
             memberPointExchangeBenefitList?.value, ::canMemberPointExchangeBenefitToday
         )
-        if (selectedIds.isEmpty()) return
+        if (selectedIds.isEmpty()) {
+            if (configuredIds.isNotEmpty() && !ApplicationHookConstants.isOffline()) {
+                setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_BENEFIT_REFRESH_DONE)
+            }
+            return
+        }
         try {
             val userId = UserMap.currentUid
             val memberInfo = JSONObject(AntMemberRpcCall.queryMemberInfo())
             if (!ResChecker.checkRes(TAG, "会员积分信息查询失败:", memberInfo)) {
+                recordMemberItemOutcome("memberPointExchangeBenefit", TaskExecutionOutcome.FAILED)
                 return
             }
             val pointBalance = memberInfo.optString("pointBalance")
@@ -1276,6 +1379,7 @@ class AntMember : ModelTask() {
             Log.member("会员积分🎐兑换列表刷新..")
             val candidateMap = queryMemberExchangeCandidates(userId, pointBalance, 850L)
             memberBenefitMap.load(userId)
+            var exchangeFailed = false
             candidateMap.values.forEach { candidate ->
                 memberBenefitMap.add(candidate.item.id, candidate.item.displayName())
                 if (!selectedIds.contains(candidate.item.id)) {
@@ -1292,8 +1396,11 @@ class AntMember : ModelTask() {
                     }
                     ExchangeSafety.AUTO, ExchangeSafety.UNAVAILABLE -> {
                         // 缓存中的临时不可兑状态不能替代本次详情复核。
-                        if (exchangeMemberPointBenefit(candidate)) {
+                        var exchangeFailure: TaskFlowActionResult? = null
+                        if (exchangeMemberPointBenefit(candidate) { exchangeFailure = it }) {
                             memberPointExchangeBenefitToday(candidate.item.id)
+                        } else if (exchangeFailure != null) {
+                            exchangeFailed = true
                         }
                     }
                 }
@@ -1307,7 +1414,16 @@ class AntMember : ModelTask() {
             remainingSelectedIds
                 ?.filter { canMemberPointExchangeBenefitToday(it) }
                 ?.forEach { Log.member("会员积分🎐已勾选[$it]#本次列表未返回，保留配置不删除") }
+            if (!exchangeFailed && !ApplicationHookConstants.isOffline()) {
+                setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_BENEFIT_REFRESH_DONE)
+            }
         } catch (t: Throwable) {
+            if (t is MemberPointExchangeUnavailableException) {
+                Log.member("会员积分🎐服务端无兑换配置，今日跳过: ${t.message}")
+                return
+            }
+            if (t is CancellationException) throw t
+            recordMemberItemOutcome("memberPointExchangeBenefit", TaskExecutionOutcome.FAILED)
             Log.member("memberPointExchangeBenefit 运行异常: ${t.message}")
             Log.printStackTrace(TAG, t)
         }
@@ -1570,6 +1686,13 @@ class AntMember : ModelTask() {
                         return@run
                     }
                     if (ResChecker.checkRes(TAG, "会员签到失败:", jo)) {
+                        MetricStore.putAll(
+                            linkedMapOf(
+                                MetricStore.Keys.MEMBER_SIGN_DAYS to jo.optString("signinSumDay").trim().toLongOrNull(),
+                                MetricStore.Keys.MEMBER_SIGN_POINT_TODAY to jo.optInt("signinPoint", -1)
+                                    .takeIf { it >= 0 }?.toLong(),
+                            )
+                        )
                         val continuous = jo.optJSONObject("conditionSignAddRewardsInfo")?.optJSONObject("userTaskProcessVO")
                         if (continuous != null && continuous.optString("countType") == "CONTINUOUS_DAYS") {
                             val current = continuous.optInt("currentCount", -1)
@@ -1821,7 +1944,7 @@ class AntMember : ModelTask() {
         try {
             val adapter = CurrentMemberTaskFlowAdapter()
             val runResult = TaskFlowEngine(adapter, roundSleepMs = 425L).run()
-            return@run when {
+            val state = when {
                 adapter.queryFailed || runResult.interrupted -> CurrentMemberTaskListProcessState.UNKNOWN
                 runResult.failureCount > 0 || !runResult.completed -> CurrentMemberTaskListProcessState.FAILED
                 adapter.supportedTaskCount == 0 && adapter.hasTaskSnapshot ->
@@ -1829,6 +1952,18 @@ class AntMember : ModelTask() {
                 adapter.supportedTaskCount == 0 -> CurrentMemberTaskListProcessState.NO_TASK
                 else -> CurrentMemberTaskListProcessState.COMPLETED
             }
+            if (state == CurrentMemberTaskListProcessState.COMPLETED ||
+                state == CurrentMemberTaskListProcessState.NO_ACTIONABLE_TASK ||
+                state == CurrentMemberTaskListProcessState.NO_TASK
+            ) {
+                if (memberSignPageTask?.value == true && adapter.signPageQuerySucceeded) {
+                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE)
+                }
+                if (memberSignInAdTask?.value == true && adapter.signInAdQuerySucceeded) {
+                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE)
+                }
+            }
+            return@run state
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -1849,6 +1984,10 @@ class AntMember : ModelTask() {
         var hasTaskSnapshot: Boolean = false
             private set
         var supportedTaskCount: Int = 0
+            private set
+        var signPageQuerySucceeded: Boolean = false
+            private set
+        var signInAdQuerySucceeded: Boolean = false
             private set
         private val appliedMemberTasks = LinkedHashMap<String, CurrentMemberTask>()
         private val loggedSkipKeys = LinkedHashSet<String>()
@@ -1908,6 +2047,7 @@ class AntMember : ModelTask() {
                     }
                     hasIncompleteQuery = !paginationComplete
                     if (hasIncompleteQuery) Log.member("会员签到页[本轮分页查询未完成] page=$page")
+                    signPageQuerySucceeded = paginationComplete && stopReason.isBlank() && !queryFailed
                 }
                 for ((scene, query) in queries) {
                     if (stopReason.isNotBlank() || ApplicationHookConstants.isOffline()) break
@@ -1915,6 +2055,9 @@ class AntMember : ModelTask() {
                         queryFailed = true
                         if (it is CancellationException || it is InterruptedException) throw it
                         Log.printStackTrace(TAG, "会员任务列表[$scene]查询异常", it)
+                    }
+                    if (scene == "signInAd" && !queryFailed && stopReason.isBlank()) {
+                        signInAdQuerySucceeded = true
                     }
                 }
                 JSONObject()
@@ -2723,8 +2866,19 @@ class AntMember : ModelTask() {
                 }
                 "memberExternalGameCenter" -> {
                     if (enableGameCenter?.value != true) return@executePersistentChild TaskExecutionOutcome.SKIPPED
-                    runExternalGameCenter()
-                    return@executePersistentChild TaskExecutionReport.current()?.outcome() ?: TaskExecutionOutcome.SUCCESS
+                    if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)) {
+                        return@executePersistentChild TaskExecutionOutcome.SUCCESS
+                    }
+                    val externalHandled = runExternalGameCenter()
+                    if (externalHandled && hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)) {
+                        setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)
+                        Log.member("游戏中心🎮[今日全部处理完成]")
+                    }
+                    return@executePersistentChild if (externalHandled) {
+                        TaskExecutionReport.current()?.outcome() ?: TaskExecutionOutcome.SUCCESS
+                    } else {
+                        TaskExecutionOutcome.FAILED
+                    }
                 }
             }
             if (memberTask?.value != true) return@executePersistentChild TaskExecutionOutcome.SKIPPED
@@ -3613,6 +3767,9 @@ class AntMember : ModelTask() {
         if (gainGold.isBlank()) {
             Log.member("保障金🏥[$title]#领取成功，返回未包含金额")
         } else {
+            memberYuanToCents(gainGold)?.takeIf { it > 0L }?.let { cents ->
+                MetricStore.add(MetricStore.Keys.MEMBER_INSURED_GOLD_TODAY, cents)
+            }
             Log.member("保障金🏥[$title]#+" + gainGold + "元")
         }
         return DailyTaskProcessResult.HANDLED
@@ -4861,6 +5018,17 @@ class AntMember : ModelTask() {
             }
         } catch (e: Exception) {
             Log.printStackTrace(TAG, e)
+        } finally {
+            markGoldTicketDoneIfReady()
+        }
+    }
+
+    private fun markGoldTicketDoneIfReady() {
+        if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_SIGN_DONE) &&
+            hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_HOME_DONE) &&
+            hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_WELFARE_DONE)
+        ) {
+            setFlagToday(StatusFlags.FLAG_ANTMEMBER_GOLD_TICKET_DONE)
         }
     }
 
@@ -5007,7 +5175,9 @@ class AntMember : ModelTask() {
             if (!ResChecker.checkRes(TAG, homeJson)) {
                 return null
             }
-            homeJson.optJSONObject("result")?.optJSONObject("upsertData")
+            val upsertData = homeJson.optJSONObject("result")?.optJSONObject("upsertData")
+            recordGoldTicketAssetMetrics(upsertData?.optJSONObject("assetInfo"))
+            return upsertData
         } catch (e: Exception) {
             Log.printStackTrace(TAG, e)
             null
@@ -5701,6 +5871,7 @@ class AntMember : ModelTask() {
 
             // 2. 获取余额
             val assetInfo = result.getJSONObject("assetInfo")
+            recordGoldTicketAssetMetrics(assetInfo)
 
             val availableAmount = assetInfo.optInt("availableAmount", 0)
             val minExchangeAmount = assetInfo.optInt("minExchangeAmount", 100)
@@ -5824,35 +5995,44 @@ class AntMember : ModelTask() {
         }
     }
 
-    private fun runExternalGameCenter() {
+    private fun runExternalGameCenter(): Boolean {
         val scene = "xlyy_WJCNJT"
         val source = "zfbhy_mc_wkenoz66"
         val uid = UserMap.currentUid
-        if (ApplicationHookConstants.isOffline()) return
+        if (ApplicationHookConstants.isOffline()) return false
         val executionState = TaskFlowExecutionState()
-        receiveExternalGamePrizes(scene, source, executionState)
+        var allCompleted = receiveExternalGamePrizes(scene, source, executionState).completed
         try {
             while (uid == UserMap.currentUid && !ApplicationHookConstants.isOffline() && !Thread.currentThread().isInterrupted) {
                 val result = TaskFlowEngine(
                     ExternalGameFeedTaskFlowAdapter(scene, source), executionState = executionState,
                 ).run()
-                if (result.interrupted || uid != UserMap.currentUid || ApplicationHookConstants.isOffline()) return
-                if (!receiveExternalGamePrizes(scene, source, executionState)) break
+                if (result.interrupted || uid != UserMap.currentUid || ApplicationHookConstants.isOffline()) return false
+                if (!result.completed) allCompleted = false
+                val prizeResult = receiveExternalGamePrizes(scene, source, executionState)
+                if (!prizeResult.completed) allCompleted = false
+                if (!prizeResult.progressed) break
                 // 宝箱领取可能开放下一批任务，重新使用原入口取列表。
             }
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
+            TaskExecutionReport.current()?.recordException()
+            allCompleted = false
             Log.printStackTrace(TAG, "会员外部游戏任务失败", t)
         } finally {
             if (uid == UserMap.currentUid && !ApplicationHookConstants.isOffline() && !Thread.currentThread().isInterrupted) {
-                receiveExternalGamePrizes(scene, source, executionState)
+                if (!receiveExternalGamePrizes(scene, source, executionState).completed) allCompleted = false
+            } else {
+                allCompleted = false
             }
         }
+        return allCompleted && uid == UserMap.currentUid && !ApplicationHookConstants.isOffline() &&
+            !Thread.currentThread().isInterrupted
     }
 
-    private fun receiveExternalGamePrizes(scene: String, source: String, executionState: TaskFlowExecutionState): Boolean {
+    private fun receiveExternalGamePrizes(scene: String, source: String, executionState: TaskFlowExecutionState): ExternalPrizeFlowResult {
         return try {
-            TaskFlowEngine(object : TaskFlowAdapter {
+            val result = TaskFlowEngine(object : TaskFlowAdapter {
                 override val moduleName = "AntMember"
                 override val flowName = "会员外部游戏宝箱"
                 override fun query(): JSONObject = GameCenterPlayRpcCall.queryExternalGameCenter(scene, "", "", source, "").response
@@ -5892,11 +6072,16 @@ class AntMember : ModelTask() {
                 }
                 override fun logInfo(message: String) = Log.member(message)
                 override fun logError(message: String) = Log.error(TAG, message)
-            }, executionState = executionState).run().progressed
+            }, executionState = executionState).run()
+            ExternalPrizeFlowResult(
+                completed = result.completed && !result.interrupted && result.failureCount == 0,
+                progressed = result.progressed,
+            )
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
+            TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, "外部游戏宝箱处理失败", t)
-            false
+            ExternalPrizeFlowResult(completed = false, progressed = false)
         }
     }
 
@@ -6076,11 +6261,14 @@ class AntMember : ModelTask() {
         override fun logError(message: String) = Log.error(TAG, message)
     }
 
-    private suspend fun enableGameCenter() {
+    private suspend fun enableGameCenter(): Boolean {
         try {
             if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)) {
                 Log.member("游戏中心🎮[今日已处理，跳过]")
-                return
+                return false
+            }
+            if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)) {
+                return true
             }
 
             var signInResult = DailyTaskProcessResult.UNKNOWN_FAILURE
@@ -6203,6 +6391,9 @@ class AntMember : ModelTask() {
                             val receiveAmount = batchData?.optInt("receiveAmount", -1) ?: -1
                             if (receiveAmount > 0) {
                                 val total = batchData?.optInt("totalAmount", -1) ?: -1
+                                if (total >= 0) {
+                                    MetricStore.put(MetricStore.Keys.MEMBER_GAME_COIN_TOTAL, total.toLong())
+                                }
                                 val summary = if (total >= 0) "，累计${total}玩乐豆" else ""
                                 Log.member("游戏中心🎮[本次领取${receiveAmount}玩乐豆$summary]")
                                 pointBallResult = DailyTaskProcessResult.HANDLED
@@ -6281,10 +6472,14 @@ class AntMember : ModelTask() {
                     p2eCashExchangeResult
                 ).all { it == DailyTaskProcessResult.HANDLED }
             ) {
-                setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)
+                setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)
+                return true
             }
+            return false
         } catch (t: Throwable) {
+            TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, t)
+            return false
         }
     }
 
@@ -8632,6 +8827,10 @@ class AntMember : ModelTask() {
     }
 
     internal fun beanExchangeRight() {
+        if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_BEAN_EXCHANGE_DONE)) {
+            Log.member("安心豆🫘今日兑换已处理，跳过")
+            return
+        }
         try {
             val selectedIds: Set<String> = beanExchangeRightList?.value
                 ?.filterNotNull()
@@ -8649,15 +8848,23 @@ class AntMember : ModelTask() {
             if (candidateMap.isEmpty()) {
                 beanRightMap.save(userId)
                 Log.member("安心豆🫘未获取到可兑换权益列表")
+                if (!ApplicationHookConstants.isOffline()) {
+                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_BEAN_EXCHANGE_DONE)
+                }
                 return
             }
-            val remainingSelectedIds: MutableSet<String>? = if (selectedIds.isNotEmpty()) selectedIds.toMutableSet() else null
+            val remainingSelectedIds: MutableSet<String> = selectedIds.toMutableSet()
+            var exchangeFailed = false
             candidateMap.values.forEach { candidate ->
                 beanRightMap.add(candidate.item.id, candidate.item.displayName())
                 if (!selectedIds.contains(candidate.item.id)) {
                     return@forEach
                 }
-                remainingSelectedIds?.remove(candidate.item.id)
+                remainingSelectedIds.remove(candidate.item.id)
+                if (!canBeanExchangeRightToday(candidate.item.id)) {
+                    Log.member("安心豆🫘跳过[${candidate.item.name}]#今日已兑换")
+                    return@forEach
+                }
                 when (candidate.item.safety) {
                     ExchangeSafety.UNAVAILABLE -> {
                         Log.member("安心豆🫘跳过[${candidate.item.displayName()}]#${candidate.item.safetyReason}")
@@ -8666,15 +8873,23 @@ class AntMember : ModelTask() {
                         Log.member("安心豆🫘已勾选[${candidate.item.displayName()}]#仅提醒，不自动兑换")
                     }
                     ExchangeSafety.AUTO -> {
-                        exchangeBeanCandidate(candidate)
+                        if (exchangeBeanCandidate(candidate)) {
+                            beanExchangeRightToday(candidate.item.id)
+                        } else {
+                            exchangeFailed = true
+                        }
                     }
                 }
             }
             beanRightMap.save(userId)
-            remainingSelectedIds
-                ?.forEach { Log.member("安心豆🫘已勾选[$it]#本次列表未返回，保留配置不删除") }
+            remainingSelectedIds.forEach { Log.member("安心豆🫘已勾选[$it]#本次列表未返回，保留配置不删除") }
             Log.member("安心豆🫘兑换列表刷新完成#${candidateMap.size}")
+            if (!exchangeFailed && !ApplicationHookConstants.isOffline()) {
+                setFlagToday(StatusFlags.FLAG_ANTMEMBER_BEAN_EXCHANGE_DONE)
+            }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            recordMemberItemOutcome("beanExchangeRight", TaskExecutionOutcome.FAILED)
             Log.printStackTrace(TAG, "beanExchangeRight err:", t)
         }
     }
@@ -8846,7 +9061,8 @@ class AntMember : ModelTask() {
                     break
                 }
                 if (!selectedIds.contains(candidate.item.id) ||
-                    candidate.item.effectTags.none { it.need == need }
+                    candidate.item.effectTags.none { it.need == need } ||
+                    !canBeanExchangeRightToday(candidate.item.id)
                 ) {
                     continue
                 }
@@ -8860,6 +9076,7 @@ class AntMember : ModelTask() {
                 }
                 attempted = true
                 if (exchangeBeanCandidate(candidate)) {
+                    beanExchangeRightToday(candidate.item.id)
                     exchangedCount += 1
                     Log.member("安心豆缺货补兑🫘[${candidate.item.name}]#${reason.ifBlank { need.name }}")
                 }
@@ -8941,7 +9158,9 @@ class AntMember : ModelTask() {
                 ?: accountInfo.optJSONObject("data")?.optJSONObject("result")
                 ?: accountInfo.optJSONObject("data")
                 ?: return@runCatching null
-            result.optInt("effectPoint", -1).takeIf { it >= 0 }
+            result.optInt("effectPoint", -1).takeIf { it >= 0 }?.also { balance ->
+                MetricStore.put(MetricStore.Keys.MEMBER_BEAN_BALANCE, balance.toLong())
+            }
         }.onFailure {
             Log.printStackTrace(TAG, "queryBlueBeanBalance err:", it)
         }.getOrNull()
@@ -9200,6 +9419,7 @@ class AntMember : ModelTask() {
             val stickerList = homeJson.optJSONObject("commonStickerRes")
                 ?.optJSONArray("stickerDetailList")
                 ?: JSONArray()
+            MetricStore.put(MetricStore.Keys.MEMBER_STICKER_TOTAL, stickerList.length().toLong())
 
             for (i in 0 until stickerList.length()) {
                 val sticker = stickerList.optJSONObject(i) ?: continue
@@ -9231,6 +9451,7 @@ class AntMember : ModelTask() {
                 }
             }
 
+            MetricStore.put(MetricStore.Keys.MEMBER_STICKER_UPGRADABLE, upgradeReqList.length().toLong())
             if (upgradeReqList.length() > 0) {
                 handled = true
                 val upgradeJson = JSONObject(AntMemberRpcCall.upgradeStickerBatch(upgradeReqList))
@@ -9243,6 +9464,7 @@ class AntMember : ModelTask() {
                         Log.error(TAG, "贴纸升级部分失败：$failedList")
                         success = false
                     } else {
+                        MetricStore.put(MetricStore.Keys.MEMBER_STICKER_UPGRADABLE, 0L)
                         Log.member("贴纸升级成功，数量：${upgradeReqList.length()}")
                     }
                 }
@@ -9318,7 +9540,12 @@ class AntMember : ModelTask() {
                 return StickerFollowUpResult(success = false)
             }
 
-            val prizeConsumerIdList = prizeHomeJson.optJSONArray("prizeConsumerIdList") ?: return StickerFollowUpResult()
+            val prizeConsumerIdList = prizeHomeJson.optJSONArray("prizeConsumerIdList")
+            MetricStore.put(
+                MetricStore.Keys.MEMBER_STICKER_DRAW_CHANCES,
+                (prizeConsumerIdList?.length() ?: 0).toLong(),
+            )
+            if (prizeConsumerIdList == null) return StickerFollowUpResult()
             if (prizeConsumerIdList.length() == 0) {
                 return StickerFollowUpResult()
             }
@@ -9336,6 +9563,9 @@ class AntMember : ModelTask() {
                     continue
                 }
                 logStickerPrizeResults("贴纸抽奖", drawJson)
+            }
+            if (success) {
+                MetricStore.put(MetricStore.Keys.MEMBER_STICKER_DRAW_CHANCES, 0L)
             }
         } catch (e: Exception) {
             Log.printStackTrace("$TAG collectStickerDrawingPrizes err", e)
@@ -9636,11 +9866,8 @@ class AntMember : ModelTask() {
          * 商家积分签到
          */
         private fun doMerchantSign(): Boolean = CoroutineUtils.run {
-            var handled = false
             try {
-                if (doMerchantZcjSignIn()) {
-                    handled = true
-                }
+                doMerchantZcjSignIn()
                 val homeBeforeSign = queryMerchantHomePage("签到前")
                 val signInAvailable = homeBeforeSign?.optJSONObject("data")
                     ?.takeIf { it.has("signIn") }
@@ -9652,13 +9879,11 @@ class AntMember : ModelTask() {
                 val s = AntMemberRpcCall.merchantSign()
                 var jo = JSONObject(s)
                 if (isMemberMarketingRpcRisk("AntMember.merchant.sign", jo)) {
-                    return@run handled
+                    return@run false
                 }
                 if (!ResChecker.checkRes(TAG, jo)) {
-                    if (!handled) {
-                        Log.member("doMerchantSign err:$s")
-                    }
-                    return@run handled
+                    Log.member("doMerchantSign err:$s")
+                    return@run false
                 }
                 jo = jo.getJSONObject("data")
                 val signResult = jo.optString("signInResult")
@@ -9686,7 +9911,7 @@ class AntMember : ModelTask() {
             } catch (t: Throwable) {
                 Log.printStackTrace(TAG, "kmdkSignIn err:", t)
             }
-            handled
+            false
         }
 
         private fun queryMerchantHomePage(scene: String): JSONObject? = CoroutineUtils.run {
@@ -9710,21 +9935,21 @@ class AntMember : ModelTask() {
         /**
          * 商家积分任务
          */
-        private suspend fun doMerchantMoreTask(): Unit = CoroutineUtils.run {
+        private suspend fun doMerchantMoreTask(): Boolean = CoroutineUtils.run {
             try {
                 val adapter = MerchantTaskFlowAdapter()
                 TaskFlowEngine(adapter, roundSleepMs = 425L).run()
                 if (adapter.taskListObserved && adapter.taskCount == 0) {
                     Log.member("商家服务🏬[积分任务]#未查询到任务列表")
                 }
-                if ((adapter.querySucceeded && adapter.taskListObserved && adapter.taskCount == 0) ||
-                    adapter.canMarkTodayDone()
-                ) {
-                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MERCHANT_MORE_TASK_DONE)
-                }
+                val taskCenterDone =
+                    (adapter.querySucceeded && adapter.taskListObserved && adapter.taskCount == 0) ||
+                        adapter.canMarkTodayDone()
                 collectMerchantPointBalls()
+                taskCenterDone
             } catch (t: Throwable) {
                 Log.printStackTrace(TAG, "merchantTaskFlow err:", t)
+                false
             }
         }
 

@@ -48,6 +48,11 @@
 「保护罩（603 次）」「浇水好友列表（220 次）」虽然是参数/列表字段，但每个都有独立 RPC，
 必须参与统计，否则面板上看不到这些业务。真机验证后森林由 34 项提升到 54 项。
 
+> 列表/策略型 `BUSINESS` 可以声明 `requiresEnabled` 依附父开关（如庄园的
+> `getFeedlList` 依附 `getFeed`、`notifyFriendList` 依附 `notifyFriend`）。
+> 父开关关闭时该小项不登记、不参与每日计划，面板显示「未启用」，
+> 不会出现「父功能没开、列表小项却已完成」的假完成。
+
 > 实现约束：`ItemPolicies.items` 用**两阶段构造**——先登记开关与参数，最后统一应用
 > `business()`。这样同一字段同时被 `params()` 和 `business()` 登记时，
 > 一定是 BUSINESS 生效。
@@ -186,7 +191,7 @@
 | `orchardChouChouLe` | 抽抽乐 | B |
 | `orchardSpreadManureCount` | 每日施肥次数 | P |
 | `orchardSpreadManureCountYeb` | 摇钱树施肥次数 | P |
-| `assistFriendList` | 助力好友列表 | P |
+| `assistFriendList` | 助力好友列表 | B |
 
 ### 5. 蚂蚁庄园 `AntFarm`
 
@@ -197,6 +202,7 @@
 | `doFarmTask` | 饲料任务 | B |
 | `kitchen` | 小鸡厨房 | B |
 | `aiKitchen` | 小鸡大厨 | B |
+| `aiKitchenShareFriendList` | 小鸡大厨赠送好友与次数 | B |
 | `recordFarmGame` | 小游戏改分 | B |
 | `enableChouchoule` | 装扮抽抽乐 | B |
 | `enableDdrawGameCenterAward` | 小鸡乐园开宝箱 | B |
@@ -213,17 +219,24 @@
 | `sendBackAnimal` | 遣返 | B |
 | `rewardFriend` | 打赏好友 | B |
 | `getFeed` | 一起拿饲料 | B |
+| `getFeedlList` | 一起拿饲料好友列表 | B |
 | `acceptGift` | 好友麦子收取 | B |
 | `visitAnimal` | 到访小鸡送礼 | B |
+| `visitFriendList` | 到访小鸡送礼好友与次数 | B |
 | `notifyFriend` | 通知赶鸡 | B |
+| `notifyFriendList` | 通知赶鸡好友列表 | B |
 | `family` | 家庭 | B |
+| `familyShareList` | 家庭好友分享名单 | B |
 | `donation` | 每日捐蛋 | B |
 | `loveChickenGathering` | 爱心鸡结号 | B |
 | `loveChickenAnytimeCheck` | 稳定模式评估 | B |
 | `loveChickenTrySpecialFood` | 蛋不足用特殊食品 | B |
 | `autoExchange` | 装扮最优兑换 | B |
+| `autoExchangeList` | 装扮抽抽乐自定义兑换列表 | B |
 | `paradiseCoinExchangeBenefit` | 小鸡乐园兑换权益 | B |
+| `paradiseCoinExchangeBenefitList` | 小鸡乐园权益列表 | B |
 | `queryOrnamentMall` | 装扮商城 | B |
+| `autoExchangeOrnamentLevel` | 装扮商城自动兑换等级 | B |
 
 ### 6. 运动 `AntSports`
 
@@ -279,6 +292,13 @@
 | `CollectStickers` | 账单贴纸 | B |
 | `billBlockWorld` | 账单拼贴世界 | B |
 
+> 会员小项的“完成”以服务端/流程确认的当日标记为准：会员任务需浮球与任务列表均处理完成；签到页任务、
+> 签到广告任务各自独立标记，且都依附“会员积分 | 任务”父开关；余额宝体验金需签到、券处理（无待用券也算
+> 处理完成）、兑换检查与任务流全部完成；黄金票需签到、首页任务与福利任务全部完成；开门打卡需报名与
+> 上午签到均完成；会员积分/安心豆兑换需本轮列表扫描与已勾选处理完成；游戏中心需基础签到/任务/乐豆/
+> 赚现金与外部游戏任务均完成；商家积分任务需任务中心与活动中心均完成。`账单贴纸 | 权益目录`
+> (`billCoinExchangeList`) 只是设置页目录，按参数处理，不作为小项统计。
+
 ### 8. 芝麻信用 `AntSesameCredit`
 
 | 小项 | 名称 | 类型 |
@@ -289,11 +309,17 @@
 | `collectSesame` | 芝麻粒领取 | B |
 | `collectSesameWithOneClick` | 芝麻粒一键收取 | B |
 | `sesameGrainExchange` | 芝麻粒兑换道具 | B |
-| `sesameGrainExchangeList` | 兑换列表 | P |
+| `sesameGrainExchangeList` | 兑换列表 | B |
 | `sesameAlchemy` | 芝麻炼金 | B |
 | `sesameAlchemyConsume` | 炼金消耗芝麻粒 | B |
-| `sesameAlchemyIgnoreStamina` | 体力不足继续 | B |
 | `enableZhimaTree` | 芝麻树 | B |
+
+> 芝麻信用小项的“完成”以服务端/流程确认的当日标记为准：信用任务需涨分任务全部处理且成长锦囊接取确认
+> （`FLAG_SESAME_TASK_DONE`）；瓜分活动按本轮报名确认标记（`splitSigned::<轮次>`）；成就馆需所有页签查询完成且
+> 领取队列回查无待处理；芝麻粒领取/一键收取共用领取完成标记，一键收取依附“芝麻粒 | 领取”；芝麻粒兑换需本轮
+> 已勾选列表处理完成（单件失败不标记整项完成），兑换列表依附“芝麻粒 | 兑换道具”且列表为空时不参与统计；炼金需
+> 签到、时段奖励、任务列表与次日奖励全部确认（`FLAG_SESAME_ALCHEMY_DONE`），消耗芝麻粒依附“芝麻炼金”；芝麻树
+> 需任务来源查询完整且无可执行/未知任务。上限/止损类标记（如当日领取上限、动作止损前缀）不作为完成依据。
 
 ### 9. 金豆夺宝 `GoldenBeanTreasure`
 
@@ -305,7 +331,7 @@
 | `goldenBeanManureRemainingAmount` | 换豆后保留肥料 | P |
 | `goldenBeanSesameExchangeDailyBeanAmount` | 芝麻粒换豆额度 | P |
 | `goldenBeanMallExchange` | 金豆商城兑换 | B |
-| `goldenBeanMallExchangeList` | 商城商品与次数 | P |
+| `goldenBeanMallExchangeList` | 商城商品与次数 | B |
 
 ### 10. 蚂蚁新村 `AntStall`
 
@@ -385,12 +411,12 @@
 | 小项 | 名称 | 类型 |
 | --- | --- | --- |
 | `cooperateWater` | 合种浇水 | B |
-| `cooperateWaterList` | 合种浇水列表 | P |
-| `cooperateWaterTotalLimitList` | 累计浇水上限 | P |
+| `cooperateWaterList` | 合种浇水列表 | B |
+| `cooperateWaterTotalLimitList` | 累计浇水上限 | B |
 | `cooperateSendCooperateBeckon` | 召唤队友浇水 | B |
 | `loveCooperateWater` | 真爱合种浇水 | B |
 | `loveCooperateWaterNum` | 真爱每日浇水总量 | P |
-| `teamCooperateWaterNum` | 组队每日浇水总量 | P |
+| `teamCooperateWaterNum` | 组队每日浇水总量 | B |
 | `teamCooperateWaterTotalLimit` | 组队累计上限 | P |
 
 ### 15. 绿色经营 `GreenFinance`
@@ -412,22 +438,24 @@
 | `myBankWelfareTask` | 福利金任务 | B |
 | `myBankWelfareSign` | 福利金签到 | B |
 | `myBankWelfareExchange` | 兑换权益 | B |
-| `myBankWelfareExchangeList` | 兑换列表 | P |
+| `myBankWelfareExchangeList` | 兑换列表 | B |
+
+> `myBankWelfareExchangeList` 依附父开关 `myBankWelfareExchange`，且勾选列表为空时不参与统计。
 
 ### 17. 古树保护 `EcoProtection`
 
 | 小项 | 名称 | 类型 |
 | --- | --- | --- |
 | `ancientTreeOnlyWeek` | 仅周一三五 | B |
-| `ancientTreeCityCodeList` | 城市区划 | P |
-| `marathonEnergyLimit` | 马拉松能量上限(g) | P |
+| `ancientTreeCityCodeList` | 城市区划 | B |
+| `marathonEnergyLimit` | 马拉松能量上限(g) | B |
 
 ### 18. 保护地 `Reserve`
 
 | 小项 | 名称 | 类型 |
 | --- | --- | --- |
-| `reserveList` | 每日申请次数 | P |
-| `certificateTargets` | 证书持有目标 | P |
+| `reserveList` | 每日申请次数 | B |
+| `certificateTargets` | 证书持有目标 | B |
 | `reserveEnergy` | 保留能量(g) | P |
 
 ### 19. 手动任务 `ManualTaskModel`
@@ -441,6 +469,12 @@
 | `farmGameLogic` | 游戏改分 | B |
 | `farmChouChouLe` | 装扮抽抽乐 | B |
 
+> `exchangeEnergyRainCard` 依附 `forestEnergyRain`。手动调度入口在「更多 → 手动任务」：
+> 页面直接按 `CustomTask` 发送广播，覆盖上述 6 项、庄园特殊美食/庄园道具 2 项以及 17 个任务模块整体触发；
+> 模块触发走 `startManualTask` 复用模块生命周期与互斥，模型式无 `task` 广播也会等待 `ManualTaskModel` 真正执行完毕，
+> 并按实际成功/失败回写对应小项结果，失败项不会被误标完成。
+> 执行结果按子任务逐个记录到 `manual.*` 指标（今日执行/成功/失败与各子任务次数，当日清零）。
+
 ### 20. AI 答题 `AnswerAI`
 
 | 小项 | 名称 | 类型 |
@@ -451,6 +485,10 @@
 | `aiMaxTokens` | 输出 Token 上限 | P |
 | `aiProvider` | 服务商 | P |
 | `aiApiFormat` | API 格式 | P |
+
+> 支持 OpenAI Responses / Chat Completions、Gemini 原生 / OpenAI 兼容、Claude 原生 / OpenAI 兼容。
+> 答题顺序为：已验证正确缓存 → AI 请求 → 兜底选项；命中缓存或 AI 成功/兜底/异常均记入 `ai.*` 指标（当日清零）。
+> 正确缓存按 `日志通道|题目` 存放在 `DataStore`，更新与移除走事务；`ai.enabled` 与 `ai.cacheEntries` 由状态导出实时派生。
 
 ## 三、状态字段（`lxself-state.json`）
 
@@ -474,6 +512,7 @@
 
 | 字段 | 含义 |
 | --- | --- |
+| `enabled` | 该小项当前是否启用（`SWITCH` 看开关值，`BUSINESS` 还要求父开关与列表/阈值满足）；面板据此显示「未启用」并排除出“未执行”统计 |
 | `state` | 完成 / 未完成 / 未到期 / 暂停 / 屏蔽 / 失败 / 跳过 |
 | `blockedUntilMs` | 风控屏蔽到期时间 |
 | `blockReason` | 屏蔽原因（服务端码或 `frequency`） |
@@ -583,6 +622,14 @@
 
 所以排查时若看到大量「失败」且 `lastRunAtMs` 高度集中在同一毫秒，先看那段时间的
 `record.log` 是不是一次 `2000/登录超时` 或 `enterOffline`，而不是逐个功能去找业务 bug。
+
+#### 大项失败不再连坐小项
+
+`ItemRecorder.settle()` 现在只把**业务层显式回写 FAILED** 的小项记为失败；
+大项整体失败但某个小项没有自己的结论时，该小项保持「未完成/未执行」，
+不会被一次共用查询异常批量刷红。大项本身的失败仍会在小项表的标题行显示「失败」，
+并可对照 `record.log` 定位。这样面板上的红色只代表“这个小项确实失败了”，
+而不是“同一模块里别的地方出过错”。
 
 #### `2000/登录超时` 不是账号退出
 

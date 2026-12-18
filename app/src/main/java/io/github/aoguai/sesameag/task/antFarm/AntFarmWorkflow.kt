@@ -5,8 +5,10 @@ import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
+import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.util.TimeCounter
 import io.github.aoguai.sesameag.util.maps.UserMap
 import org.json.JSONObject
@@ -30,7 +32,11 @@ internal suspend fun AntFarm.runFarmLifecycleWorkflow(tc: TimeCounter): Boolean 
     }
 
     if (shouldRunNpcAnimalLogic()) {
-        handleNpcAnimalLogic()
+        val npcResult = handleNpcAnimalLogic()
+        if (!npcResult.success && npcResult.deferredReason == null) {
+            Log.error("AntFarm", "NPC小鸡处理失败: $npcResult")
+            recordFarmFailure()
+        }
         tc.countDebug("NPC小鸡任务")
     }
 
@@ -61,13 +67,37 @@ internal suspend fun AntFarm.runFarmTaskWorkflow(
     }
 
     if (useNewEggCard?.value == true) {
-        useFarmTool(ownerFarmId, AntFarm.ToolType.NEWEGGTOOL)
-        syncAnimalStatus(ownerFarmId)
+        val eggsBefore = harvestBenevolenceScore
+        when (useFarmToolDetailed(ownerFarmId, AntFarm.ToolType.NEWEGGTOOL)) {
+            AntFarm.FarmToolUseResult.SUCCESS -> {
+                syncAnimalStatus(ownerFarmId)
+                recordFarmItemOutcome(
+                    "useNewEggCard",
+                    if (harvestBenevolenceScore > eggsBefore) TaskExecutionOutcome.SUCCESS
+                    else TaskExecutionOutcome.SKIPPED,
+                )
+            }
+            AntFarm.FarmToolUseResult.SKIPPED ->
+                recordFarmItemOutcome("useNewEggCard", TaskExecutionOutcome.SKIPPED)
+            AntFarm.FarmToolUseResult.FAILED ->
+                recordFarmItemOutcome("useNewEggCard", TaskExecutionOutcome.FAILED)
+        }
         tc.countDebug("使用新蛋卡")
     }
     if (useFenceTool?.value == true) {
-        useFarmTool(ownerFarmId, AntFarm.ToolType.FENCETOOL)
-        syncAnimalStatus(ownerFarmId)
+        when (useFarmToolDetailed(ownerFarmId, AntFarm.ToolType.FENCETOOL)) {
+            AntFarm.FarmToolUseResult.SUCCESS -> {
+                syncAnimalStatus(ownerFarmId)
+                recordFarmItemOutcome(
+                    "useFenceTool",
+                    if (isFenceActive()) TaskExecutionOutcome.SUCCESS else TaskExecutionOutcome.SKIPPED,
+                )
+            }
+            AntFarm.FarmToolUseResult.SKIPPED ->
+                recordFarmItemOutcome("useFenceTool", TaskExecutionOutcome.SKIPPED)
+            AntFarm.FarmToolUseResult.FAILED ->
+                recordFarmItemOutcome("useFenceTool", TaskExecutionOutcome.FAILED)
+        }
         tc.countDebug("使用篱笆卡")
     }
     if (useDollTool?.value == true) {
@@ -140,6 +170,7 @@ private fun AntFarm.donateSunflowerSeeds() {
         val projects = JSONObject(AntFarmRpcCall.listActivityInfo())
         if (projects.optString("resultCode") != "100") {
             Log.error("AntFarm", "葵花籽捐赠项目查询失败 raw=$projects")
+            recordFarmItemOutcome("donation", TaskExecutionOutcome.FAILED)
             return
         }
         val activities = projects.optJSONArray("activityInfos") ?: return
@@ -242,13 +273,20 @@ internal suspend fun AntFarm.runFarmSocialWorkflow(
     }
 
     if (family?.value == true) {
-        AntFarmFamily.run(
-            familyOptions!!,
-            familyShareList!!,
-            familyShareMode?.value ?: AntFarm.FamilyShareMode.INVITE_SELECTED,
-            familyAssignStrategy?.value ?: AntFarm.FamilyAssignStrategy.RANDOM,
-        )
-        tc.countDebug("家庭任务")
+        val options = familyOptions
+        val shareList = familyShareList
+        if (options == null || shareList == null) {
+            recordFarmItemOutcome("family", TaskExecutionOutcome.SKIPPED)
+            Log.error("AntFarm", "家庭开关已开启但家庭选项/分享名单未初始化，跳过家庭任务")
+        } else {
+            AntFarmFamily.run(
+                options,
+                shareList,
+                familyShareMode?.value ?: AntFarm.FamilyShareMode.INVITE_SELECTED,
+                familyAssignStrategy?.value ?: AntFarm.FamilyAssignStrategy.RANDOM,
+            )
+            tc.countDebug("家庭任务")
+        }
     }
 
     feedFriend()
@@ -276,7 +314,11 @@ internal suspend fun AntFarm.runFarmSocialWorkflow(
 
     if (enableDdrawGameCenterAward?.value == true) {
         cancelPersistentChildTask("game_center")
-        FarmGame.drawGameCenterAward()
+        val confirmed = FarmGame.drawGameCenterAward()
+        recordFarmItemOutcome(
+            "enableDdrawGameCenterAward",
+            if (confirmed) TaskExecutionOutcome.SUCCESS else TaskExecutionOutcome.DEFERRED,
+        )
         tc.countDebug("开宝箱")
     }
     if (paradiseCoinExchangeBenefit?.value == true) {
@@ -381,7 +423,13 @@ internal suspend fun AntFarm.runFarmResourceWork(
             if (ApplicationHookConstants.isOffline()) return progressed
             val hired = hireAnimal()
             progressed = progressed || hired.progressChanged
-            if (!hired.success && hired.deferredReason == null) Log.error("AntFarm", "资源流程雇佣失败:$hired")
+            if (!hired.success && hired.deferredReason == null) {
+                Log.error("AntFarm", "资源流程雇佣失败:$hired")
+                recordFarmItemOutcome("hireAnimal", TaskExecutionOutcome.FAILED)
+                recordFarmFailure()
+            } else if (!hired.success && hired.deferredReason != null) {
+                recordFarmItemOutcome("hireAnimal", TaskExecutionOutcome.SKIPPED)
+            }
         }
     }
     if (ApplicationHookConstants.isOffline()) return progressed
@@ -390,6 +438,17 @@ internal suspend fun AntFarm.runFarmResourceWork(
     }
     if (ApplicationHookConstants.isOffline()) return progressed
     val shared = runFarmAiKitchenShare()
+    shared.failure?.let {
+        Log.error("AntFarm", "小鸡大厨赠送食材失败: $it")
+        recordFarmItemOutcome("aiKitchenShareFriendList", TaskExecutionOutcome.FAILED)
+        if (it.failureType !in setOf(
+                TaskRpcFailureType.BUSINESS_LIMIT,
+                TaskRpcFailureType.TERMINAL_DONE,
+            )
+        ) {
+            recordFarmFailure()
+        }
+    }
     if (ApplicationHookConstants.isOffline()) return progressed
     val kitchen = runFarmKitchen()
     progressed = progressed || shared.progressed || kitchen.progressed
