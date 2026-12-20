@@ -293,6 +293,14 @@ class AntMember : ModelTask() {
         UNCONFIRMED
     }
 
+    private enum class CurrentMemberTaskListProcessState {
+        COMPLETED,
+        NO_ACTIONABLE_TASK,
+        FAILED,
+        NO_TASK,
+        UNKNOWN
+    }
+
     internal val memberFloatingBallQueue = SerialTaskQueue()
 
     private data class MemberFloatingBallTaskRef(
@@ -6480,7 +6488,7 @@ class AntMember : ModelTask() {
 
             val p2eHandled = memberFloatingBallQueue.submit { runGameCenterP2e() }
             // 当日已处理的固定档不重复提交；动态任务、乐豆和游戏奖励仍按各自列表刷新。
-            if (handledToday || ApplicationHookConstants.isOffline()) return
+            if (handledToday || ApplicationHookConstants.isOffline()) return false
 
             // 7. 仅在服务端返回当前选中的固定10元档时自动提现。
             try {

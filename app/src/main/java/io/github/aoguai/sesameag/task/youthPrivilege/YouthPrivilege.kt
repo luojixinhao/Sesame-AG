@@ -573,7 +573,7 @@ class YouthPrivilege : ModelTask() {
                 val skipped = shouldSkip(item) ||
                     (isBlacklisted(item) && mapPhase(item) != TaskFlowPhase.REWARD_READY)
                 if (skipped) {
-                    if (isUnresolvedWhenSkipped(item)) total++
+                    if (isUnresolvedWhenSkipped(item, TaskBlacklist.getBlacklist(moduleName))) total++
                     continue
                 }
                 total++
