@@ -54,9 +54,9 @@
   .card-row.wide-right { grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); }
   .card-row.wide-right .progress { align-content: flex-start; }
   .card-row.wide-right .progress .chip { white-space: normal; }
-  /* 窄列内上下堆叠：正在执行在上、循环继续在下 */
-  .run-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-  .run-side > * { margin-bottom: 0; }
+  /* 栏内上下堆叠：今日已完成/任务轮摘要、正在执行/循环继续都用它 */
+  .side-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .side-stack > * { margin-bottom: 0; }
   /* 窄屏放不下两栏时退回上下排列 */
   @media (max-width: 1080px) {
     .card-row, .card-row.wide-right { grid-template-columns: minmax(0, 1fr); }
@@ -1739,18 +1739,22 @@ function renderDeviceBody(core, deviceId, data) {
   // 大项目录名本身就是精确匹配的候选，包含匹配时不能抢走它们。
   const exactNames = new Set(majors.map(m => m.name).filter(Boolean));
 
-  // 指标与任务轮摘要并排：两者都是纵向堆叠的长卡，横排能省掉一半高度。
-  // 只有一块有内容时不套两栏容器，避免独占的半宽空位。
+  // 指标与右栏（今日已完成在上、任务轮摘要在下）并排：三者都是纵向堆叠的卡，
+  // 横排能省掉一半高度。只有一块有内容时不套两栏容器，避免独占的半宽空位。
   const metricsHtml = renderMetrics(core.metrics);
+  const actionsHtml = renderDailyActions(core.dailyActions);
   const roundsHtml = renderRoundSummaries(data || {});
-  const topRow = metricsHtml && roundsHtml
-    ? `<div class="card-row">${metricsHtml}${roundsHtml}</div>`
-    : metricsHtml + roundsHtml;
+  const rightSide = actionsHtml && roundsHtml
+    ? `<div class="side-stack">${actionsHtml}${roundsHtml}</div>`
+    : actionsHtml + roundsHtml;
+  const topRow = metricsHtml && rightSide
+    ? `<div class="card-row">${metricsHtml}${rightSide}</div>`
+    : metricsHtml + rightSide;
 
   // 正在执行（含循环继续提示）与本轮 record.log 并排：窄列只占 1/4，日志吃满剩余宽度。
   // 没有日志时不套两栏容器，避免独占的 1/4 空位。
   const runSide = renderProgress(data || {}) + renderRotationAlert(core.risk);
-  const sideHtml = runSide ? `<div class="run-side">${runSide}</div>` : "";
+  const sideHtml = runSide ? `<div class="side-stack">${runSide}</div>` : "";
   const logHtml = renderRecordLog(data || {});
   const runRow = sideHtml && logHtml
     ? `<div class="card-row wide-right">${sideHtml}${logHtml}</div>`
@@ -1767,7 +1771,6 @@ function renderDeviceBody(core, deviceId, data) {
   return [
     notice,
     topRow,
-    renderDailyActions(core.dailyActions),
     runRow,
     planRow,
     renderAlerts(core.risk),
