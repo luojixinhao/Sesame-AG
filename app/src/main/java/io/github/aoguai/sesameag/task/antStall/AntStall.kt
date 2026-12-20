@@ -716,7 +716,7 @@ class AntStall : ModelTask() {
                     if (seat?.optString("status") == "FREE") {
                         Log.stall("新村摊位[$seatId]已空闲，无需重复请走")
                         reservedInviteShopUserIds.remove(shopUserId)
-                        sentUserId.clear()
+                        // 保留本轮已尝试的好友，避免在第二个摊位重复邀请。
                         sentUserId.addAll(collectOccupiedStallUsers(seats))
                         if (stallInviteShop.value == true) {
                             onInvite?.invoke(inviteOpen(seatId, sentUserId))
@@ -761,9 +761,12 @@ class AntStall : ModelTask() {
                 var attempted = false
                 var failed = false
                 for (i in (0 until friendRankList.length()).shuffled()) {
-                    val friend = friendRankList.optJSONObject(i) ?: continue
-                    val friendUserId = friend.optString("userId").trim()
-                    if (friendUserId.isBlank()) continue
+                    val friend = friendRankList.optJSONObject(i)
+                    val friendUserId = (friend?.opt("userId") as? String)?.trim().orEmpty()
+                    if (friend == null || friendUserId.isBlank()) {
+                        Log.error(TAG, "邀请开店列表缺少好友标识，跳过第${i + 1}项")
+                        continue
+                    }
 
                     var isInviteShop = stallInviteShopList.contains(friendUserId)
                     if (stallInviteShopType.value == StallInviteShopType.DONT_INVITE) {
@@ -783,15 +786,23 @@ class AntStall : ModelTask() {
                     }
 
                     attempted = true
-                    val inviteResponse = AntStallRpcCall.oneKeyInviteOpenShop(friendUserId, seatId)
-                    if (inviteResponse.isEmpty()) {
+                    sentUserId.add(friendUserId)
+                    val inviteJson = try {
+                        val inviteResponse = AntStallRpcCall.oneKeyInviteOpenShop(friendUserId, seatId)
+                        if (inviteResponse.isEmpty()) {
+                            reservedInviteShopUserIds.remove(friendUserId)
+                            failed = true
+                            Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店返回空,跳过")
+                            continue
+                        }
+                        JSONObject(inviteResponse)
+                    } catch (t: Exception) {
                         reservedInviteShopUserIds.remove(friendUserId)
                         failed = true
-                        Log.stall("邀请[${UserMap.getMaskName(friendUserId)}]开店返回空,跳过")
+                        if (t is InterruptedException || t is CancellationException) throw t
+                        Log.printStackTrace(TAG, "邀请[${UserMap.getMaskName(friendUserId)}]开店异常:", t)
                         continue
                     }
-
-                    val inviteJson = JSONObject(inviteResponse)
                     if (inviteJson.optString("resultCode") == "B_OPEN_SHOP_LIMIT") {
                         // 同一好友当前只能摆一个小摊；释放占位，等对方摊位释放或状态变化后再试。
                         reservedInviteShopUserIds.remove(friendUserId)
@@ -827,18 +838,7 @@ class AntStall : ModelTask() {
         val inviteOutcomes = mutableListOf<TaskExecutionOutcome>()
         var allowRejectFailed = false
         try {
-            val sentUserId = mutableSetOf<String>()
-
-            // 记录已占用的用户
-            for (i in 1..2) {
-                val seat = seatsMap.getJSONObject("GUEST_0$i")
-                if (seat.getString("status") == "BUSY") {
-                    val rentLastUser = seat.optString("rentLastUser")
-                    if (rentLastUser.isNotEmpty()) {
-                        sentUserId.add(rentLastUser)
-                    }
-                }
-            }
+            val sentUserId = collectOccupiedStallUsers(seatsMap)
 
             // 处理每个摊位
             for (i in (1..2).shuffled()) {
