@@ -1023,15 +1023,26 @@ object RpcTrafficCapture {
                                         recordHostResponse(associated, payload, terminal = false, note = "response_body_not_observed; $responseNote")
                                     } else {
                                         val api = args.getOrNull(0) as? String ?: "${targetClass.name}#$methodName"
-                                        val candidates = if (api.startsWith("http://") || api.startsWith("https://") || api in mtopTaskMethods) {
-                                            synchronized(pendingLock) {
-                                                pendingAriverRequestsById.values.filter { item ->
-                                                    val requestUrl = item.bridgeRequestUrl
-                                                    item.source == TrafficSource.MINI_HTTP &&
-                                                        (item.method == api || requestUrl?.substringBefore('?') == api.substringBefore('?'))
+                                        val candidates = when {
+                                            api.startsWith("http://") || api.startsWith("https://") -> {
+                                                synchronized(pendingLock) {
+                                                    pendingAriverRequestsById.values.filter { item ->
+                                                        val requestUrl = item.bridgeRequestUrl
+                                                        item.source == TrafficSource.MINI_HTTP &&
+                                                            (item.method == api ||
+                                                                requestUrl?.substringBefore('?') == api.substringBefore('?'))
+                                                    }
                                                 }
                                             }
-                                        } else emptyList()
+                                            api in mtopTaskMethods -> {
+                                                synchronized(pendingLock) {
+                                                    pendingAriverRequestsById.values.filter { item ->
+                                                        item.source == TrafficSource.ARIVER_RPC && item.method == api
+                                                    }
+                                                }
+                                            }
+                                            else -> emptyList()
+                                        }
                                         val matched = candidates.singleOrNull()
                                         if (matched != null) {
                                             val body = args.getOrNull(1)?.toString()

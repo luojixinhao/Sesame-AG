@@ -15,38 +15,8 @@ import org.json.JSONObject
 /** 四个乐园沿用 0.2.8 的动作选择和回查，其他游戏仍走 NonDurationGameTask。 */
 internal object LeyuanGameTask {
     /** 次数为当前动作的剩余进度，-1 表示合同未给出次数，不代表只需一次上报。 */
-    private fun nonDurationAction(task: JSONObject, appId: String): Pair<String, Int>? {
-        if (task.optString("appId").let { it.isNotBlank() && it != appId } ||
-            task.optString("taskType") == "GAME_PAY") return null
-        if (appId == "2021005109675436" &&
-            listOf(task.optString("bizKey"), task.optString("taskType"), task.optString("taskId"))
-                .contains("AI_KITCHEN_GAME_MSQYJ")) {
-            // 厨房合成30次对应三次每10次合成事件；所属任务回查可提前结束。
-            return "iapmsqyj_game_hecheng_every_10" to
-                if (task.optString("taskStatus") in setOf("FINISHED", "RECEIVED")) 0 else 3
-        }
-        val taskId = task.optString("taskId")
-        val countedId = taskId.contains("__")
-        val parts = taskId.split(if (countedId) "__" else "#")
-        val action = task.optString("action_code").ifBlank { task.optString("actionCode") }.ifBlank {
-            when {
-                parts.size == 3 && parts[0] == appId -> parts[1]
-                !countedId && parts.size == 2 && parts[0] != appId -> parts[0]
-                else -> ""
-            }
-        }
-        if (action.isBlank()) return null
-        val progress = task.optJSONObject("taskProgressVO")
-        val total = progress?.optInt("totalProgress", -1) ?: -1
-        val current = progress?.optInt("currentProgress", -1) ?: -1
-        val remaining = when {
-            task.optString("taskStatus") in setOf("FINISHED", "RECEIVED", "COMPLETED") -> 0
-            total >= 0 && current >= 0 -> (total - current).coerceAtLeast(0)
-            countedId && parts.size == 3 && parts[0] == appId -> parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: -1
-            else -> -1
-        }
-        return action to remaining
-    }
+    private fun nonDurationAction(task: JSONObject, appId: String): Pair<String, Int>? =
+        GameCenterPlayRpcCall.nonDurationAction(task, appId)
 
     private data class Contract(
         val descriptor: GameCenterPlayRpcCall.GameTaskDescriptor,
@@ -364,10 +334,8 @@ internal object LeyuanGameTask {
             }
         }
         if (actions.values.all { it == 0 }) {
-            return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING,
-                message = "对应游戏组件已无剩余动作，本轮未发起上报",
-                rpc = "queryGameComponent", raw = contract.raw, detail = detail,
-            ).copy(submissionStarted = false)
+            return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
+                .copy(submissionStarted = false, rpc = "queryGameComponent", raw = contract.raw, detail = detail)
         }
         val needsAccumulation = !businessConfirmed && contractProgressed && remainingContract
         if (businessConfirmed) return TaskFlowActionResult.success(refreshAfterAction = true)

@@ -1177,7 +1177,7 @@ class AntOrchard : ModelTask() {
 
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase {
             if (item.type == "smashedGoldenEgg") return TaskFlowPhase.READY_TO_COMPLETE
-            if (item.type == "goldenEgg") return when (GameCenterPlayRpcCall.resolveTaskAction(item.raw).action) {
+            if (item.type == "goldenEgg") return when (GameCenterPlayRpcCall.resolveTaskAction(item.raw, leyuan = true).action) {
                 GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT,
                 GameCenterPlayRpcCall.TaskAction.DURATION_ONLY,
                 GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION,
@@ -1211,7 +1211,8 @@ class AntOrchard : ModelTask() {
                         ?: EmptyCoroutineContext,
                 ) {
                     GameCenterPlayRpcCall.advanceTask(
-                        "orchard_game_center:${item.sceneCode}:${item.id}", GameCenterPlayRpcCall.resolveTaskAction(item.raw),
+                        "orchard_game_center:${item.sceneCode}:${item.id}",
+                        GameCenterPlayRpcCall.resolveTaskAction(item.raw, leyuan = true),
                         item.raw, channel = "nongchangleyuan", detail = orchardActionDetail(item, "gameCenterReport"),
                         logger = Log::orchard, confirmProgress = {
                             val response = query()
@@ -1460,7 +1461,7 @@ class AntOrchard : ModelTask() {
                         item.actionType == "ANTFARM_COLLECT_MANURE" ||
                             item.actionType == "XLIGHT" ||
                             item.raw?.let(::orchardGamePlayContract) != null ||
-                            GameCenterPlayRpcCall.resolveTaskAction(item.raw).action == GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT ||
+                            GameCenterPlayRpcCall.resolveTaskAction(item.raw, leyuan = true).action == GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT ||
                             (!userId.isNullOrBlank() && item.sceneCode.isNotBlank() && item.type.isNotBlank()) ->
                             TaskFlowPhase.READY_TO_COMPLETE
 
@@ -1616,7 +1617,7 @@ class AntOrchard : ModelTask() {
                 Log.orchard("农场阶段任务[${item.title}] 第${stage + 1}阶段获得${award.optInt("deltaAwardCount")}g肥料")
                 return TaskFlowActionResult.success()
             }
-            val gameAction = GameCenterPlayRpcCall.resolveTaskAction(task)
+            val gameAction = GameCenterPlayRpcCall.resolveTaskAction(task, leyuan = true)
             if (gameAction.action == GameCenterPlayRpcCall.TaskAction.EXTERNAL_BROWSE) {
                 return GameCenterPlayRpcCall.advanceExternalBrowseTask("orchardBrowse:${item.sceneCode}:${item.id}:${item.progress}", task)
             }
@@ -1646,7 +1647,7 @@ class AntOrchard : ModelTask() {
                     task = task,
                 )
             }
-            if (item.actionType != "TRIGGER" && GameCenterPlayRpcCall.describeTask(task).isGameTask &&
+            if (item.actionType != "TRIGGER" && GameCenterPlayRpcCall.describeTask(task, leyuan = true).isGameTask &&
                 gameAction.action in setOf(
                     GameCenterPlayRpcCall.TaskAction.DEFERRED, GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
                 )) return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, gameAction.reason)
@@ -1901,9 +1902,10 @@ class AntOrchard : ModelTask() {
     }
 
     private fun resolveLeyuanAwardCount(task: JSONObject): Int? =
-        sequenceOf("awardCount", "totalAwardCount", "nextStageAwardCount")
-            .map { task.optInt(it) }
-            .firstOrNull { it > 0 }
+        (task.optInt("totalAwardCount") - task.optInt("alreadyReceiveAwardCount")).takeIf { it > 0 }
+            ?: sequenceOf("awardCount", "nextStageAwardCount")
+                .map { task.optInt(it) }
+                .firstOrNull { it > 0 }
 
     private fun resolveLeyuanTaskTitle(task: JSONObject): String =
         task.optJSONObject("bizInfo")?.optString("title")?.takeIf { it.isNotBlank() }

@@ -88,6 +88,9 @@ object StatusFlags {
     /** 森林 1V1 能量挑战赛：今日已查询并处理待领奖励 */
     const val FLAG_ANTFOREST_ENERGY_PVP_CHALLENGE_DONE: String = "AntForest::energyPvpChallengeDone"
 
+    /** 森林：换对手卡按场次记录尝试，避免同一场重复使用。 */
+    const val FLAG_ANTFOREST_ENERGY_PVP_SWITCH_DEFENDER_PREFIX: String = "AntForest::energyPvpSwitchDefender:"
+
     /** 森林每日竞猜：今日已处理。 */
     const val FLAG_ANTFOREST_ENERGY_PVP_QUIZ_DONE = "AntForest::energyPvpQuizDone"
 
@@ -179,15 +182,6 @@ object StatusFlags {
     const val FLAG_ANTMEMBER_MEMBER_SIGN_DONE: String = "AntMember::memberSignDone"
 
     const val FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY = "AntMember::memberFloatingBallFailedToday"
-
-    /** 今日会员任务已处理到无需继续刷新 */
-    const val FLAG_ANTMEMBER_MEMBER_TASK_EMPTY_TODAY: String = "AntMember::memberTaskEmptyToday"
-
-    /** 会员签到页任务：今日分页查询与任务处理完成 */
-    const val FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE: String = "AntMember::memberSignPageTaskDone"
-
-    /** 会员签到广告任务：今日列表查询与任务处理完成 */
-    const val FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE: String = "AntMember::memberSignInAdTaskDone"
 
     /** RPC 今日硬阻塞停止标识；后缀为完整 RPC 方法名。 */
     const val FLAG_RPC_DAILY_RISK_STOP_PREFIX: String = "Rpc::dailyRiskStop::"
@@ -283,6 +277,9 @@ object StatusFlags {
 
     /** 芝麻信用：瓜分报名已完成前缀（后缀为轮次，每天只需一次） */
     const val FLAG_SESAME_SPLIT_SIGNED_PREFIX: String = "AntSesameCredit::splitSigned::"
+
+    /** 芝麻信用：瓜分活动按轮次记录已结算日志，仅用于避免重复播报。 */
+    const val FLAG_SESAME_SPLIT_SETTLED_PREFIX: String = "AntSesameCredit::splitSettled:"
 
     /** 芝麻信用：今日是否已处理芝麻粒福利签到 */
     const val FLAG_SESAME_ZML_CHECKIN_DONE: String = "AntSesameCredit::zmlCheckInDone"
@@ -460,14 +457,8 @@ object StatusFlags {
     /** 神奇海洋：帮助好友清理垃圾今日已达到上限 */
     const val FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT = "Ocean::HELP_CLEAN_ALL_FRIEND_LIMIT"
 
-    /** 神奇海洋：今日任务列表已确认无可执行项 */
-    const val FLAG_ANTOCEAN_TASKS_DONE = "AntOcean::tasksDone"
-
     /** 神奇海洋：连续访问任务今天已取得有效进度 */
     const val FLAG_ANTOCEAN_CONSECUTIVE_VISIT_DONE = "AntOcean::consecutiveVisitDone"
-
-    /** 神奇海洋：完成动作被明确拒绝后，仅停止同一快照的当日重放。 */
-    const val FLAG_ANTOCEAN_ACTION_STOP_PREFIX = "AntOcean::taskActionStop::"
 
     /** 海洋摸鱼：不可重试动作与主任务分开保存，便于独立清理。 */
     const val FLAG_ANTOCEAN_AIFISH_ACTION_STOP_PREFIX = "AntOcean::aiFishActionStop::"

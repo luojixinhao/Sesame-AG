@@ -385,6 +385,7 @@ class TaskFlowEngine(
         val failures = mutableSetOf<String>()
         val skippedToday = mutableSetOf<String>()
         val autoBlacklist = mutableSetOf<String>()
+        val nonTimedDeferredReasons = mutableMapOf<DeferredReason, Int>()
         var rounds = 0
         var progressed = false
         var actionAttempted = false
@@ -445,7 +446,12 @@ class TaskFlowEngine(
                 }
                 pending.clear()
             }
-            val counts = waiting.keys.mapNotNull { executionState.deferredActionReasons[it] }.groupingBy { it }.eachCount()
+            val counts = buildMap {
+                waiting.keys.mapNotNull { executionState.deferredActionReasons[it] }.forEach { reason ->
+                    merge(reason, 1, Int::plus)
+                }
+                nonTimedDeferredReasons.forEach { (reason, count) -> merge(reason, count, Int::plus) }
+            }
             val result = TaskFlowRunResult(
                 completed = completed && failures.isEmpty() && !stopActions && !interrupted && !queryFailed && waiting.isEmpty(),
                 progressed = progressed,
@@ -555,6 +561,7 @@ class TaskFlowEngine(
                     confirmed++
                 } else {
                     val unchanged = queryComplete && refreshed != null && previous.id.isNotBlank() &&
+                        action != TaskFlowAction.RECEIVE &&
                         phase != TaskFlowPhase.UNKNOWN && !result.progressChanged && actionSnapshotKey(refreshed, action) == key
                     val message = when {
                         matches.size > 1 -> "原任务存在多条不同进度"
@@ -585,10 +592,6 @@ class TaskFlowEngine(
                 if (ApplicationHookConstants.isOffline()) return finish(interrupted = true)
                 val key = actionSnapshotKey(item, action)
                 val businessKey = adapter.blacklistKey(item, action)
-                // 回查未明确前，同一业务动作不能因列表展示的进度不同而再次提交。
-                if (businessKey.isNotBlank() && pending.values.any { (previous, submittedAction, _) ->
-                        submittedAction == action && adapter.blacklistKey(previous, action) == businessKey
-                    }) continue
                 if (key in failures || businessKey in failures || key in autoBlacklist || businessKey in autoBlacklist) {
                     executionState.deferredActionKeys.remove(key)
                     executionState.deferredActionReasons.remove(key)
@@ -663,6 +666,9 @@ class TaskFlowEngine(
                     }
                     skipped || result.failureType == null && result.success &&
                         !result.progressChanged && result.submissionStarted == false -> {
+                        reason?.takeIf {
+                            it == DeferredReason.STATE_CONFIRMATION || it == DeferredReason.PREREQUISITE_PENDING
+                        }?.let { nonTimedDeferredReasons.merge(it, 1, Int::plus) }
                         refresh = refresh || result.refreshAfterAction
                         roundActions += TaskFlowRoundAction("跳过${action.logName}", item.title)
                     }
@@ -879,11 +885,12 @@ class TaskFlowEngine(
 
             TaskRpcFailureType.BUSINESS_LIMIT,
             TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+            TaskRpcFailureType.RETRYABLE_RPC,
+            -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
+
             TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
             TaskRpcFailureType.NON_RETRYABLE_INVALID,
             -> TaskFlowDecision.BLACKLIST
-
-            TaskRpcFailureType.RETRYABLE_RPC -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
         }
 
     private fun logDeferred(

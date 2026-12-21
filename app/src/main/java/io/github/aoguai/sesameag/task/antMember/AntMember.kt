@@ -293,14 +293,6 @@ class AntMember : ModelTask() {
         UNCONFIRMED
     }
 
-    private enum class CurrentMemberTaskListProcessState {
-        COMPLETED,
-        NO_ACTIONABLE_TASK,
-        FAILED,
-        NO_TASK,
-        UNKNOWN
-    }
-
     internal val memberFloatingBallQueue = SerialTaskQueue()
 
     private data class MemberFloatingBallTaskRef(
@@ -1945,54 +1937,11 @@ class AntMember : ModelTask() {
         }
     }
 
-    private suspend fun processCurrentMemberTaskListCompat(): CurrentMemberTaskListProcessState = CoroutineUtils.run {
-        try {
-            val adapter = CurrentMemberTaskFlowAdapter()
-            val runResult = TaskFlowEngine(adapter, roundSleepMs = 425L).run()
-            val state = when {
-                adapter.queryFailed || runResult.interrupted -> CurrentMemberTaskListProcessState.UNKNOWN
-                runResult.failureCount > 0 || !runResult.completed -> CurrentMemberTaskListProcessState.FAILED
-                adapter.supportedTaskCount == 0 && adapter.hasTaskSnapshot ->
-                    CurrentMemberTaskListProcessState.NO_ACTIONABLE_TASK
-                adapter.supportedTaskCount == 0 -> CurrentMemberTaskListProcessState.NO_TASK
-                else -> CurrentMemberTaskListProcessState.COMPLETED
-            }
-            if (state == CurrentMemberTaskListProcessState.COMPLETED ||
-                state == CurrentMemberTaskListProcessState.NO_ACTIONABLE_TASK ||
-                state == CurrentMemberTaskListProcessState.NO_TASK
-            ) {
-                if (memberSignPageTask?.value == true && adapter.signPageQuerySucceeded) {
-                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE)
-                }
-                if (memberSignInAdTask?.value == true && adapter.signInAdQuerySucceeded) {
-                    setFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE)
-                }
-            }
-            return@run state
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            TaskExecutionReport.current()?.recordException()
-            Log.printStackTrace(TAG, "processCurrentMemberTaskListCompat err:", t)
-            return@run CurrentMemberTaskListProcessState.UNKNOWN
-        }
-    }
-
     private inner class CurrentMemberTaskFlowAdapter : TaskFlowAdapter {
         override val moduleName: String = memberTaskBlacklistModule
         override val flowName: String = "会员任务"
 
         var hasIncompleteQuery: Boolean = false
-            private set
-        var queryFailed: Boolean = false
-            private set
-        var hasTaskSnapshot: Boolean = false
-            private set
-        var supportedTaskCount: Int = 0
-            private set
-        var signPageQuerySucceeded: Boolean = false
-            private set
-        var signInAdQuerySucceeded: Boolean = false
             private set
         private val appliedMemberTasks = LinkedHashMap<String, CurrentMemberTask>()
         private val loggedSkipKeys = LinkedHashSet<String>()
@@ -2065,7 +2014,6 @@ class AntMember : ModelTask() {
                     }
                     hasIncompleteQuery = !paginationComplete
                     if (hasIncompleteQuery) Log.member("会员签到页[本轮分页查询未完成] page=$page")
-                    signPageQuerySucceeded = paginationComplete && stopReason.isBlank() && !queryFailed
                 }
                 for ((scene, query) in queries) {
                     if (stopReason.isNotBlank() || ApplicationHookConstants.isOffline()) break
@@ -2073,9 +2021,6 @@ class AntMember : ModelTask() {
                         queryFailed = true
                         if (it is CancellationException || it is InterruptedException) throw it
                         Log.printStackTrace(TAG, "会员任务列表[$scene]查询异常", it)
-                    }
-                    if (scene == "signInAd" && !queryFailed && stopReason.isBlank()) {
-                        signInAdQuerySucceeded = true
                     }
                 }
                 JSONObject()
@@ -2916,9 +2861,6 @@ class AntMember : ModelTask() {
                 }
                 "memberExternalGameCenter" -> {
                     if (enableGameCenter?.value != true) return@executePersistentChild TaskExecutionOutcome.SKIPPED
-                    if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)) {
-                        return@executePersistentChild TaskExecutionOutcome.SUCCESS
-                    }
                     val externalHandled = runExternalGameCenter()
                     if (externalHandled && hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)) {
                         setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)
@@ -6336,15 +6278,9 @@ class AntMember : ModelTask() {
 
     private suspend fun enableGameCenter(): Boolean {
         try {
-            if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)) {
-                Log.member("游戏中心🎮[今日已处理，跳过]")
-                return false
-            }
-            if (hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)) {
-                return true
-            }
             // 旧平台和赚现金共享的完成标记不代表余额、乐豆或新上架的任务不再变化。
             val handledToday = hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_DONE)
+            val baseDoneToday = hasFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)
 
             var signInResult = DailyTaskProcessResult.UNKNOWN_FAILURE
             var platformTaskResult = DailyTaskProcessResult.UNKNOWN_FAILURE
@@ -6352,7 +6288,9 @@ class AntMember : ModelTask() {
             var p2eCashExchangeResult = DailyTaskProcessResult.UNKNOWN_FAILURE
 
             // 已确认的签到不用重做；缺失模块不代表签到失败或达到日限。
-            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE) || handledToday) {
+            if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE) ||
+                handledToday || baseDoneToday
+            ) {
                 signInResult = DailyTaskProcessResult.HANDLED
             } else try {
                 val resp = AntMemberRpcCall.querySignInBall()
@@ -6487,22 +6425,23 @@ class AntMember : ModelTask() {
             }
 
             val p2eHandled = memberFloatingBallQueue.submit { runGameCenterP2e() }
-            // 当日已处理的固定档不重复提交；动态任务、乐豆和游戏奖励仍按各自列表刷新。
-            if (handledToday || ApplicationHookConstants.isOffline()) return false
+            if (ApplicationHookConstants.isOffline()) return false
 
-            // 7. 仅在服务端返回当前选中的固定10元档时自动提现。
-            try {
+            // 当日已处理的固定档不重复提交；动态任务、乐豆和游戏奖励仍按各自列表刷新。
+            if (handledToday || baseDoneToday) {
+                p2eCashExchangeResult = DailyTaskProcessResult.HANDLED
+            } else try {
                 p2eCashExchangeResult = doGameCenterP2eCashExchange()
             } catch (th: Throwable) {
                 Log.printStackTrace(TAG, "enableGameCenter.p2eCashExchange err:", th)
             }
 
-            if (p2eHandled && listOf(
-                    signInResult,
-                    platformTaskResult,
-                    pointBallResult,
-                    p2eCashExchangeResult
-                ).all { it == DailyTaskProcessResult.HANDLED }
+            val cashExchangeSettled =
+                p2eCashExchangeResult == DailyTaskProcessResult.HANDLED ||
+                    p2eCashExchangeResult == DailyTaskProcessResult.PENDING
+            if (p2eHandled && signInResult == DailyTaskProcessResult.HANDLED &&
+                platformTaskResult == DailyTaskProcessResult.HANDLED &&
+                pointBallResult == DailyTaskProcessResult.HANDLED && cashExchangeSettled
             ) {
                 setFlagToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_BASE_DONE)
                 return true
@@ -6542,7 +6481,7 @@ class AntMember : ModelTask() {
             val today = findGameCenterP2eTodaySignRecord(data?.optJSONObject("signUpModuleVO"))
             if (today?.optString("signUpStatus").equals("SIGNED", ignoreCase = true)) {
                 Log.member("游戏中心🎮[${label}首页签到记录:SIGNED]")
-                DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
+                DailyActionGuard.markHandled(gameCenterP2eSignDoneFlag(zhimaAppId))
                 p2eSignInResult = DailyTaskProcessResult.HANDLED
             } else if (data?.optBoolean("hitRiskControl") == true || data?.optBoolean("hitFourControlLimit") == true) {
                 Log.member("游戏中心🎮[${label}签到业务受限，本轮不提交]")
@@ -6584,7 +6523,7 @@ class AntMember : ModelTask() {
                             "，回查期间金币余额增加${after - before}"
                         } else ""
                         Log.member("游戏中心🎮[${label}首页已确认当日签到$delta]")
-                        DailyActionGuard.markHandled(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)
+                        DailyActionGuard.markHandled(gameCenterP2eSignDoneFlag(zhimaAppId))
                         p2eSignInResult = DailyTaskProcessResult.HANDLED
                     } else {
                         Log.member("游戏中心🎮[${label} 首页未确认今日签到]")
@@ -6993,7 +6932,7 @@ class AntMember : ModelTask() {
                 source ?: AntMemberRpcCall.GAME_CENTER_SOURCE,
                 queryHomePage = true,
             )
-            lastHome = homeSnapshot.responseObject.takeIf { homeSnapshot.success }
+            if (homeSnapshot.success) lastHome = homeSnapshot.responseObject
             val taskSnapshot = queryGameCenterP2eSnapshot(source ?: AntMemberRpcCall.GAME_CENTER_P2E_SOURCE)
             val bonusSnapshot = queryGameCenterP2eSnapshot(source ?: AntMemberRpcCall.GAME_CENTER_SOURCE, queryBonus = true)
             val anySuccess = homeSnapshot.success || taskSnapshot.success || bonusSnapshot.success
@@ -7765,6 +7704,10 @@ class AntMember : ModelTask() {
             "gcOriChInfo=${extractGameCenterP2eOriChInfo(task)}"
     }
 
+    private fun gameCenterP2eSignDoneFlag(zhimaAppId: String?): String =
+        StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE +
+            (zhimaAppId?.takeIf { it.isNotBlank() }?.let { "_$it" } ?: "")
+
     private fun doGameCenterP2eSignIn(
         data: JSONObject?,
         source: String,
@@ -7772,8 +7715,8 @@ class AntMember : ModelTask() {
         zhimaAppId: String?,
         onAccepted: (String) -> Unit,
     ): DailyTaskProcessResult {
-        // [LOCAL FEATURE] 赚现金签到每天只有一次，完成当天不再查询首页。
-        if (DailyActionGuard.handledToday(StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_P2E_SIGN_DONE)) {
+        // [LOCAL FEATURE] 各入口签到每天只有一次，完成当天不再查询首页。
+        if (DailyActionGuard.handledToday(gameCenterP2eSignDoneFlag(zhimaAppId))) {
             return DailyTaskProcessResult.HANDLED
         }
         val signUpModule = data?.optJSONObject("signUpModuleVO")

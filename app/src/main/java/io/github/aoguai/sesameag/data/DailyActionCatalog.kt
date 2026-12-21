@@ -48,9 +48,6 @@ object DailyActionCatalog {
         Entry("青春特权", "体验金", StatusFlags.FLAG_YOUTH_PRIVILEGE_TRIAL_PRIZE_DONE),
         // 会员
         Entry("会员", "会员签到", StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_DONE),
-        Entry("会员", "会员任务", StatusFlags.FLAG_ANTMEMBER_MEMBER_TASK_EMPTY_TODAY),
-        Entry("会员", "会员签到页任务", StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE),
-        Entry("会员", "会员签到广告任务", StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE),
         Entry("会员", "余额宝体验金签到", StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_SIGN_DONE),
         Entry("会员", "余额宝体验金兑换检查", StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_EXCHANGE_DONE),
         Entry("会员", "游戏中心签到", StatusFlags.FLAG_ANTMEMBER_GAME_CENTER_SIGN_DONE),
@@ -113,8 +110,7 @@ object DailyActionCatalog {
         Entry("芭芭农场", "回访奖励", StatusFlags.FLAG_ANTORCHARD_WIDGET_DAILY_AWARD),
         Entry("芭芭农场", "摇钱树", StatusFlags.FLAG_ANTORCHARD_MONEY_TREE_COLLECTED),
         Entry("芭芭农场", "营地接管", StatusFlags.FLAG_ANTORCHARD_CAMP_TAKEOVER_DONE),
-        // 新村 / 金豆 / 物种 / 合种 / 海洋
-        Entry("神奇海洋", "每日任务", StatusFlags.FLAG_ANTOCEAN_TASKS_DONE),
+        // 新村 / 金豆 / 物种 / 合种
         Entry("新村", "签到", StatusFlags.FLAG_ANTSTALL_SIGN_DONE),
         Entry("新村", "村庄升级", StatusFlags.FLAG_ANTSTALL_ROADMAP_CHECKED_TODAY),
         Entry("新村", "每日任务", StatusFlags.FLAG_ANTSTALL_TASKS_DONE),

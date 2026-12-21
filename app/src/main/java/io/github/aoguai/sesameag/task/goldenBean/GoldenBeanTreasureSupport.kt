@@ -847,6 +847,7 @@ internal object GoldenBeanTreasureSupport {
         val drawKey = "gameCenter:draw"
         var progressed = false
         var failed = false
+        val unconfirmedKeys = mutableSetOf<String>()
         var drawBlocked = drawKey in TaskBlacklist.getBlacklist(GOLDEN_BEAN_BLACKLIST_MODULE)
         var before = queryGameCenterState()
         while (before != null) {
@@ -900,12 +901,20 @@ internal object GoldenBeanTreasureSupport {
 
             val remainingDraws = if (drawBlocked) 0 else (limit - used - quota).coerceAtLeast(0)
             val candidates = before.candidates
+            val candidatesByKey = candidates.associateBy { it.key }
+            unconfirmedKeys.removeAll { key -> candidatesByKey[key]?.hasPendingReward != true }
             val candidate = candidates.firstOrNull {
                 "gameCenter:${it.key}" !in blacklist &&
                     (it.hasPendingReward || remainingDraws > 0) &&
                     resolveGoldenBeanGameTask(it) != null && "${it.key}:${it.snapshotKey}" !in attemptedActions
             } ?: return GoldenBeanGameFlowResult(
-                completed = !failed && (rights == null || limit <= 0 || used >= limit || drawBlocked),
+                completed = !failed && unconfirmedKeys.isEmpty() &&
+                    candidates.none { candidate ->
+                        "gameCenter:${candidate.key}" !in blacklist && candidate.hasPendingReward &&
+                            resolveGoldenBeanGameTask(candidate) != null &&
+                            "${candidate.key}:${candidate.snapshotKey}" in attemptedActions
+                    } &&
+                    (rights == null || limit <= 0 || used >= limit || drawBlocked),
                 progressed = progressed,
                 blocked = failed,
             )
@@ -944,17 +953,24 @@ internal object GoldenBeanTreasureSupport {
             if (ApplicationHookConstants.isOffline() || !RpcDailyCircuit.isCurrent(identity) ||
                 !TimeUtil.isSameDay(startedAt, System.currentTimeMillis())
             ) return GoldenBeanGameFlowResult(false, progressed, blocked = true)
+            val refreshedCandidate = refreshed?.candidates?.firstOrNull { it.key == candidate.key }
             if (result.failureType == TaskRpcFailureType.TERMINAL_DONE) {
                 progressed = true
                 Log.goldenBean("金豆乐园任务已处理 taskId=${candidate.taskId} code=${result.code} ${result.message}")
             } else if (result.failureType == null && result.progressChanged &&
                 (result.success || result.deferredReason == DeferredReason.STATE_CONFIRMATION)
             ) {
-                attemptedActions.remove(attemptKey)
                 progressed = true
-            } else if (result.failureType != null || result.deferredReason == DeferredReason.STATE_CONFIRMATION ||
-                result.submissionStarted == true
-            ) {
+                if (refreshed == null || refreshedCandidate?.hasPendingReward == true) {
+                    unconfirmedKeys += candidate.key
+                }
+            } else if (result.failureType == null && result.deferredReason == DeferredReason.STATE_CONFIRMATION) {
+                unconfirmedKeys += candidate.key
+                Log.goldenBean(
+                    "金豆乐园任务已受理，等待后续回查 taskId=${candidate.taskId} " +
+                        "submitted=${result.submissionStarted} ${result.message}",
+                )
+            } else if (result.failureType != null) {
                 failed = true
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE,
                     "金豆乐园任务失败或回查未达到业务进度 taskId=${candidate.taskId} code=${result.code} " +
@@ -962,6 +978,9 @@ internal object GoldenBeanTreasureSupport {
                 AccountSessionCoordinator.withCurrentSession(identity) {
                     TaskBlacklist.addToBlacklist(GOLDEN_BEAN_BLACKLIST_MODULE, "gameCenter:${candidate.key}", candidate.title)
                 }
+            } else if (result.submissionStarted == true) {
+                unconfirmedKeys += candidate.key
+                Log.goldenBean("金豆乐园任务已提交，等待后续确认 taskId=${candidate.taskId}")
             }
             if (result.stopCurrentRound) return GoldenBeanGameFlowResult(false, progressed, blocked = true)
             if (result.refreshAfterAction) before = refreshed ?: queryGameCenterState()

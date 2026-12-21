@@ -55,8 +55,9 @@
   .card-row.wide-right .progress { align-content: flex-start; }
   .card-row.wide-right .progress .chip { white-space: normal; }
   /* 栏内上下堆叠：今日已完成/任务轮摘要、正在执行/循环继续都用它 */
-  .side-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .side-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin-bottom: 12px; }
   .side-stack > * { margin-bottom: 0; }
+  .card-row > .side-stack { margin-bottom: 0; }
   /* 窄屏放不下两栏时退回上下排列 */
   @media (max-width: 1080px) {
     .card-row, .card-row.wide-right { grid-template-columns: minmax(0, 1fr); }

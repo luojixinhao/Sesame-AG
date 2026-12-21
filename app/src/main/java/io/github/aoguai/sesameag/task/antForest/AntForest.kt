@@ -1716,7 +1716,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val other = battle.optLong("defenderEnergy", -1L)
                 val battleId = battle.optString("battleId")
                 if (own >= 0 && own < other && battleId.isNotBlank()) propQueue.execute {
-                    val attempt = "energyPvpSwitchDefender:$battleId"
+                    val attempt = StatusFlags.FLAG_ANTFOREST_ENERGY_PVP_SWITCH_DEFENDER_PREFIX + battleId
                     if (uid != UserMap.currentUid || Status.hasFlagToday(attempt)) return@execute
                     val card = findPropBag(queryPropList(forceRefresh = true), "pvpChangeDefenderCard") ?: return@execute
                     if (card.optJSONArray("propIdList")?.optString(0).isNullOrBlank()) return@execute
@@ -8533,10 +8533,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val quota = rights?.let(::getForestDrawQuotaCanUse)
                 val used = rights?.let(::getForestDrawUsedCount)
                 val limit = rights?.let(::getForestDrawQuotaLimit) ?: 0
-                previousDraw?.let { (source, oldQuota, oldUsed) ->
-                    if (rightsSource?.sourceName != source ||
-                        (quota == null || quota < 0 || quota >= oldQuota) && (used == null || used <= oldUsed)
-                    ) {
+                previousDraw?.let { (_, oldQuota, oldUsed) ->
+                    val quotaProgressed = quota != null && quota >= 0 && quota < oldQuota
+                    val usedProgressed = used != null && used > oldUsed
+                    if (!quotaProgressed && !usedProgressed) {
                         drawBlocked = true
                         failures += drawKey
                         Log.error(TAG, "森林乐园开启宝箱后本轮权益回查未推进")
@@ -8938,6 +8938,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     title = task.title,
                     status = task.status,
                     appId = task.appId,
+                    rightTimes = task.rawTask.optInt("rightsTimes"),
+                    rightTimesLimit = task.rawTask.optInt("rightsTimesLimit"),
                     rawTask = task.rawTask,
                 )
             )

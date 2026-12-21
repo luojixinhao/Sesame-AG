@@ -86,10 +86,15 @@ internal class TaskExecutionReport(
 
     fun recordFlow(state: TaskFlowExecutionState, module: String, flow: String, result: TaskFlowRunResult) {
         flows.compute(Triple(state, module, flow)) { _, previous ->
+            val deferredReasons = LinkedHashMap(previous?.deferredReasonCounts.orEmpty())
+            result.deferredReasonCounts.forEach { (reason, count) ->
+                deferredReasons[reason] = (deferredReasons[reason] ?: 0) + count
+            }
             result.copy(
                 failureCount = (previous?.failureCount ?: 0) + result.failureCount,
                 progressChanged = previous?.progressChanged == true || result.progressChanged,
                 actionAttempted = previous?.actionAttempted == true || result.actionAttempted,
+                deferredReasonCounts = deferredReasons,
             )
         }
         recordActivity()

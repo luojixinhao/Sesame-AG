@@ -554,6 +554,19 @@ const CONFIG_SCHEMA = {
      "default": false,
      "desc": "自动查询 1V1 能量挑战赛状态，并领取已结算的能量和勋章奖励。"
     },
+    "energyPvpSwitchDefender": {
+     "code": "energyPvpSwitchDefender",
+     "name": "能量挑战赛 | 落后时使用换对手卡",
+     "type": "BOOLEAN",
+     "default": false,
+     "desc": "到达设定时间后，比赛进行中且我方能量低于对手时使用，每场最多尝试一次。"
+    },
+    "energyPvpSwitchDefenderTime": {
+     "code": "energyPvpSwitchDefenderTime",
+     "name": "能量挑战赛 | 换对手卡最早使用时间",
+     "type": "TIME_POINT",
+     "default": "2200"
+    },
     "energyPvpQuiz": {
      "code": "energyPvpQuiz",
      "name": "能量挑战赛 | 每日竞猜",
@@ -2199,7 +2212,7 @@ const CONFIG_SCHEMA = {
      "code": "sendFriendCard",
      "name": "赠送卡片 | 好友列表",
      "type": "FRIEND_SELECTION",
-     "desc": "列表不为空时，会把当前图鉴可赠送的冗余卡片送给列表中的首个有效好友，并始终保留每张卡至少1张；缺卡时可通过换卡等途径补齐至多两张。"
+     "desc": "将当前图鉴的冗余卡片赠送给列表中的一位有效好友，每种至少保留一张。未领奖的幸运组合目标卡暂不赠送。"
     },
     "useProp": {
      "code": "useProp",
@@ -2234,7 +2247,7 @@ const CONFIG_SCHEMA = {
      "name": "自动刮卡",
      "type": "BOOLEAN",
      "default": false,
-     "desc": "刮开可刮卡片领取奖励，先刮卡再赠送、交换或合成勋章。"
+     "desc": "刮开可刮卡片领取奖励。赠送、交换或消耗卡片合成前先检查刮卡状态。"
     },
     "autoGenerateBook": {
      "code": "autoGenerateBook",

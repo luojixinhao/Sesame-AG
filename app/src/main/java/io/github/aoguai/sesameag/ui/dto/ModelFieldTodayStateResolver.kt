@@ -148,36 +148,11 @@ object ModelFieldTodayStateResolver {
                 flag(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_DONE, "今日会员签到已处理")
             }
 
-            "AntMember.memberTask" -> {
-                when {
-                    Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY) -> {
-                        ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
-                    }
-
-                    Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_TASK_EMPTY_TODAY) -> {
-                        inactive("今日会员任务已处理")
-                    }
-
-                    else -> {
-                        ModelFieldTodayState()
-                    }
-                }
-            }
-
-            "AntMember.memberSignPageTask" -> {
-                if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE)) {
-                    inactive("今日会员签到页任务已处理")
-                } else if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY)) {
-                    ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
-                } else {
-                    ModelFieldTodayState()
-                }
-            }
-
-            "AntMember.memberSignInAdTask" -> {
-                if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE)) {
-                    inactive("今日会员签到广告任务已处理")
-                } else if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY)) {
+            "AntMember.memberTask",
+            "AntMember.memberSignPageTask",
+            "AntMember.memberSignInAdTask",
+            -> {
+                if (Status.hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY)) {
                     ModelFieldTodayState(reason = "今日浮球已停止请求，其他会员任务按状态执行")
                 } else {
                     ModelFieldTodayState()
@@ -433,10 +408,6 @@ object ModelFieldTodayStateResolver {
             "AntOcean.cleanOceanList",
             -> {
                 flag(StatusFlags.FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT, "今日帮助好友清理次数已达上限")
-            }
-
-            "AntOcean.dailyOceanTask" -> {
-                flag(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE, "今日海洋任务已处理")
             }
 
             "AntOcean.aiFishEnable" -> {

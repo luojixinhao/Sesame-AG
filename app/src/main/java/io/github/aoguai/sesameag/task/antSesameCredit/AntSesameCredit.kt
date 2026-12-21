@@ -467,7 +467,7 @@ class AntSesameCredit : ModelTask() {
                     }
                     "SETTLED" -> {
                         val points = play.optLong("splitPoint", -1L)
-                        val settledKey = "芝麻粒瓜分结算:$round"
+                        val settledKey = StatusFlags.FLAG_SESAME_SPLIT_SETTLED_PREFIX + round
                         if (points < 0) {
                             Log.sesame("瓜分芝麻粒[本轮已结算，未返回瓜分数量] round=$round")
                         } else if (!hasFlagToday(settledKey)) {
@@ -2976,7 +2976,9 @@ class AntSesameCredit : ModelTask() {
         val checked = if (result.rounds > 1 || result.actionAttempted || result.progressChanged) {
             useAvailableSesameAlchemyBottle()
         } else inventory
-        if (result.stopped && checked == SesameAlchemyBottleUseResult.NOT_FOUND) return SesameAlchemyBottleUseResult.FAILED
+        if (checked == SesameAlchemyBottleUseResult.NOT_FOUND &&
+            (result.stopped || result.failureCount > 0 || !result.completed)
+        ) return SesameAlchemyBottleUseResult.FAILED
         return checked
     }
 

@@ -199,18 +199,19 @@ object ItemPolicies {
 
         // ---------- 会员 ----------
         putAll(onceDaily("AntMember",
-            "memberSign", "memberTask", "yebExpGold", "memberPointExchangeBenefit",
+            "memberSign", "yebExpGold", "memberPointExchangeBenefit",
             "enableGameCenter", "beanSignIn", "beanExchangeRight", "beanDrawPrize",
             "collectInsuredGold", "merchantSign", "merchantKmdk", "merchantMoreTask",
             "enableGoldTicket", "enableGoldTicketConsume", "CollectStickers", "billBlockWorld",
         ))
+        // 会员任务列表随时可能出现新任务，保持每轮刷新，不作为当日一次性小项。
+        putAll(consume("AntMember", "memberTask"))
         // 签到页任务/签到广告任务只在“会员积分 | 任务”流程内执行，父开关关闭时不登记。
         put(
             "AntMember/memberSignPageTask",
             ItemPolicy(
                 kind = ItemKind.SWITCH,
-                tier = ItemTier.ONCE_DAILY,
-                onceDaily = true,
+                tier = ItemTier.CONSUME,
                 requiresEnabled = listOf("memberTask"),
             ),
         )
@@ -218,8 +219,7 @@ object ItemPolicies {
             "AntMember/memberSignInAdTask",
             ItemPolicy(
                 kind = ItemKind.SWITCH,
-                tier = ItemTier.ONCE_DAILY,
-                onceDaily = true,
+                tier = ItemTier.CONSUME,
                 requiresEnabled = listOf("memberTask"),
             ),
         )
@@ -358,9 +358,8 @@ object ItemPolicies {
         ))
 
         // ---------- 神奇海洋 ----------
-        putAll(onceDaily("AntOcean", "dailyOceanTask"))
         putAll(consume("AntOcean",
-            "cleanOcean", "cleanOceanFriend", "exchangeProp", "usePropByType",
+            "dailyOceanTask", "cleanOcean", "cleanOceanFriend", "exchangeProp", "usePropByType",
             "PDL_task", "aiFishEnable", "aiFishAutoTask", "aiFishExchangeCertificate",
         ))
         putAll(params("AntOcean", "cleanOceanType", "cleanOceanList", "userprotectType", "protectOceanList"))

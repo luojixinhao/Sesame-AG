@@ -64,6 +64,9 @@ object TodayFlagRegistry {
         binding("AntForest", "robExpandCard", "robExpandCardGoal", "robExpandCardDowngrade", "robExpandCardTime",
             patterns = listOf(exact(StatusFlags.FLAG_ANTFOREST_ROB_MULTIPLIER_CARD_STOPPED))),
         binding("AntForest", "energyPvpChallenge", patterns = listOf(exact(StatusFlags.FLAG_ANTFOREST_ENERGY_PVP_CHALLENGE_DONE))),
+        binding("AntForest", "energyPvpChallenge", "energyPvpSwitchDefender", patterns = listOf(
+            prefix(StatusFlags.FLAG_ANTFOREST_ENERGY_PVP_SWITCH_DEFENDER_PREFIX, completion = false),
+        )),
         binding("AntForest", "energyPvpQuiz", patterns = listOf(exact(StatusFlags.FLAG_ANTFOREST_ENERGY_PVP_QUIZ_DONE))),
         binding("AntForest", "whackMoleMode", "whackMoleTime", patterns = listOf(exact(StatusFlags.FLAG_ANTFOREST_WHACK_MOLE_EXECUTED))),
         binding("AntForest", "ecoLife", "ecoLifeOption", "ecoLifeOpen", patterns = listOf(prefix("EcoLife::"))),
@@ -100,14 +103,7 @@ object TodayFlagRegistry {
         )),
         binding("AntMember", "memberSign", patterns = listOf(exact(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_DONE))),
         binding("AntMember", "memberTask", patterns = listOf(
-            exact(StatusFlags.FLAG_ANTMEMBER_MEMBER_TASK_EMPTY_TODAY),
             exact(StatusFlags.FLAG_ANTMEMBER_MEMBER_FLOATING_BALL_FAILED_TODAY, completion = false),
-        )),
-        binding("AntMember", "memberSignPageTask", patterns = listOf(
-            exact(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE),
-        )),
-        binding("AntMember", "memberSignInAdTask", patterns = listOf(
-            exact(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE),
         )),
         binding("AntMember", "yebExpGold", patterns = listOf(
             exact(StatusFlags.FLAG_ANTMEMBER_YEB_EXP_GOLD_DONE),
@@ -158,6 +154,7 @@ object TodayFlagRegistry {
         )),
         binding("AntSesameCredit", "sesameSplitActivity", patterns = listOf(
             prefix(StatusFlags.FLAG_SESAME_SPLIT_SIGNED_PREFIX),
+            prefix(StatusFlags.FLAG_SESAME_SPLIT_SETTLED_PREFIX, completion = false),
         )),
         binding("AntSesameCredit", "sesameAchievements", patterns = listOf(
             exact(StatusFlags.FLAG_SESAME_ACHIEVEMENTS_DONE),
@@ -225,10 +222,6 @@ object TodayFlagRegistry {
         binding("AntCooperate", "cooperateSendCooperateBeckon", patterns = listOf(exact(StatusFlags.FLAG_ANTCOOPERATE_BECKON_DONE))),
         binding("AntCooperate", "loveCooperateWater", "loveCooperateWaterNum", patterns = listOf(exact(StatusFlags.FLAG_ANTCOOPERATE_LOVE_TEAM_WATER))),
         binding("AntOcean", "cleanOcean", "cleanOceanType", "cleanOceanList", patterns = listOf(exact(StatusFlags.FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT))),
-        binding("AntOcean", "dailyOceanTask", patterns = listOf(
-            exact(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE),
-            prefix(StatusFlags.FLAG_ANTOCEAN_ACTION_STOP_PREFIX),
-        )),
         binding("AntOcean", "aiFishEnable", "aiFishAutoTask", patterns = listOf(prefix(StatusFlags.FLAG_ANTOCEAN_AIFISH_ACTION_STOP_PREFIX))),
         binding("AntOcean", "aiFishEnable", patterns = listOf(exact(StatusFlags.FLAG_ANTOCEAN_AIFISH_APPRAISE_LIMIT))),
         binding("AntDodo", "scratchCard", patterns = listOf(exact(StatusFlags.FLAG_ANTDODO_SCRATCH_DONE))),

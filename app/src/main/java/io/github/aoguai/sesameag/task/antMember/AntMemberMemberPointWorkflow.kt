@@ -1,8 +1,6 @@
 package io.github.aoguai.sesameag.task.antMember
 
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
-import io.github.aoguai.sesameag.data.Status.Companion.hasFlagToday
-import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -30,16 +28,7 @@ internal fun AntMember.prepareMemberPointWorkflows(
     }
 
     if (memberTask?.value == true) {
-        val memberTaskDone = hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_TASK_EMPTY_TODAY)
-        val signPagePending = memberSignPageTask?.value == true &&
-            !hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_PAGE_DONE)
-        val signInAdPending = memberSignInAdTask?.value == true &&
-            !hasFlagToday(StatusFlags.FLAG_ANTMEMBER_MEMBER_SIGN_IN_AD_DONE)
-        if (memberTaskDone && !signPagePending && !signInAdPending) {
-            Log.member("⏭️ 今日会员任务已处理，跳过执行")
-        } else {
-            deferredTasks.add(scope.async(Dispatchers.IO) { doAllMemberAvailableTaskCompat() })
-        }
+        deferredTasks.add(scope.async(Dispatchers.IO) { doAllMemberAvailableTaskCompat() })
     }
 
     if (memberSign?.value == true || memberTask?.value == true) {
